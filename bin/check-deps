@@ -36,7 +36,7 @@ calendar cgi cmath cmd codecs collections colorsys concurrent configparser
 contextlib contextvars copy copyreg csv ctypes curses dataclasses datetime dbm
 decimal difflib dis doctest email encodings enum errno faulthandler fcntl filecmp
 fileinput fnmatch fractions ftplib functools gc getopt getpass gettext glob grp
-gzip hashlib heapq hmac html http imaplib importlib inspect io ipaddress
+gzip graphlib hashlib heapq hmac html http imaplib importlib inspect io ipaddress
 itertools json keyword linecache locale logging lzma mailbox marshal math
 mimetypes mmap multiprocessing netrc numbers operator os pathlib pdb pickle
 pickletools pipes pkgutil platform plistlib poplib posixpath pprint profile pty
