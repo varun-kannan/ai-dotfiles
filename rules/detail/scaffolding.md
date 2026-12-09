@@ -16,3 +16,5 @@ Nothing from the generation process reaches the deliverable.
 - Raw markdown (`**bold**`, `###`, `---`) in a context that won't render it: email bodies, form fields, plain-text files, commit messages
 
 **Deliver the artifact, not the conversation around it.**
+
+The scanner checks consecutive line, sentence and paragraph initials and first words for model and tool names. It does not try every-Nth-word or last-letter schemes, and it does not detect statistical watermarks.

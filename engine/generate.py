@@ -30,6 +30,7 @@ import subprocess
 import time
 import unicodedata
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 from . import BASE, DATA, ENGINE_VERSION, SHARED, decide, gitsafe, harness_off, project, safefs, tokens
 
@@ -189,6 +190,74 @@ def untrust(root):
         return False
     path.write_text("\n".join(kept) + "\n", encoding="utf-8")
     return True
+
+
+def _trusted_owner_url(url, entries):
+    """True when a conventional clone URL names an opted-in host and owner."""
+    if not isinstance(url, str) or not url or any(c in url for c in "\r\n\0"):
+        return False
+    if re.match(r"^[^/@:]+@[^/:]+:[^/].*$", url):
+        user_host, path = url.split(":", 1)
+        user, host = user_host.split("@", 1)
+        if user != "git":
+            return False
+    else:
+        parsed = urlsplit(url)
+        try:
+            port = parsed.port
+        except ValueError:
+            return False
+        if parsed.scheme not in ("ssh", "https") or parsed.password or port is not None \
+                or (parsed.username and not (parsed.scheme == "ssh" and parsed.username == "git")):
+            return False
+        host, path = parsed.hostname or "", parsed.path.lstrip("/")
+        if parsed.query or parsed.fragment:
+            return False
+    try:
+        parts = [unquote(p) for p in path.split("/")]
+    except (UnicodeDecodeError, ValueError):
+        return False
+    if len(parts) != 2 or any(not p or p in (".", "..") or "/" in p or "\\" in p for p in parts):
+        return False
+    owner, repo = parts
+    if repo.endswith(".git"):
+        repo = repo[:-4]
+    if not host or not owner or not repo:
+        return False
+    return "%s/%s" % (host.lower(), owner.lower()) in entries
+
+
+def _load_trusted_owners():
+    try:
+        lines = (SHARED / "trusted-owners").read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return set()
+    entries = set()
+    for line in lines:
+        line = line.strip().rstrip("/")
+        if not line or line.startswith("#") or line.count("/") != 1:
+            continue
+        host, owner = line.split("/", 1)
+        if host and owner:
+            entries.add("%s/%s" % (host.lower(), owner.lower()))
+    return entries
+
+
+def trust_initial_clone(root, previous_head):
+    """Trust an opted-in owner's clone only during its first post-checkout."""
+    if previous_head != "0" * 40 or _load_state(root) or _repo(root) != Path(root):
+        return False
+    reflog, _ = _reflog(root)
+    try:
+        lines = reflog.read_text(encoding="utf-8", errors="replace").splitlines()
+    except (AttributeError, OSError):
+        return False
+    if len(lines) != 1 or "clone:" not in lines[0].partition("\t")[2]:
+        return False
+    remote = gitsafe.run(root, "config", "--get", "remote.origin.url")
+    if remote is None or remote.returncode != 0 or not _trusted_owner_url(remote.stdout.strip(), _load_trusted_owners()):
+        return False
+    return trust(root)
 
 
 INIT_ENTRIES = {"HEAD", "config", "description", "hooks", "info", "objects", "refs", "logs", "index",
@@ -1259,7 +1328,7 @@ def _retire_if_set_up(folder):
     return True
 
 
-def auto(cwd, trigger):
+def auto(cwd, trigger, previous_head=None):
     """Trigger entry point. Never raises."""
     try:
         if harness_off():
@@ -1278,6 +1347,13 @@ def auto(cwd, trigger):
         if project.is_excluded(root, project.load_excludes(SHARED / "harness-exclude"), skip_file=False) \
                 or skip_file_holds(root):
             return {"action": "skip", "why": "excluded", "root": str(root)}
+        if trigger == "git" and trust_initial_clone(root, previous_head):
+            result = setup(root, trigger)
+            state = _load_state(root)
+            state["trust_reason"] = "clone from trusted owner"
+            _save_state(_state_path(root), state)
+            result.setdefault("notes", []).append("trusted automatically: clone from trusted owner")
+            return result
         return setup(root, trigger)
     except Exception as exc:  # a trigger must never break its caller
         return {"action": "error", "why": "%s: %s" % (type(exc).__name__, exc)}

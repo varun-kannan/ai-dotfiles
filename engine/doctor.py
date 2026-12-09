@@ -254,6 +254,11 @@ def run(cwd):
     row("skill, agent, command descriptions", desc, session.get("descriptions"))
 
     root, why = project.locate(cwd)
+    for folder in [project.canonical(cwd)] + list(project.canonical(cwd).parents):
+        if folder == project.home():
+            break
+        if os.path.lexists(folder / ".git") and project.is_container(folder) and project.empty_git_repo(folder):
+            lines.append("  WARN empty git repository on container folder %s; remove its .git folder if it is stray" % folder)
     harness_total = global_rules + desc
     if root is None:
         lines.append("  --   no project here (%s)" % why)

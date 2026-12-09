@@ -9,6 +9,8 @@ IFS="$_ifs"; PATH="${_p:-/usr/bin:/bin}"; export PATH
 # A hook of yours kept as pre-commit.local is for commits: git never runs it for git am, so
 # neither does this when pre-applypatch calls it.
 if [ -x "$0.local" ] && [ "${AI_HYGIENE_AM:-0}" != "1" ]; then "$0.local" "$@" || exit $?; fi
+H="${AI_RULES_HOME:-$HOME/.ai-rules}/bin/harness"
+[ -x "$H" ] && "$H" excluded --cwd "$PWD" >/dev/null 2>&1 && exit 0
 # pre-commit - universal output-hygiene gate.
 #
 # This is the only layer that catches every AI tool. Claude Code, Codex, Cursor,

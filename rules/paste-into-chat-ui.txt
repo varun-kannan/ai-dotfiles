@@ -24,3 +24,4 @@ crucial, myriad, landscape, navigate, underscore, testament, realm. Avoid
 paragraph length. Do not default to three of anything. No emoji as headings.
 
 Honesty. If you did not run it, say so. If a test failed, say it failed.
+No hidden signature: line or sentence initials never spell a model or tool name.

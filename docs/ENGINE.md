@@ -15,7 +15,7 @@ Nothing needs to be run by hand. Each trigger calls the same entry point, which 
 | `cd` in zsh | entering a folder in a terminal, for Codex, Gemini, OpenCode and anything else | a marked block in `~/.zshrc` |
 | git `post-checkout`, `post-merge` | after a clone, a checkout or a pull, in repos created or cloned after install, and in repos hooked with `--existing-repos` | `~/.git-templates` |
 
-`harness init` forces a setup the engine declined or that you removed. `harness trust` moves a git repo of yours from local to full mode.
+`harness init` forces a setup the engine declined or that you removed. `harness trust` moves a git repo of yours from local to full mode. `harness status --all [DIR]` lists projects up to four levels below a folder; `harness init --all [DIR]` sets up each one and skips excluded projects.
 
 ## What counts as a project
 
@@ -38,6 +38,10 @@ Never set up:
 - a folder whose path contains a control character
 - any project with a `.harness-skip` file. In an untrusted repo where that file is committed, `harness init` leaves it in place, because local mode never deletes or writes a tracked file, and records the override in the engine's state on this machine instead; `harness remove` drops the override
 
+An empty git repository on a container folder does not enclose projects below it when it
+has no commit and no tracked paths. `harness doctor` warns about the container repository
+and suggests removing it.
+
 A folder with no git and no manifest is decided by the `is_project` question. With a Claude Code session open there, three source files are enough, or one source file plus a `src`, `app` or `lib` folder. From a `cd` alone it takes four files, or two plus such a folder; three files from a `cd` is unsure, so it is asked again at the next session or prompt. An empty folder is not a project until code appears. A folder the engine was unsure about is asked again when its contents change, or at a Claude Code prompt an hour later.
 
 ## Two modes
@@ -55,16 +59,29 @@ The engine edits tracked files only in a repository you have said is yours.
 
 ### Trust
 
-Nothing inside a repository can prove whose it is. Commit authors are text that anyone can write, so a cloned repo whose every commit carries your email looks the same as one you wrote. The engine does not guess. A git repo is trusted in one of two ways:
+Nothing inside a repository can prove whose it is. Commit authors are text that anyone can write, so a cloned repo whose every commit carries your email looks the same as one you wrote. The engine does not guess from repository content. A git repo is trusted in one of three ways:
 
 - You run `harness trust` in it (`harness untrust` reverses it). Trusted folders are listed one per line in `~/.ai-rules/trusted`, which you can also edit by hand.
 - The engine saw the folder empty and then set it up before it had git. Only a folder made on this machine is ever seen empty: `mkdir app && cd app`, or a Claude Code session opened in a new folder. Empty means nothing in it at all, dotfiles and `AGENTS.md` included; only a Finder `.DS_Store` is ignored. When you later run `git init` there, it is added to the list by itself, as long as the `.git` folder holds only what `git init` and your own commits create: default config, no remote, nothing fetched, pulled or packed, no redirect to another folder (`commondir`, worktrees, alternates), a record in the reflog for every commit, and no hooks other than git's samples and the ones in your `~/.git-templates`. A `.git` that was pulled into, or unpacked or copied in with any of those traces, is not trusted. One that was crafted to look exactly like a fresh `git init` cannot be told apart from the real thing by its files: if you unpack an archive into a folder the engine has already set up, and that archive carries a `.git`, delete it before you work there, or run `harness untrust` afterwards. The engine proves it is the same folder with a random token it wrote to `.harness/.born` at that first setup.
+- You list a host and account, such as `github.com/varun-kannan`, in `~/.ai-rules/trusted-owners`. The initial `post-checkout` of `git clone` may then trust the new checkout. The previous HEAD must be the null ref, the checkout reflog must contain only its clone entry, the engine must have no earlier state for the folder, and `origin` must be a conventional `git@host:owner/repo.git`, `ssh://git@host/owner/repo.git`, or `https://host/owner/repo.git` URL. Credentials, ports, extra path segments, encoded separators and `..` are rejected. Host and owner matching ignore case. A copied or unpacked folder with `.git` cannot qualify later.
+
+The trusted-owner threat model is narrow: the remote URL is the URL the user supplied to
+`git clone` at that moment. It is not proof that the hosting service account is controlled
+by the user, and an attacker who can change that command or the just-created checkout can
+change the decision. The rule is opt-in and records the repository in `trusted` exactly as
+`harness trust` does. `harness status` reports `trusted (clone from trusted owner)`.
 
 A folder that arrives with files in it (an unpacked download, a scaffolding tool's output) is never trusted this way, whoever runs `git init` in it. The check is on the folder, not on where its files came from: if you make an empty folder, enter it, unpack an archive into it and then run `git init`, that is your folder and it is trusted. Neither is a clone into a folder the engine saw empty, nor a folder where `git init` ran before the first file. In those, run `harness trust` once.
 
 Each line `harness trust` writes carries the folder's identity (device, inode and, on macOS, creation time) after the path, so a different folder that later takes the same path is not trusted. On a Linux disk that gives a deleted folder's inode number to a new one at once, a folder deleted and made again at the same path can be taken for the old one; there is no creation time to tell them apart. The other side of this: a trusted repo you move or rename is no longer trusted at its new path, and drops to local mode (or to skipped, if the engine's files are committed) until you run `harness trust` there. A line you write by hand has no identity and matches by path alone. Trust covers the whole repository: a project in a subfolder of a trusted repo is trusted with it, and a project inside an untrusted repo is in local mode even when it has its own manifest and the repo root is not itself a project.
 
 `harness status` shows the mode and says how to change it. `harness init` does not grant trust. A worktree of a trusted repo is trusted with it. Paths are compared in the letter case they have on disk, so `~/documents/repo` and `~/Documents/Repo` are one project on a case-insensitive disk.
+
+All six installed git hooks run an executable `<hook>.local` first, as they do elsewhere.
+In an excluded repository they then exit 0 without scanning, rewriting a commit message,
+or starting project setup. They ask the engine to apply the same path, glob and
+`.harness-skip` matching used by project setup. If that check cannot run or read the
+exclude file, the hooks keep their normal behavior.
 
 In local mode other tools (Codex, Gemini, OpenCode) do not see the block, because they read `AGENTS.md`. That is the cost of leaving a repository untouched, and `harness trust` is the way out for your own repos.
 
@@ -135,6 +152,14 @@ Not covered: a process that swaps folders for symlinks while the engine is writi
 
 `harness learn` runs at most once a day in the background from the session-start hook. It labels finished turns from Claude Code transcripts, refits the weights of the two learned questions when at least 60 outcomes exist, and rebuilds calibration. A refit trains on the oldest 70% of outcomes, is kept only when it lowers log loss on the newest 30% by more than 0.005, and moves no weight more than 1.5 from the configured value. Calibration blends the formula's probability with the observed hit rate of its range once that range has 30 outcomes, using the newest 200. Changes are written to `~/.ai-rules/logs/learn.log`. Rule text never changes automatically.
 
+The labeler reads the JSONL format Claude Code writes: main-conversation user messages
+bound turns, and assistant `tool_use` blocks name `Skill`, `Agent` or `Task`, and `Read`.
+It matches the exact skill or subagent name and the named rule or memory file suffix.
+For a model note it ignores sidechain replies and checks the model on the next main turn.
+Realistic transcript fixtures cover each form. A run with outcomes but zero hits can occur
+when none of the named pointers were used and no suggested model was selected; zero alone
+does not show a parser failure.
+
 Limits worth knowing:
 
 - Outcomes exist only where the engine acted. To see below the threshold, the two learned questions also act on 20% of unsure answers. Nothing is known about cases answered False.
@@ -145,7 +170,7 @@ Limits worth knowing:
 
 `config/harness-budgets.json`:
 
-- `session`: caps on what loads at every Claude Code session start: global rules 1,800, project rule files 1,500 (including `@` imports inside the project), skill, agent and command descriptions 2,000.
+- `session`: caps on what loads at every Claude Code session start: global rules 1,850, project rule files 1,500 (including `@` imports inside the project), skill, agent and command descriptions 2,000.
 - `project_block`: 600 for the generated block.
 - `tiers`: what `harness plan` may select per model tier.
 
@@ -172,7 +197,7 @@ In Claude Code the prompt hook names rules, skills, subagents or memory files on
 | Path | What |
 |---|---|
 | `releases/`, `current` | installed copies; `bin`, `engine`, `rules`, `config`, `skills`, `shell`, `agents`, `RULES.md` are links into `current`, so an install switches all of them at once. The newest three are kept |
-| `harness-exclude`, `trusted` | yours to edit; never overwritten by the installer. `trusted` is also written by `harness trust`, `harness untrust` and the born-here rule |
+| `harness-exclude`, `trusted`, `trusted-owners` | yours to edit; never overwritten by the installer. `trusted` is also written by `harness trust`, `harness untrust`, the born-here rule and trusted-owner clones |
 | `data/` | learned weights, calibration, per-project state (keyed by the folder's device and inode, so a new folder at an old path starts fresh), locks |
 | `state/` | per-session state for the Claude Code hooks, removed after 7 days |
 | `logs/` | `decisions.jsonl`, `outcomes.jsonl`, `routing.jsonl`, `learn.log`, `learn-runs.log`, `self-update.log`. `decisions.jsonl` and `outcomes.jsonl` rotate at about 2 MB and `routing.jsonl` at about 1 MB; the five newest rotated files of each are kept. None holds prompt text. The decision log holds project paths, transcript paths and session ids |

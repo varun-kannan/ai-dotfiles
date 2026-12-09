@@ -5,11 +5,11 @@ Projects are set up and kept current automatically: at Claude Code session start
 on each prompt, on cd in zsh, and after git clone, checkout and merge. These
 commands are for looking and for overrides.
 
-    harness status [DIR]            what the engine sees and has done here
+    harness status [--all] [DIR]    what the engine sees and has done here, or list projects
     harness doctor [DIR]            session-start token load against the caps, install health (exit 1 on a failure)
     harness trust [DIR]             this repo is yours: the engine may write AGENTS.md and CLAUDE.md and run fieldbook
     harness untrust [DIR]           back to local mode: nothing git tracks is touched
-    harness init [DIR]              set a project up now, even if the engine declined or you removed the block
+    harness init [--all] [DIR]      set one project up now, or every project under DIR
     harness remove [DIR]            delete what the engine wrote here and keep it out (.harness-skip)
     harness plan --task TEXT [DIR]  which rules, skills, agents and memory fit a task
     harness eval                    decision engine report from labelled outcomes
@@ -47,7 +47,8 @@ import engine  # noqa: E402
 from engine import decide, doctor, generate, outcomes, project, safefs  # noqa: E402
 
 
-OPTIONS = {"plan": ("--task",), "auto": ("--trigger", "--cwd")}
+OPTIONS = {"plan": ("--task",), "auto": ("--trigger", "--cwd", "--previous-head"),
+           "status": ("--all",), "init": ("--all",), "excluded": ("--cwd",)}
 FAILED_ACTIONS = ("unsafe", "damaged", "skipped", "busy", "error")
 
 
@@ -64,6 +65,10 @@ def parse(cmd, args):
         if a == "--":
             positional += args[i + 1:]
             break
+        if a in ("--all",) and a in allowed:
+            options[a] = True
+            i += 1
+            continue
         if a.split("=", 1)[0] in allowed and "=" in a:
             options[a.split("=", 1)[0]] = a.split("=", 1)[1]
             i += 1
@@ -78,7 +83,7 @@ def parse(cmd, args):
         else:
             positional.append(a)
             i += 1
-    limit = 0 if cmd in ("eval", "learn", "auto") else 1
+    limit = 0 if cmd in ("eval", "learn", "auto", "excluded") else 1
     if len(positional) > limit:
         raise Usage("too many arguments for %s" % cmd)
     return positional, options
@@ -99,6 +104,7 @@ def status(root, why):
     print("project   %s (%s)" % (root, why))
     print("excluded  %s" % ("yes" if excluded else "no"))
     print("mode      %s" % ("full (no git yet)" if repo is None else
+                            "full (trusted (clone from trusted owner))" if trusted and state.get("trust_reason") == "clone from trusted owner" else
                             "full (trusted)" if trusted else
                             "local: nothing git tracks is touched. Run `harness trust` if this repo is yours"))
     print("state     %s" % ("you removed the block; the engine stays out until `harness init`" if state.get("removed") else
@@ -114,6 +120,22 @@ def status(root, why):
     print("memory    %s" % memory)
     if engine.harness_off():
         print("engine    switched off (~/.ai-rules/harness.off or AI_HARNESS_OFF=1)")
+
+
+def _hooks(root):
+    repo = project.enclosing_repo(root)
+    names = ("pre-commit", "commit-msg", "pre-applypatch", "applypatch-msg", "post-checkout", "post-merge")
+    return bool(repo) and all(os.access(repo / ".git" / "hooks" / name, os.X_OK) for name in names)
+
+
+def _all_line(root):
+    excluded = project.is_excluded(root, project.load_excludes(engine.SHARED / "harness-exclude"))
+    state = generate._load_state(root)
+    repo = project.enclosing_repo(root)
+    mode = "full" if repo is None or generate.is_trusted(root) else "local"
+    label = "removed" if state.get("removed") else "set-up" if state.get("setup") else "not-set-up"
+    print("%s\tmode=%s\tstate=%s\texcluded=%s\thooks=%s" %
+          (root, mode, label, "yes" if excluded else "no", "yes" if _hooks(root) else "no"))
 
 
 def _report(r, root):
@@ -143,7 +165,7 @@ def main(argv):
         print(__doc__.strip())
         return 0
     cmd, args = argv[0], argv[1:]
-    if cmd not in ("status", "doctor", "trust", "untrust", "init", "remove", "plan", "eval", "learn", "auto"):
+    if cmd not in ("status", "doctor", "trust", "untrust", "init", "remove", "plan", "eval", "learn", "auto", "excluded"):
         print("harness: unknown command %r; `harness help` lists them" % cmd, file=sys.stderr)
         return 3
     try:
@@ -156,8 +178,14 @@ def main(argv):
                 return 3
             cwd = os.path.abspath(options.get("--cwd", os.getcwd()))
             os.chdir("/")        # never work from inside a folder that may be hostile
-            generate.auto(cwd, trigger)
+            generate.auto(cwd, trigger, options.get("--previous-head"))
             return 0
+
+        if cmd == "excluded":
+            cwd = os.path.abspath(options.get("--cwd", os.getcwd()))
+            root, _ = project.locate(cwd)
+            return 0 if root is not None and project.is_excluded(
+                root, project.load_excludes(engine.SHARED / "harness-exclude")) else 1
 
         if cmd == "learn":
             print("labelled %d new outcomes" % outcomes.label())
@@ -169,7 +197,14 @@ def main(argv):
             print(json.dumps(decide.evaluate(), indent=2))
             return 0
 
-        target = _folder(positional)
+        if options.get("--all") and not positional:
+            targets = sorted({child for child in Path.home().iterdir()
+                              if child.is_dir() and child.name.lower() in project.HOME_CONTAINERS})
+            if not targets:
+                targets = [Path.home() / "Documents"]
+        else:
+            targets = [Path(_folder(positional))]
+        target = str(targets[0])
         os.chdir("/")
     except Usage as exc:
         print("harness: %s" % exc, file=sys.stderr)
@@ -178,6 +213,25 @@ def main(argv):
     if cmd == "doctor":
         lines, failed = doctor.run(target)
         print("\n".join(lines))
+        return 1 if failed else 0
+
+    if options.get("--all"):
+        roots = []
+        for scan_root in targets:
+            if scan_root.is_dir():
+                roots.extend(root for root in project.discover(scan_root) if root not in roots)
+        if cmd == "status":
+            for found in roots:
+                _all_line(found)
+            return 0
+        failed = False
+        patterns = project.load_excludes(engine.SHARED / "harness-exclude")
+        for found in roots:
+            if project.is_excluded(found, patterns):
+                print("skip: %s (excluded)" % found)
+                continue
+            result = generate.setup(found, "manual", force=True)
+            failed = bool(_report(result, found)) or failed
         return 1 if failed else 0
 
     root, why = project.locate(target)

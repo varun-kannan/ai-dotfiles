@@ -72,11 +72,11 @@ into it, so everything switches at once. The newest three releases are kept.
 
 | Path | Role |
 |---|---|
-| `bin/content-hygiene` | Scanner: hidden text, characters, placeholders, scaffolding |
+| `bin/content-hygiene` | Scanner: hidden text, characters, placeholders, scaffolding, acrostics |
 | `bin/check-deps` | Imports not declared in the project manifest (a language with no manifest at all is not checked) |
 | `bin/harness`, `bin/context-manager.py`, `engine/` | The project engine (see `docs/ENGINE.md`) |
 | `RULES.md`, `rules/` | The rules, their detail files and the domain rules |
-| `harness-exclude`, `trusted` | Yours to edit. `harness-exclude` is created once; `trusted` lists the git repos where the engine may write tracked files, and is written by `harness trust` |
+| `harness-exclude`, `trusted`, `trusted-owners` | Yours to edit. `harness-exclude` is created once; `trusted` lists repos where the engine may write tracked files; `trusted-owners` opts fresh clones from listed host/account pairs into trust |
 
 **Claude Code** (`~/.claude/`)
 
@@ -108,6 +108,11 @@ keeps its link.
 | `pre-commit` | Blocks hygiene violations in the staged content |
 | `pre-applypatch`, `applypatch-msg` | During `git am`, hand each patch to our type-marked `pre-commit` and its message to our type-marked `commit-msg`; they do nothing when the hook beside them has the wrong type, is not ours, or is a symlink |
 | `post-checkout`, `post-merge` | Keep a project's setup current; never fail the git command |
+
+Every installed hook runs an executable `<hook>.local` first. It then exits successfully
+without scanning, rewriting, or starting the engine when the repository is covered by
+`harness-exclude` or has `.harness-skip`. If the exclusion check cannot run or read its
+file, the hook keeps its earlier behavior.
 
 A hook of yours with the same name is kept as `<hook>.local` and runs first when it
 is executable; its mode is not changed, so a hook you had switched off stays off. If
@@ -195,7 +200,7 @@ mobile. Copy the text with:
 sed -n '3,$p' rules/paste-into-chat-ui.txt | pbcopy
 ```
 
-About 1,320 characters, which fits the smallest known limits:
+About 1,400 characters, which fits the smallest known limits:
 
 - **ChatGPT** - Settings, Personalization, Custom instructions, the "how should
   ChatGPT respond" box. 1,500 characters on Free and Go, 5,000 on paid plans
@@ -252,6 +257,8 @@ Blocked in every kind of file:
   opt-out marker
 - unfilled placeholders and code elided with a "rest of the implementation" comment
 - generation scaffolding: model self-reference, leaked tool tags or citations
+- model and tool names spelled by consecutive initials, or attribution phrases of at
+  least three consecutive first words
 
 Blocked in code and data, a warning in prose: bidirectional controls.
 

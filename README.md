@@ -41,7 +41,7 @@ engine/                     project engine: detection, safe file and git access,
 shell/                      zsh cd trigger
 tests/                      engine, hook, CLI and installer tests
 bin/                        only these four are installed
-  content-hygiene           scanner: hidden text, invisible chars, placeholders, scaffolding, prose tells
+  content-hygiene           scanner: hidden text, invisible chars, placeholders, scaffolding, acrostics, prose tells
   check-deps                imports not declared in the project manifest
   context-manager.py        picks which agents, skills and rules fit a task and tier budget
   harness                   project engine CLI: status, doctor, trust, untrust, init, remove, plan, eval, learn
@@ -75,13 +75,16 @@ Every project is set up automatically: open a Claude Code session in it, `cd` in
 or clone it. The engine writes a capped block with the stack, the project's own commands
 and do's and don'ts, logs its changes to `.harness/CHANGELOG.md`, and regenerates when
 the project changes. In a folder without git the block goes into `AGENTS.md`. A git repo
-gets the same only once you run `harness trust` in it, or when the engine set the folder
-up before it had git; fieldbook memory is then added if the fieldbook binary is
+gets the same once you run `harness trust` in it, when the engine set the folder up
+before it had git, or when its first clone checkout matches an account listed in
+`~/.ai-rules/trusted-owners`; fieldbook memory is then added if the fieldbook binary is
 installed. In every other git repo nothing tracked is touched: the block goes into
 `.harness/AGENTS.md`, loaded through `CLAUDE.local.md`, both hidden from git. The engine
 does not guess whose a repo is, because commit authors can be forged. Home, container
 folders, `~/.ai-rules/harness-exclude` and `.harness-skip` are left alone. `harness
-status`, `harness doctor` and `harness remove` are for looking and overriding. Details:
+status`, `harness status --all`, `harness init --all`, `harness doctor` and `harness remove`
+are for looking and overriding. Git hooks run a kept `<hook>.local` first, then do nothing
+in an excluded repository. Details:
 `docs/ENGINE.md`.
 
 In Claude Code the prompt hook can show a `[model-router]` note when the model looks much

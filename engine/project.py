@@ -497,8 +497,42 @@ def enclosing_repo(root):
         if a == h or h not in a.parents:
             return None
         if os.path.lexists(a / ".git"):
+            if is_container(a) and empty_git_repo(a):
+                continue
             return a
     return None
+
+
+def empty_git_repo(root):
+    """True for a plain repository with no commit and no tracked paths."""
+    from . import gitsafe
+
+    if git_layout(root) != (Path(root) / ".git", Path(root) / ".git"):
+        return False
+    head = gitsafe.run(root, "rev-parse", "-q", "--verify", "HEAD")
+    tracked = gitsafe.run(root, "ls-files", "-z")
+    return head is not None and head.returncode == 1 and tracked is not None \
+        and tracked.returncode == 0 and not tracked.stdout
+
+
+def discover(folder, max_depth=4):
+    """Project roots found at or below folder without following links."""
+    start = canonical(folder)
+    found, seen = [], set()
+    pending = [(start, 0)]
+    while pending:
+        current, depth = pending.pop(0)
+        root, _ = locate(current)
+        if root is not None and root not in seen and root == current:
+            found.append(root)
+            seen.add(root)
+            continue
+        if depth >= max_depth:
+            continue
+        children, _ = _child_dirs(current)
+        pending.extend((child, depth + 1) for child in children
+                       if child.name.lower() not in SKIP_PARTS)
+    return found
 
 
 def is_trusted(root, trusted):

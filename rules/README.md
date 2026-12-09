@@ -2,7 +2,7 @@
 
 Layers, applied in this order. Later layers add to earlier ones and win on conflict.
 
-1. `RULES.md`: core behavior, installed globally as CLAUDE.md, AGENTS.md, and GEMINI.md. Kept under 1,800 tokens; `detail/` holds the long sections, read only when the core names them.
+1. `RULES.md`: core behavior, installed globally as CLAUDE.md, AGENTS.md, and GEMINI.md. Kept under 1,850 tokens; `detail/` holds the long sections, read only when the core names them.
 2. `domains/security.md` and `domains/testing.md`: named in every project's generated block, to be read before a change they apply to.
 3. `domains/<language>.md` (nodejs, python, java, kotlin): named in the generated block when the project's stack matches.
 4. `detail/*.md`: long sections of the core (prose style, characters, comments, scaffolding, scope, tooling).

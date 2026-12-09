@@ -246,6 +246,9 @@ PHRASE_CHARS = 2000      # characters of a line that the phrase rules (placehold
 PER_LINE_LIMIT = 40     # findings of one kind reported per line
 CONTEXT_LINES = 3       # lines either side of a lookalike name where a real word of its script vouches for it
 SHORT_WORD = 3          # a two or three letter word made only of lookalikes is too often a real word to block on
+ACROSTIC_TARGETS = ("claude", "anthropic", "chatgpt", "openai", "gemini", "copilot", "codex", "llama",
+                    "mistral", "deepseek", "grok", "cursor")
+ACROSTIC_ACTIONS = ("generated", "written", "created", "made", "produced", "assisted")
 
 # Text hidden from a reader of the rendered page but read by a model.
 # An invisible character written out: \U000E0041, \u200b, the surrogate pair \udb40\udc41,
@@ -3055,6 +3058,88 @@ def _hidden_notes(text):
         yield m.start(), m.group(1) or m.group(2)
 
 
+def _acrostic_text(value):
+    value = re.sub(r"^[ \t]*(?:(?:>|#+|[-*+])\s*)+", "", value)
+    value = re.sub(r"^[ \t]*(?:\(?\d+[.)]|[A-Za-z][.)])\s+", "", value)
+    value = re.sub(r"^[ \t]*(?://+|/\*+|\*+|--+|;+|#+)\s*", "", value)
+    return value.strip().strip('"\'`')
+
+
+def _acrostic_units(units, out, seen):
+    clean = [(line, _acrostic_text(value)) for line, value in units]
+    letters = "".join(value[0].lower() if value and value[0].isalpha() else "\0" for _, value in clean)
+    for target in ACROSTIC_TARGETS:
+        if len(target) < 5:
+            continue
+        start = 0
+        while True:
+            start = letters.find(target, start)
+            if start < 0:
+                break
+            key = (clean[start][0], target, "letter")
+            if key not in seen:
+                seen.add(key)
+                out.append(Finding(HARD if len(target) >= 6 else SOFT, key[0], 1, "acrostic",
+                                   "line or sentence initials spell %r" % target))
+            start += 1
+
+    words = []
+    for line, value in clean:
+        match = re.match(r"[A-Za-z]+", value)
+        words.append((line, match.group(0).lower() if match else None))
+    phrases = [(action, prep, target) for action in ACROSTIC_ACTIONS for prep in ("by", "with")
+               for target in ACROSTIC_TARGETS + ("ai",)]
+    values = [word for _, word in words]
+    for phrase in phrases:
+        size = len(phrase)
+        for start in range(len(values) - size + 1):
+            if tuple(values[start:start + size]) == phrase:
+                spelled = " ".join(phrase)
+                key = (words[start][0], spelled, "word")
+                if key not in seen:
+                    seen.add(key)
+                    out.append(Finding(HARD, key[0], 1, "acrostic", "first words spell %r" % spelled))
+
+
+def _scan_acrostics(text, lines, what, spans, offsets, out):
+    seen = set()
+    if what == "code":
+        run = []
+        for index, line in enumerate(lines, 1):
+            stripped = line.lstrip()
+            pos = offsets[index - 1] + len(line) - len(stripped)
+            category = spans[pos] if stripped and spans is not None and pos < len(spans) else 0
+            eligible = category in (TEXT_COMMENT, TEXT_STRING)
+            if eligible:
+                run.append((index, stripped))
+            elif run:
+                _acrostic_units(run, out, seen)
+                run = []
+        if run:
+            _acrostic_units(run, out, seen)
+        return
+
+    run = []
+    for index, line in enumerate(lines, 1):
+        if line.strip():
+            run.append((index, line))
+        elif run:
+            _acrostic_units(run, out, seen)
+            run = []
+    if run:
+        _acrostic_units(run, out, seen)
+
+    paragraphs = []
+    for match in re.finditer(r"(?ms)(?:^|\n[ \t]*\n)([^\n].*?)(?=\n[ \t]*\n|\Z)", text):
+        paragraph = match.group(1)
+        line = text.count("\n", 0, match.start(1)) + 1
+        paragraphs.append((line, paragraph))
+        sentences = [(line + paragraph.count("\n", 0, sentence.start(1)), sentence.group(1))
+                     for sentence in re.finditer(r"(?s)(?:^|(?<=[.!?])\s+)([^.!?\n][^.!?]*[.!?]?)", paragraph)]
+        _acrostic_units(sentences, out, seen)
+    _acrostic_units(paragraphs, out, seen)
+
+
 def scan(text, name="<stdin>", marker=True, fragment=False, only_lines=None, cap=True):
     """Return (findings, skipped). Hard findings mean the content is defective."""
     # A lone CR ends a line for editors too (old Mac files), so line 32 cannot pass for line 1.
@@ -3093,6 +3178,9 @@ def scan(text, name="<stdin>", marker=True, fragment=False, only_lines=None, cap
     known = effective_ext(name, text) in KNOWN_CODE or os.path.basename(name).lower() in KNOWN_CODE_NAMES
     if what == "code" and not text.isascii():
         spans_all = text_spans(text, name)
+    if what == "code" and spans_all is None:
+        spans_all = text_spans(text, name)
+    _scan_acrostics(text, lines, what, spans_all, offsets, out)
     code_text = "".join(c for k, c in enumerate(text) if spans_all is None or not spans_all[k])
     # Distinct names: one dotless name used twice is no evidence that the file is Turkish.
     # A dotless name whose dotted form is also a name (admin and adm\u0131n) is evidence of a
@@ -3798,6 +3886,15 @@ def self_test():
         ("elision", "// ... rest of the implementation\n", "x.js", 1, 0),
         ("template", "Dear [Your Name],\n", "x.md", 1, 0),
         ("scaffold", "As an AI language model, I cannot.\n", "x.md", 1, 0),
+        ("line-acrostic", "Clear.\nLight.\nAble.\nUseful.\nDirect.\nExact.\n", "x.md", 1, 0),
+        ("list-word-acrostic", "- Generated notes\n- By hand\n- Claude reference\n", "x.md", 1, 0),
+        ("sentence-acrostic", "Care comes first. Help follows. Answers stay short. Tests prove it. Good work lasts. Plans stay clear. Tools remain useful.\n", "x.md", 1, 0),
+        ("comment-acrostic", "# Good\n# Evidence\n# Makes\n# Ideas\n# Neat\n# Intelligible\n", "x.py", 1, 0),
+        ("code-lines-not-acrostic", "class C:\n    let = 1\n    async def a():\n        using = 2\n        def d():\n            else_value = 3\n", "x.py", 0, 0),
+        ("normal-name-ok", "Claude is named normally in this sentence.\n", "x.md", 0, 0),
+        ("wrapped-prose-not-acrostic", "Configure the\nClaude API or any provider for generated\ncode or git operations.\n", "x.md", 0, 0),
+        ("short-letter-ok", "Good.\nPlain.\nText.\n", "x.md", 0, 0),
+        ("acrostic-ignore", "<!-- hygiene:ignore-file -->\nClear.\nLight.\nAble.\nUseful.\nDirect.\nExact.\n", "x.md", 0, 0),
         ("preamble-first-line", "Certainly! Here is the README.\n\n# Title\n\nBody text.\n\nMore.\n\nEnd.\n", "x.md", 1, 0),
         ("preamble-mid-text", "# Title\n\nIntro.\n\nOf course, this needs care.\n\nMore.\n\nMore.\n\nEnd.\n", "x.md", 0, 1),
         ("preamble-in-code-ok", "s = \"\"\"\nOf course, friend\n\"\"\"\n", "x.py", 0, 0),

@@ -306,6 +306,10 @@ EOT
     echo "  new   harness-exclude"
   fi
   grep -qxF "$SRC" "$SHARED/harness-exclude" 2>/dev/null || printf '%s\n' "$SRC" 2>/dev/null >> "$SHARED/harness-exclude" || return 1
+  if [ ! -e "$SHARED/trusted-owners" ]; then
+    printf '%s\n' '# Host and account names whose fresh clones are trusted, one host/owner per line.' > "$SHARED/trusted-owners" || return 1
+    echo "  new   trusted-owners"
+  fi
 }
 
 zsh_trigger() {
@@ -572,17 +576,31 @@ hook_repo() {  # $1 .git folder
 }
 
 existing_repos() {  # $1 root
-  local root="$1" g repo rc
+  local root="$1" g repo rc engine
   echo
   if [ ! -d "$root" ]; then
     echo "existing repos: $root is not a folder" >&2
     return 1
   fi
   echo "existing repos under $root"
+  engine="$SHARED/current/engine/project.py"
+  [ -f "$engine" ] || engine="$SRC/engine/project.py"
   # -maxdepth 5 finds a .git up to five levels down, which is a repo up to four levels below DIR.
   local failed=0
   while IFS= read -r -d '' g; do
     repo="${g%/.git}"
+    if python3 - "$engine" "$SHARED/harness-exclude" "$repo" <<'PY'
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(sys.argv[1]).parent.parent))
+from engine import project
+raise SystemExit(0 if project.is_excluded(sys.argv[3], project.load_excludes(sys.argv[2])) else 1)
+PY
+    then
+      echo "  skip  $repo (excluded)"
+      continue
+    fi
     if [ -n "$(git -C "$repo" config --get core.hooksPath 2>/dev/null)" ]; then
       echo "  skip  $repo (uses core.hooksPath; its hook manager owns the hooks)"
       continue

@@ -27,7 +27,7 @@
     }
   },
   "session": {
-    "global_rules": 1800,
+    "global_rules": 1850,
     "project_files": 1500,
     "descriptions": 2000
   },
