@@ -425,9 +425,9 @@ class PromptEdges(HookCase):
         self.assertIsNone(self.state("sl"))
         self.assertIn("may struggle", self.note(HARD, "sl")["systemMessage"], "the same text as a prompt does get one")
 
-    def test_model_note_at_most_once_in_five_prompts(self):
+    def test_model_note_at_most_once_per_conversation(self):
         seen = [bool(self.note(HARD, "every")) for _ in range(7)]
-        self.assertEqual(seen, [True, False, False, False, False, True, False])
+        self.assertEqual(seen, [True, False, False, False, False, False, False])
 
     def test_environment_switches(self):
         self.assertIsNone(self.note(HARD, "e1", env={"AI_ROUTER_OFF": "1"}))

@@ -5,7 +5,10 @@ Each agent, skill, domain rule and fieldbook memory file is scored against the
 task's words and the project's detected tags. plan() fills the tier budget
 (config/harness-budgets.json) from the highest score down; items marked "always"
 are kept regardless of budget. task_matches() returns only what the task's own
-words point to, which is what the Claude Code prompt hook names.
+words point to, which is what the Claude Code prompt hook names. model_advice() says
+which model tier and effort a prompt's task needs, from its task type, the files it
+touches and the project's stage in .harness/profile.md and memory bank size; the hook
+turns that into its model note.
 
 Words are compared after light stemming, so "testing" matches the tag "test" and
 "caches" matches "cache".
@@ -213,6 +216,165 @@ def plan(task, project, tier_flag="auto"):
             "warnings": warnings}
 
 
+TIERS = ("fast", "standard", "frontier")
+EFFORTS = ("low", "medium", "high")
+# Order breaks ties. Design comes first, so a prompt that is also something else gets the stronger
+# reading; small edits come before debugging, so "fix the typo" is a small edit.
+TASK_TYPES = (
+    ("design", "design task", "frontier", "high",
+     "design redesign architect architecture architectural strategy plan planning propose proposal evaluate "
+     "assess compare tradeoff tradeoffs trade-off trade-offs scalability roadmap adr"),
+    ("small_edit", "small edit", "fast", "low",
+     "typo typos spelling rename format formatting indent indentation whitespace capitalize sort bump tweak "
+     "lint commit push reword wording"),
+    ("debugging", "debugging task", "standard", "high",
+     "debug debugging bug bugs fix fixing error errors fail failing failed failure broken crash crashing "
+     "exception traceback regression flaky intermittent race deadlock leak corruption investigate diagnose "
+     "hang hangs segfault"),
+    ("refactor", "refactor", "standard", "medium",
+     "refactor refactoring restructure reorganize cleanup simplify extract deduplicate decouple modularize "
+     "migrate rewrite consolidate"),
+    ("docs", "docs task", "standard", "medium",
+     "doc docs documentation document readme changelog docstring docstrings comment comments jsdoc tutorial"),
+    ("question", "question", "fast", "low", "explain understand difference mean means"),
+)
+QUESTION_START = {"what", "how", "why", "where", "which", "when", "who", "is", "are", "does", "do", "can",
+                  "could", "should", "would"}
+HARD_WORDS = {"race", "deadlock", "intermittent", "corruption", "concurrency", "nondeterministic"}
+SCOPE_WORDS = {"across", "codebase", "everywhere", "entire", "whole", "repo-wide", "project-wide"}
+CODE_EXTENSIONS = {"py", "js", "ts", "tsx", "jsx", "mjs", "go", "rs", "java", "kt", "rb", "php", "c", "h", "cpp",
+                   "cs", "swift", "md", "json", "yml", "yaml", "toml", "sh", "sql", "html", "css", "scss", "vue",
+                   "svelte"}
+STAGES = {"prototype": 0.0, "mvp": 0.33, "growth": 0.67, "scale": 1.0}
+COMPLEX = 0.67             # from the growth stage on, non-trivial work moves up a tier
+BANK_LARGE_BYTES = 75_000  # a memory bank this large counts as a complex project too
+WIDE_FILES = 3             # files named or implied before a task counts as wide
+BANKS = (".harness/memory/bank", ".fieldbook/bank")
+
+
+def _keyword_stems(text):
+    return {stem(w) for w in text.split()}
+
+
+TASK_STEMS = {kind: _keyword_stems(words) for kind, _l, _t, _e, words in TASK_TYPES}
+HARD_STEMS = _keyword_stems(" ".join(HARD_WORDS))
+
+
+def task_type(prompt):
+    """(task type or None, gap) where gap is how far the winning type leads the runner-up, 0-1."""
+    words = task_words(prompt)
+    scores = {kind: len(TASK_STEMS[kind] & words) for kind, *_ in TASK_TYPES}
+    # The shape of a question counts only when no task word does: "why is the build failing?" is debugging.
+    if not any(scores.values()):
+        first = re.findall(r"[a-z']+", prompt.lower()[:40])
+        scores["question"] = int(bool(first) and first[0] in QUESTION_START) + int(prompt.rstrip().endswith("?"))
+    ranked = sorted(scores.values(), reverse=True)
+    if ranked[0] == 0:
+        return None, 0.0
+    kind = next(k for k, *_ in TASK_TYPES if scores[k] == ranked[0])
+    return kind, min(ranked[0] - ranked[1], 2) / 2.0
+
+
+def files_touched(prompt):
+    """Files a prompt names, plus WIDE_FILES when it says the change spreads across the project."""
+    named = set()
+    for token in re.findall(r"[^\s,;:()\[\]{}'\"`]+(?:://[^\s,;()\[\]{}'\"`]*)?", prompt):
+        token = token.strip(".-/")
+        if "://" in token or not token:
+            continue
+        ext = token.rsplit(".", 1)[-1].lower() if "." in token else ""
+        if ("/" in token and re.search(r"\w/\w", token)) or (ext in CODE_EXTENSIONS and len(token) > len(ext) + 1):
+            named.add(token)
+    wide = bool(SCOPE_WORDS & set(re.findall(r"[a-z-]+", prompt.lower())))
+    return len(named) + (WIDE_FILES if wide else 0)
+
+
+def project_stage(project):
+    """The stage named in .harness/profile.md: on the line that says stage, or on the next line
+    when that one is only a label or heading ("## Stage")."""
+    text = safefs.read_text(project, Path(project) / ".harness" / "profile.md", limit=65536) or ""
+    lines = [x for x in text.splitlines() if x.strip()]
+    for i, line in enumerate(lines):
+        if re.search(r"\bstage\b", line, re.I):
+            bare = re.sub(r"[\W_]", "", line.lower()) == "stage"
+            candidate = lines[i + 1] if bare and i + 1 < len(lines) else line
+            m = re.search(r"\b(prototype|mvp|growth|scale)\b", candidate, re.I)
+            return m.group(1).lower() if m else None
+    return None
+
+
+def bank_bytes(project):
+    """Size of the project's memory bank. Only names and sizes are read, so a FIFO cannot block it."""
+    for rel in BANKS:
+        bank = Path(project) / rel
+        if not safefs.is_dir(project, bank):
+            continue
+        total = 0
+        try:
+            safefs.inside(project, bank)
+            with os.scandir(bank) as entries:
+                for count, entry in enumerate(entries):
+                    if count >= 500:
+                        break
+                    if entry.name.endswith(".md") and entry.is_file(follow_symlinks=False):
+                        total += entry.stat(follow_symlinks=False).st_size
+        except (safefs.Unsafe, OSError):
+            continue
+        return total
+    return 0
+
+
+def model_advice(prompt, project=None, use_project=True):
+    """Which tier, model and effort a prompt's task needs, or None when the prompt names no task type.
+
+    The task type sets a base tier. A growth or scale project (or a large memory bank), a task
+    spread over several files, and words for hard-to-reproduce faults each move it up one tier.
+    use_project=False ignores .harness/ and the bank: in a repository the engine did not set up,
+    they are the repository's, not the user's.
+    """
+    kind, gap = task_type(prompt)
+    if kind is None:
+        return None
+    _kind, label, tier, effort, _words = next(t for t in TASK_TYPES if t[0] == kind)
+    stage, complexity = None, 0.0
+    if project is not None and use_project:
+        project = Path(project).resolve()
+        stage = project_stage(project)
+        complexity = max(STAGES.get(stage, 0.0), COMPLEX if bank_bytes(project) >= BANK_LARGE_BYTES else 0.0)
+    files = files_touched(prompt)
+    raised = []
+    if complexity >= COMPLEX and kind != "small_edit":
+        raised.append("project")
+    if files >= WIDE_FILES:
+        raised.append("files")
+    if HARD_STEMS & task_words(prompt) or "root cause" in prompt.lower():
+        raised.append("hard")
+    tier = TIERS[min(len(TIERS) - 1, TIERS.index(tier) + len(raised))]
+    effort = EFFORTS[min(len(EFFORTS) - 1, EFFORTS.index(effort) + (1 if raised else 0))]
+    budgets, _ = configs()
+    model = budgets.get("tiers", {}).get(tier, {}).get("model")
+    return {"task": kind, "label": label, "gap": gap, "tier": tier, "model": model if isinstance(model, str) else None,
+            "effort": effort, "stage": stage, "complexity": round(complexity, 2), "files": files, "raised": raised}
+
+
+def subagent_names():
+    _, relevance = configs()
+    return sorted(n for n in relevance.get("agents", {}) if isinstance(n, str))
+
+
+def delegates(prompt):
+    """Whether a prompt hands work to a subagent: it says subagent, or names one of ours as an agent.
+    Single-word names (tester, planner) count only beside "agent", since they are ordinary words."""
+    low = prompt.lower()
+    if re.search(r"\bsub-?agents?\b", low):
+        return True
+    for name in subagent_names():
+        pattern = re.escape(name) + (r"\b" if "-" in name else r"\s+agents?\b")
+        if re.search(r"\b" + pattern, low):
+            return True
+    return False
+
+
 def task_matches(task, project, per_category=4, use_config=True):
     """Items the task's own words point to (not project tags, not always-on items), best first.
 
@@ -278,6 +440,13 @@ def self_test():
         os.remove(proj / ".harness" / "config.json")
         os.mkfifo(proj / ".harness" / "config.json")
         check("FIFO config does not hang", project_config(proj) == {})
+
+        refactor = "refactor the payment module"
+        check("task type picks the tier", model_advice(refactor, proj)["tier"] == "standard")
+        (proj / ".harness" / "profile.md").write_text("Stage: scale\n", encoding="utf-8")
+        check("a scale-stage project moves the task up", model_advice(refactor, proj)["tier"] == "frontier")
+        check("no task word gives no advice", model_advice("look at this for me") is None)
+        check("delegation by subagent name", delegates("ask the tester agent to run it") and not delegates(refactor))
 
     for label in failures:
         print("FAIL", label)

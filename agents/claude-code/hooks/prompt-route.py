@@ -36,7 +36,6 @@ SHARED = Path(os.environ.get("AI_RULES_HOME") or Path.home() / ".ai-rules")
 MIN_PROMPT_CHARS = 20     # shorter prompts are continuations ("yes", "push it")
 LONG_PROMPT_CHARS = 1500  # a long prompt carries real context; do not suggest a cheaper model
 EARLY_PROMPTS = 3         # after this, switching to a cheaper model discards a warm prompt cache
-SUGGEST_EVERY = 5         # prompts between model suggestions
 TAIL_CHUNK = 256_000
 TAIL_MAX = 4_000_000
 RANK = {"fast": 0, "standard": 1, "frontier": 2}
@@ -106,7 +105,7 @@ def last_model(transcript_path):
 def tier_for_model(model, router):
     if not model:
         return None
-    for tier, info in router.MODELS.items():
+    for tier, info in (router.MODELS.items() if router else ()):
         if info["id"] == model:
             return tier
     low = model.lower()
@@ -119,34 +118,81 @@ def tier_for_model(model, router):
     return None
 
 
-def model_note(prompt, model, current, n_prompt, router, decide, ctx):
-    """Return (message or None, suggested model id or None)."""
-    rec, analysis = router.analyze_complexity(prompt)
-    scores = analysis["scores"]
-    if rec == current or not analysis.get("keywords"):
-        return None, None             # same tier, or no word in the prompt that the router scores
-    ordered = sorted(scores.values(), reverse=True)
+def family(model_id):
+    """The short name a subagent request takes (haiku, sonnet, opus), else the id itself."""
+    low = model_id.lower()
+    return next((f for f in ("haiku", "sonnet", "opus", "fable") if f in low), model_id)
+
+
+def model_note(advice, model, current, n_prompt, router, decide, ctx, long_prompt=False, subagent=False):
+    """Return (message or None, suggested model id or None) for the loader's advice on one prompt."""
+    rec = advice["tier"]
+    if rec == current:
+        return None, None
     down = RANK[rec] < RANK[current]
-    new = router.MODELS[rec]
-    d = decide.decide("model_suggestion_useful", {
-        "gap": min(ordered[0] - ordered[1], 4) / 4.0,
-        "down_late": int(down and n_prompt > EARLY_PROMPTS),
-        "down_long": int(down and len(prompt) > LONG_PROMPT_CHARS),
-    }, ctx=dict(ctx, suggested=new["id"]))
+    if down and n_prompt > EARLY_PROMPTS:
+        return None, None             # switching down now discards a warm prompt cache for little saving
+    known = {m["id"]: m for m in router.MODELS.values()} if router else {}
+    new_id = advice.get("model") or (router.MODELS[rec]["id"] if router else None)
+    if not new_id:
+        return None, None
+    signals = {"gap": advice["gap"], "steps": abs(RANK[rec] - RANK[current]) / 2.0, "down_long": int(down and long_prompt)}
+    if not subagent:
+        signals["first_prompt"] = int(n_prompt == 1)
+    d = decide.decide("subagent_model_useful" if subagent else "model_suggestion_useful", signals,
+                      ctx=dict(ctx, suggested=new_id))
     if d["answer"] is not True:
         return None, None
-    known = {m["id"]: m for m in router.MODELS.values()}
-    if down:
+    name = known[new_id]["name"] if new_id in known else new_id
+    what = advice["label"]
+    if "project" in advice.get("raised", ()):
+        what += " in a %s-stage project" % advice["stage"] if advice.get("stage") else " in a large project"
+    if subagent:
+        text = ("[model-router] The subagent work here reads as a %s: %s fits it, effort %s. Ask for model: %s when it starts."
+                % (what, name, advice["effort"], family(new_id)))
+    elif down:
         price = ""
-        if model in known:
-            ratio = max(1, round(known[model]["output_cost"] / new["output_cost"]))
+        if model in known and new_id in known:
+            ratio = max(1, round(known[model]["output_cost"] / known[new_id]["output_cost"]))
             price = " at about 1/%d of the per-token price" % ratio
-        text = ("[model-router] This reads as a %s task and you are on %s. %s would handle it%s. Switch with: /model %s"
-                % (rec, model, new["name"], price, new["id"]))
+        text = ("[model-router] This reads as a %s and you are on %s. %s would handle it%s, effort %s. Switch with: /model %s"
+                % (what, model, name, price, advice["effort"], new_id))
     else:
-        text = ("[model-router] This reads as a %s task and you are on %s, which may struggle with it. "
-                "Consider: /model %s" % (rec, model, new["id"]))
-    return text, new["id"]
+        text = ("[model-router] This reads as a %s and you are on %s, which may struggle with it. "
+                "Consider: /model %s, effort %s" % (what, model, new_id, advice["effort"]))
+    return text, new_id
+
+
+def model_step(state, prompt, model, current, router, cm, decide, ctx, root, use_project):
+    """The model note for this prompt, if any, keeping the once-per-conversation record in state.
+
+    The main conversation gets one note at most: on the first counted prompt, or later while
+    the conversation is young (EARLY_PROMPTS) when the tier the task needs moved since the last
+    prompt. A prompt that hands work to a subagent may get its own note later too, since the
+    subagent starts with an empty cache, but not the same suggestion twice running, and never a
+    cheaper model after EARLY_PROMPTS.
+    """
+    advice = cm.model_advice(prompt, root, use_project=use_project)
+    previous = state.get("want")
+    if advice is None:
+        return None
+    state["want"] = advice["tier"]
+    long_prompt = len(prompt) > LONG_PROMPT_CHARS
+    if cm.delegates(prompt):
+        if state.get("sub_noted") == advice["tier"]:
+            return None
+        text, _ = model_note(advice, model, current, state["n"], router, decide, ctx, long_prompt, subagent=True)
+        if text:
+            state["sub_noted"] = advice["tier"]
+        return text
+    if state.get("noted") or state["n"] > EARLY_PROMPTS:
+        return None
+    if state["n"] > 1 and advice["tier"] == previous:
+        return None                   # the same kind of work as before: no new reason to speak
+    text, _ = model_note(advice, model, current, state["n"], router, decide, ctx, long_prompt)
+    if text:
+        state["noted"] = True
+    return text
 
 
 def pointer_text(fresh):
@@ -228,14 +274,13 @@ def run(data):
         state["n"] = state.get("n", 0) + 1
         model = last_model(transcript) or state.get("model")
         record["model"] = model
-        current = tier_for_model(model, router) if router else None
-        if router and current and state["n"] - state.get("last_suggest", -SUGGEST_EVERY) >= SUGGEST_EVERY:
+        current = tier_for_model(model, router)
+        if cm is not None and current:
             try:
-                message, _ = model_note(prompt, model, current, state["n"], router, decide, ctx)
-            except Exception:
+                message = model_step(state, prompt, model, current, router, cm, decide, ctx, root,
+                                     result.get("action") in ("current", "setup", "updated"))
+            except (Exception, SystemExit):
                 message = None
-            if message:
-                state["last_suggest"] = state["n"]
 
         if cm is not None and not context and root is not None:
             try:
@@ -296,6 +341,10 @@ def self_test():
     if router is None:
         print("FAIL router not found under", SHARED)
         return 1
+    cm = load_module(SHARED / "bin" / "context-manager.py", "context_manager")
+    if cm is None:
+        print("FAIL context-manager not found under", SHARED)
+        return 1
     with tempfile.TemporaryDirectory() as tmp:
         engine.configure(tmp)            # decisions made here must not land in the real logs
         check("tier by exact id", tier_for_model("claude-opus-5-5", router) == "frontier")
@@ -303,14 +352,22 @@ def self_test():
         check("unknown model has no tier", tier_for_model("gpt-x", router) is None)
         simple = "format this json list and sort the keys then validate it"
         hard = "design the architecture and evaluate and compare strategy options for the research platform"
-        text, model = model_note(simple, "claude-opus-5-5", "frontier", 1, router, decide, {})
+        easy, tough = cm.model_advice(simple), cm.model_advice(hard)
+        text, model = model_note(easy, "claude-opus-5-5", "frontier", 1, router, decide, {})
         check("simple task on frontier suggests a cheaper model", bool(text) and model == "claude-haiku-5-5")
-        text, _ = model_note(simple, "claude-opus-5-5", "frontier", 9, router, decide, {})
+        check("the note gives an effort level on one line", bool(text) and "effort low" in text and "\n" not in text)
+        text, _ = model_note(easy, "claude-opus-5-5", "frontier", 9, router, decide, {})
         check("no cheaper-model note late in a session", text is None)
-        text, _ = model_note(hard, "claude-haiku-5-5", "fast", 9, router, decide, {})
+        text, _ = model_note(tough, "claude-haiku-5-5", "fast", 9, router, decide, {})
         check("hard task on fast suggests a stronger model at any point", bool(text) and "may struggle" in text)
-        text, _ = model_note(simple, "claude-opus-4-1", "frontier", 1, router, decide, {})
+        text, _ = model_note(easy, "claude-opus-4-1", "frontier", 1, router, decide, {})
         check("note names the model actually in use", bool(text) and "claude-opus-4-1" in text)
+        state = {"n": 1}
+        first = model_step(state, hard, "claude-haiku-5-5", "fast", router, cm, decide, {}, None, False)
+        state["n"] = 2
+        again = model_step(state, "refactor the payment module and its tests", "claude-haiku-5-5", "fast", router, cm,
+                           decide, {}, None, False)
+        check("one model note per conversation", bool(first) and again is None)
 
         tpath = Path(tmp) / "t.jsonl"
         tpath.write_text("\n".join([
