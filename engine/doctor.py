@@ -7,12 +7,11 @@ import json
 import os
 import re
 import shlex
-import statistics
 import subprocess
 import time
 from pathlib import Path
 
-from . import BASE, SHARED, generate, harness_off, project, safefs, tokens
+from . import BASE, SHARED, generate, harness_off, project, safefs, token_usage, tokens
 
 # What install.sh copies, as (path in the repo, path in an installed release).
 SYNCED = (("bin", "bin"), ("engine", "engine"), ("rules", "rules"), ("config", "config"), ("skills", "skills"),
@@ -69,30 +68,8 @@ def project_tokens(root):
 
 def measured_first_turn(root, days=30):
     """Median context size of the first response in recent Claude Code sessions for this project."""
-    folder = Path.home() / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(root))
-    cutoff, totals = time.time() - days * 86400, []
-    for path in glob.glob(str(folder / "*.jsonl")):
-        try:
-            if os.path.getmtime(path) < cutoff:
-                continue
-            with open(path, encoding="utf-8", errors="replace") as fh:
-                for i, line in enumerate(fh):
-                    if i > 400:
-                        break
-                    try:
-                        o = json.loads(line)
-                    except ValueError:
-                        continue
-                    m = o.get("message") if isinstance(o, dict) else None
-                    u = m.get("usage") if isinstance(m, dict) else None
-                    if isinstance(u, dict) and m.get("role") == "assistant" and not o.get("isSidechain"):
-                        t = sum(u.get(k, 0) or 0 for k in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"))
-                        if t:
-                            totals.append(t)
-                            break
-        except OSError:
-            pass
-    return (int(statistics.median(totals)), len(totals)) if totals else (None, 0)
+    found = token_usage.sessions(token_usage.transcript_dirs(root), since=time.time() - days * 86400)
+    return token_usage.median_first_turn(found)
 
 
 def _files(base, rel):
@@ -279,12 +256,20 @@ def run(cwd):
             reason = ("excluded" if excluded else "you removed it; `harness init` brings it back" if state.get("removed")
                       else state.get("blocked") or "not set up yet")
             lines.append("  --   no generated block (%s)" % reason)
-        median, n = measured_first_turn(root)
+        # One read of the transcripts serves both the 30-day median and the 7-day growth check.
+        found = token_usage.sessions(token_usage.transcript_dirs(root), since=time.time() - 30 * 86400)
+        median, n = token_usage.median_first_turn(found)
         if median:
+            lines.append("  %-4s %-36s %6d  measured, median of %d sessions in 30 days" % ("--", "whole first turn", median, n))
+            grown = token_usage.grew(found)
+            if grown:
+                lines.append("  WARN measured first turn grew %d%% over the previous 7-day median (%d -> %d);"
+                             % (round(grown["change"] * 100), grown["previous"], grown["recent"]))
+                lines.append("       `harness tokens --project %s --compare YYYY-MM-DD` shows the change" % root)
             lines.append("")
             lines.append("Measured: median first-turn context over %d recent sessions here is %d tokens." % (n, median))
             lines.append("The harness accounts for about %d of that. The rest is Claude Code itself, tool and" % harness_total)
-            lines.append("MCP schemas, plugins, and the first prompt.")
+            lines.append("MCP schemas, plugins, and the first prompt. `harness tokens --project %s` splits it." % root)
 
     lines.append("")
     lines.append("Install")

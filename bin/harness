@@ -7,6 +7,8 @@ commands are for looking and for overrides.
 
     harness status [--all] [DIR]    what the engine sees and has done here, or list projects
     harness doctor [DIR]            session-start token load against the caps, install health (exit 1 on a failure)
+    harness tokens [--project PATH] [--since 7d] [--compare YYYY-MM-DD] [--json]
+                                    measured tokens per project from Claude Code transcripts (numbers only)
     harness trust [DIR]             this repo is yours: the engine may write AGENTS.md and CLAUDE.md and run fieldbook
     harness untrust [DIR]           back to local mode: nothing git tracks is touched
     harness init [--all] [DIR]      set one project up now, or every project under DIR
@@ -44,11 +46,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import engine  # noqa: E402
-from engine import decide, doctor, generate, outcomes, project, safefs  # noqa: E402
+from engine import decide, doctor, generate, outcomes, project, safefs, token_usage  # noqa: E402
 
 
 OPTIONS = {"plan": ("--task",), "auto": ("--trigger", "--cwd", "--previous-head"),
-           "status": ("--all",), "init": ("--all",), "excluded": ("--cwd",)}
+           "status": ("--all",), "init": ("--all",), "excluded": ("--cwd",),
+           "tokens": ("--project", "--since", "--compare", "--json")}
 FAILED_ACTIONS = ("unsafe", "damaged", "skipped", "busy", "error")
 
 
@@ -65,7 +68,7 @@ def parse(cmd, args):
         if a == "--":
             positional += args[i + 1:]
             break
-        if a in ("--all",) and a in allowed:
+        if a in ("--all", "--json") and a in allowed:
             options[a] = True
             i += 1
             continue
@@ -83,7 +86,7 @@ def parse(cmd, args):
         else:
             positional.append(a)
             i += 1
-    limit = 0 if cmd in ("eval", "learn", "auto", "excluded") else 1
+    limit = 0 if cmd in ("eval", "learn", "auto", "excluded", "tokens") else 1
     if len(positional) > limit:
         raise Usage("too many arguments for %s" % cmd)
     return positional, options
@@ -165,7 +168,8 @@ def main(argv):
         print(__doc__.strip())
         return 0
     cmd, args = argv[0], argv[1:]
-    if cmd not in ("status", "doctor", "trust", "untrust", "init", "remove", "plan", "eval", "learn", "auto", "excluded"):
+    if cmd not in ("status", "doctor", "trust", "untrust", "init", "remove", "plan", "eval", "learn", "auto", "excluded",
+                   "tokens"):
         print("harness: unknown command %r; `harness help` lists them" % cmd, file=sys.stderr)
         return 3
     try:
@@ -195,6 +199,15 @@ def main(argv):
 
         if cmd == "eval":
             print(json.dumps(decide.evaluate(), indent=2))
+            return 0
+
+        if cmd == "tokens":
+            # Without --since, a comparison looks at every session so both sides of the date are there.
+            since = options.get("--since") or (None if options.get("--compare") else "30d")
+            try:
+                print(token_usage.report(options.get("--project"), since, options.get("--compare"), bool(options.get("--json"))))
+            except token_usage.Usage as exc:
+                raise Usage(str(exc))
             return 0
 
         if options.get("--all") and not positional:
