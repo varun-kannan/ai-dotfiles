@@ -13,5 +13,5 @@ Review the staged changes before they are committed, and record the result as a 
    `{"status": "done", "report": "<its report path>", "findings": [{"id": "S1", "severity": "critical|high|medium|low|info", "title": "...", "file": "path", "line": 0, "status": "open"}]}`
    New findings are `open`. Mark one `accepted` only when the user accepts the risk in this conversation, and `fixed` only when the staged diff removes it.
 5. If a subagent is not available, set its section's status to `skipped` with an empty report, and say so.
-6. Paths in the stamp are relative to the repository root. Run `~/.ai-rules/bin/harness review --status` again: it rejects a malformed stamp and prints the verdict. Fix the stamp until it reads it.
+6. Paths in the stamp are relative to the repository root. Run `~/.ai-rules/bin/harness review --status` again: it reports a malformed stamp with what is wrong in it, or prints the verdict. A malformed stamp counts as no review. Fix the stamp until `--status` reads it without a problem.
 7. Summarize: QC counts, security findings by severity, every open critical or high finding with file and line, the report and stamp paths, and whether the commit may go ahead. Open critical or high findings block the commit; everything else is a warning.

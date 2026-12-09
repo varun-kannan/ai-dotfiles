@@ -15,7 +15,7 @@ Scope is what the caller gives you: a diff, a path, or with nothing given the st
 
 Bash is for reading only: `git diff`, `git log`, `git show`, `git ls-files`, and the project's own test listing (for example `pytest --collect-only -q` or `go test -list .`). Never run a command that writes files, installs packages, starts services or reaches the network.
 
-Read `.harness/profile.md` for the stage and requirements, and the bank under `.harness/memory/bank/` for decisions, conventions and past errors that touch the changed code. Write down:
+Read `.harness/profile.md` for the stage and requirements, and the bank under `.harness/memory/bank/` (or `.fieldbook/bank/` when `.harness/memory/bank/` does not exist yet) for decisions, conventions and past errors that touch the changed code. Write down:
 - what changed, in plain words, file by file
 - dependents: callers, importers, consumers of any changed API, schema or file format (find them with Grep)
 - risk: what breaks for users if this change is wrong, and how likely that is
@@ -46,7 +46,7 @@ Pass cases cover each changed behaviour on valid input. Fail and error cases cov
 
 Write `.harness/qc/<YYYY-MM-DD>-<slug>.md`, with the slug taken from the change (`checkout-retry`, not `changes`). Sections in this order: Change analysis, Catalogue files loaded, Pass cases, Fail and error cases, Rare cases, Regression list, Coverage, Untested, Automate (the case IDs for the tester agent, each with a suggested test name), Manual checklist (`- [ ] R3 ...` lines for cases only a person can run).
 
-When you find a real bug, not a hypothetical one, append it to the bank's errors file: the file in `.harness/memory/bank/` whose name contains `error`, or `06-gotchas.md` when none does. Use a dated entry with the symptom, the trigger, the file and line, and the case ID that catches it, so it becomes a permanent case. Write the file back with every existing line unchanged and the entry added at the end.
+When you find a real bug, not a hypothetical one, append it to the bank's errors file: the first file, in name order, in `.harness/memory/bank/` whose name contains `error`, `pitfall` or `gotcha` (so `06-gotchas.md` comes before `13-errors.md`), or a new `13-errors.md` when none does. The engine reads pitfalls by the same rule. Use `.fieldbook/bank/` in place of `.harness/memory/bank/` when only the former exists. Use a dated entry with the symptom, the trigger, the file and line, and the case ID that catches it, so it becomes a permanent case. Write the file back with every existing line unchanged and the entry added at the end.
 
 A new rare case that the catalogue does not have goes in the same errors file, tagged `rare-case candidate`, with trigger, symptom, how to reproduce and expected safe behaviour.
 

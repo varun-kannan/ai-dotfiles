@@ -1,5 +1,5 @@
 {
-  "_note": "Token budgets. tiers: what bin/context-manager.py may select per model tier. session: caps on what loads at every session start, checked by harness doctor. project_block: cap on the generated AGENTS.md block. context: cap on .harness/context.md, trimmed by priority to fit. area_rule: cap on each generated .claude/rules/<area>.md. session_summary_chars and subagent_brief_chars: caps, in characters, on the session-start summary and the subagent brief. harness doctor checks each one. Estimates use chars/4.",
+  "_note": "Token budgets. tiers: what bin/context-manager.py may select per model tier. session: caps on what loads at every session start, checked by harness doctor. project_block: cap on the generated AGENTS.md block. context: cap on .harness/context.md, trimmed by priority to fit. The two stay well under session.project_files so fieldbook's own block and the user's text fit beside them. area_rule: cap on each generated .claude/rules/<area>.md. session_summary_chars and subagent_brief_chars: caps, in characters, on the session-start summary and the subagent brief. harness doctor checks each one. Estimates use chars/4.",
   "tiers": {
     "fast": {
       "model": "claude-haiku-5-5",
@@ -31,8 +31,8 @@
     "project_files": 1500,
     "descriptions": 2000
   },
-  "project_block": 600,
-  "context": 900,
+  "project_block": 450,
+  "context": 700,
   "area_rule": 400,
   "session_summary_chars": 1200,
   "subagent_brief_chars": 1000

@@ -273,13 +273,22 @@ def profile(root):
     if text is None:
         return "", "", []
     stage = purpose = ""
-    for line in text.splitlines():
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
         low = line.lower()
-        if not stage and "stage" in low:
+        # The architect writes "## Purpose" with the text below it; older profiles say "Purpose: text".
+        heading = re.match(r"#+[ \t]*(stage|purpose)[ \t]*:?[ \t]*$", low.strip())
+        if heading:
+            line = next((x for x in lines[i + 1:] if x.strip()), "")
+            line = "" if line.lstrip().startswith("#") else line
+            low = line.lower()
+        if not stage and ("stage" in low or (heading and heading.group(1) == "stage")):
             m = re.search(r"\b(%s)\b(.*)$" % "|".join(STAGES), low)
             if m:
-                stage = clean(line[line.lower().index(m.group(1)):], 140)
-        if not purpose and re.match(r"\W*purpose\W*[:-]", low):
+                stage = clean(line[low.index(m.group(1)):], 140)
+        if not purpose and heading and heading.group(1) == "purpose":
+            purpose = clean(re.sub(r"^\s*[-*+]\s+", "", line), 200)
+        elif not purpose and not heading and re.match(r"\W*purpose\W*[:-]", low):
             purpose = clean(line.split(":", 1)[-1] if ":" in line else line.split("-", 1)[-1], 200)
     warnings = []
     if not stage:

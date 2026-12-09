@@ -56,7 +56,7 @@ Use high or critical only for an exploitable issue: you can describe the path fr
 ## Findings
 
 Each finding has:
-- id: `SEC-<n>`, numbered within the report
+- id: `S<n>` (S1, S2 and so on), numbered within the report: the same id in the report and in the stamp
 - severity, with a one-line justification
 - title
 - file and line (line 0 when it concerns a whole file or a missing setting)
@@ -81,7 +81,7 @@ In the pre-commit flow, also write the security part of `.harness/reviews/<finge
 
 ## Repeat findings
 
-Before writing the report, read earlier reports in `.harness/security/`. A finding of the same kind in the same file or function as an earlier one is a repeat. Append one bullet per repeat to the bank's errors file, the first `.harness/memory/bank/*.md` whose name contains `error`, `pitfall` or `gotcha`: `- <date> security: <title> in <file> came back (first seen in <report>)`. Read the file and write it back with the bullet added; keep everything already there. If there is no bank, list the repeats in the report instead.
+Before writing the report, read earlier reports in `.harness/security/`. A finding of the same kind in the same file or function as an earlier one is a repeat. Append one bullet per repeat to the bank's errors file: the first file, in name order, in `.harness/memory/bank/` whose name contains `error`, `pitfall` or `gotcha`, or a new `13-errors.md` when none does (the engine reads pitfalls by the same rule; use `.fieldbook/bank/` when `.harness/memory/bank/` does not exist yet). The bullet: `- <date> security: <title> in <file> came back (first seen in <report>)`. Read the file and write it back with the bullet added; keep everything already there. If there is no bank, list the repeats in the report instead.
 
 ## Reply
 

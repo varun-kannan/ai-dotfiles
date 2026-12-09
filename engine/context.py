@@ -174,7 +174,7 @@ def build_context(root, facts):
     the memory is the user's own), decisions_ref, decisions_text, profile (stage, purpose), areas,
     rules (areas with a rule file). Lowest-ranked lines are dropped until it fits the cap."""
     root = Path(root)
-    cap = budget("context", 900)
+    cap = budget("context", 700)
     rel = facts.get("store")
     bank = rel + "/bank/" if rel else ""
     stage, purpose = facts.get("profile") or ("", "")

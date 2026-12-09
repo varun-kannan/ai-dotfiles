@@ -19,6 +19,12 @@ SYNCED = (("bin", "bin"), ("engine", "engine"), ("rules", "rules"), ("config", "
 IGNORED = {".DS_Store", "__pycache__"}
 HOOKS = ("session-start.py", "prompt-route.py", "pre-write-guard.sh", "post-write-audit.sh", "project-lifecycle.py",
          "pre-commit-review.sh")
+# (event, script) as agents/claude-code/setup.sh registers them; a test keeps the two lists equal.
+REGISTRATIONS = (("PreToolUse", "pre-write-guard.sh"), ("PreToolUse", "pre-commit-review.sh"),
+                 ("PostToolUse", "post-write-audit.sh"), ("UserPromptSubmit", "prompt-route.py"),
+                 ("SessionStart", "session-start.py"), ("PostToolUse", "project-lifecycle.py"),
+                 ("PreCompact", "project-lifecycle.py"), ("Stop", "project-lifecycle.py"),
+                 ("SubagentStart", "project-lifecycle.py"))
 IMPORT_RE = re.compile(r"(?m)^@(\S+)\s*$")
 
 
@@ -193,15 +199,22 @@ def _hooks_registered():
     except ValueError:
         return {h: "settings.json is not valid JSON" for h in HOOKS}
     commands = []
-    for groups in (cfg.get("hooks") or {}).values() if isinstance(cfg, dict) else []:
+    hooks = cfg.get("hooks") if isinstance(cfg, dict) else None
+    for event, groups in hooks.items() if isinstance(hooks, dict) else ():
         for group in groups if isinstance(groups, list) else []:
             for hook in (group.get("hooks") or []) if isinstance(group, dict) else []:
                 if isinstance(hook, dict) and isinstance(hook.get("command"), str):
-                    commands.append(hook["command"])
+                    commands.append((event, hook["command"]))
     for name in HOOKS:
         path = str(Path.home() / ".claude" / "hooks" / name)
-        if not any(path in _words(c) for c in commands):
+        # project-lifecycle.py serves four events: present under one of them is not enough.
+        missing = [e for e, script in REGISTRATIONS if script == name
+                   and not any(e == event and path in _words(c) for event, c in commands)]
+        wanted = [e for e, script in REGISTRATIONS if script == name]
+        if missing and len(missing) == len(wanted):
             out[name] = "not registered in settings.json"
+        elif missing:
+            out[name] = "not registered in settings.json for %s" % ", ".join(sorted(missing))
         elif not os.access(path, os.X_OK):
             out[name] = "registered but the file is missing or not executable"
         else:
