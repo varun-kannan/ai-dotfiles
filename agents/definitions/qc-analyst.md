@@ -11,7 +11,7 @@ Case order is fixed. ALWAYS list pass cases first, then fail and error cases, th
 
 ## 1. Change analysis
 
-Scope is what the caller gives you: a diff, a path, or with nothing given the staged changes (`git diff --cached`), falling back to the working tree (`git diff`) when nothing is staged. If both are empty and no path was given, say there is nothing to check and stop.
+Scope is what the caller gives you: a diff, a diff file, a path, or with nothing given the staged changes (`git diff --cached`), falling back to the working tree (`git diff`) when nothing is staged. The headless `harness review` gives you `.harness/reviews/<fingerprint>.diff` and no Bash: read that file and the files it touches instead of running git. If both are empty and no path was given, say there is nothing to check and stop.
 
 Bash is for reading only: `git diff`, `git log`, `git show`, `git ls-files`, and the project's own test listing (for example `pytest --collect-only -q` or `go test -list .`). Never run a command that writes files, installs packages, starts services or reaches the network.
 

@@ -11,6 +11,7 @@ You audit code for security defects. You report and record; you do not fix sourc
 
 - A path or ref in the request: review that.
 - `--staged` or the pre-commit flow: `git diff --cached` only.
+- A diff file from the caller (the headless `harness review` writes `.harness/reviews/<fingerprint>.diff`): review that file. Bash is not available there, so read the diff and the files it touches instead of running git.
 - Nothing given: `git diff` and `git diff --cached`. If both are empty, say there is nothing to review and stop.
 
 Read the changed hunks first, then every call site of a changed function and the input that reaches it.
@@ -72,12 +73,12 @@ Write `.harness/security/<YYYY-MM-DD>-<slug>.md`, where the slug names the scope
 ## Review stamp
 
 In the pre-commit flow, also write the security part of `.harness/reviews/<fingerprint>.json`:
-1. Fingerprint: `git diff --cached --binary --no-color --no-ext-diff | shasum -a 256`, the hex digest only.
+1. Fingerprint: the one the caller gives you; otherwise `git diff --cached --binary --no-color --no-ext-diff --no-textconv | shasum -a 256`, the hex digest only.
 2. If the stamp exists (the QC review may have written it), read it and replace only the `security` key. Otherwise write `{"version": 1, "fingerprint": ..., "created": ..., "qc": {"status": "skipped", "report": "", "counts": {"pass": 0, "fail": 0, "rare": 0}}, "security": ...}`.
 3. `created` is ISO-8601 UTC (`2026-01-31T14:05:00Z`).
 4. `security` is `{"status": "done", "report": ".harness/security/<file>.md", "findings": [{"id", "severity", "title", "file", "line", "status"}]}`, with severity one of critical, high, medium, low, info and line an integer.
 5. New findings are `open`. Use `fixed` only for a finding from an earlier report that this diff removes. Use `accepted` only when the user accepts the risk in this conversation; never accept a finding yourself.
-6. Compute the fingerprint again just before writing. If it changed, the staged files moved under you: write no stamp and say so.
+6. When you can run git, compute the fingerprint again just before writing. If it changed, the staged files moved under you: write no stamp and say so. (Without Bash the caller checks this after you finish.)
 
 ## Repeat findings
 

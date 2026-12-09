@@ -114,8 +114,11 @@ keeps its link.
 
 Every installed hook runs an executable `<hook>.local` first. It then exits successfully
 without scanning, rewriting, or starting the engine when the repository is covered by
-`harness-exclude` or has `.harness-skip`. If the exclusion check cannot run or read its
-file, the hook keeps its earlier behavior.
+`harness-exclude` or has `.harness-skip`. `pre-commit` is stricter about `.harness-skip`: it
+counts only when it is yours (untracked, or in a repository you trust), and even then the
+secret scan still runs; only `harness-exclude` turns every check off. A `.harness-skip`
+committed in someone else's repository turns nothing off. If the exclusion check cannot run
+or read its file, the hook keeps its earlier behavior.
 
 A hook of yours with the same name is kept as `<hook>.local` and runs first when it
 is executable; its mode is not changed, so a hook you had switched off stays off. If
@@ -393,22 +396,31 @@ controls, lookalikes, hidden instructions) without blocking. Bypass with
 It also runs `bin/commit-gate` on the same staged copies. That blocks on secrets
 (private keys, cloud and provider tokens, credentials in URLs, env files that give a
 secret-named key a value; the value is never printed, and no marker or config turns it
-off), on unresolved merge conflict markers, and on open high or critical findings in
+off; every byte of a file up to 20 MB is scanned, binary or not), on unresolved merge
+conflict markers, and on open high or critical findings in
 `.harness/reviews/<fingerprint>.json`, the security review stamp for exactly the staged
-diff. With no stamp it prints "security review not run" once and lets the commit through.
+diff, or, without one, in the newest stamp on files still staged. That check runs before
+anything else can end the hook, so a commit that only deletes or moves files is judged too.
+With no stamp at all it prints "security review not run" once and lets the commit through.
 `.harness/config.json` can turn the conflict and review checks into warnings
-(`{"commit_gate": {"conflict": "warn", "security_review": "warn"}}`). The policy is in
-`docs/ENGINE.md`; run `~/.ai-rules/bin/commit-gate --self-test` to check the patterns.
+(`{"commit_gate": {"conflict": "warn", "security_review": "warn"}}`); the review one counts
+only in a repository you trust. The policy is in `docs/ENGINE.md`; run
+`~/.ai-rules/bin/commit-gate --self-test` to check the patterns.
 
 **`pre-commit-review.sh`** acts on `git commit` run through Claude Code's Bash tool, in any
 of its forms: with -m, -am, env assignments, `git -C dir`, `git -c k=v`, after `cd` or `&&`,
-inside `bash -c`. It does not act on `git commit-tree`, `echo git commit` or a commit message
-that mentions one. It computes the fingerprint of what the commit would record (a `git add`
-earlier in the same command, `-a` and paths included) and looks for
+inside `bash -c`, and through an alias of commit (`git -c alias.ci=commit ci`, `--config-env`,
+or an alias in the repository's git config). It does not act on `git commit-tree`, `echo git
+commit` or a commit message that mentions one. It computes the fingerprint of what the commit
+would record (a `git add` earlier in the same command, `-a` and paths included) and looks for
 `.harness/reviews/<fingerprint>.json`. A stamp with open critical or high findings: stopped,
-with the list. Staging more in the same command does not get past findings already open for
-the staged changes. No valid stamp (missing, stale or malformed): the command runs and a note
-suggests /precommit. Another index-changing git command before the commit in the same command
+with the list. Staging more, in the same command or an earlier one, does not get past findings
+already open: without a valid stamp for what is committed, the newest stamp's open critical or
+high findings stop the commit while their files are staged. While findings are open it also
+stops `git commit --no-verify` (or `-n`), and a commit whose contents it cannot work out (it does
+not replay `git add` when the repository's own config names a filter program, or git is too
+slow). No valid stamp and nothing open (missing, stale or malformed): the command runs and a
+note suggests /precommit. Another index-changing git command before the commit in the same command
 (rm, mv, reset, restore, stash, apply, merge, pull, rebase and similar) gets a note asking to
 run it on its own first, since its effect cannot be replayed in advance. Nothing staged, `--dry-run`,
 excluded repos and `harness.off`: no effect. Any error of its own lets the command run and is
@@ -477,11 +489,14 @@ sibling folders are checked. A path containing `..` gets no exemption.
   init or clone from now on; `--existing-repos DIR` adds them to repos up to four
   levels below DIR, skipping any that set `core.hooksPath` (husky and similar) or
   whose hooks folder is a symlink.
-- The review gate does not resolve git aliases (`git ci`), `--pathspec-from-file`, or a
-  commit started from a script file. Each git call it makes has a 10 second limit; past that
-  it lets the commit run.
-- `harness review` runs `claude -p`, which skips Claude Code's workspace trust dialog. Run it
-  only in repositories you trust.
+- The review gate does not follow `--pathspec-from-file`, a commit started from a script file,
+  or an alias that runs commit through another alias. Each git call it makes has a 10 second
+  limit; past that it lets the commit run unless open critical or high findings are on record.
+- `harness review` runs `claude -p`, which skips Claude Code's workspace trust dialog, so it
+  refuses a repository that is not on your trust list. It loads only your user settings
+  (`--setting-sources user`), no MCP servers (`--strict-mcp-config`), and the review agents from
+  `~/.ai-rules/agents/definitions` (`--agents`); the repository's `CLAUDE.md` is still read as
+  instructions.
 
 ---
 

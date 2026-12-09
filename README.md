@@ -102,10 +102,14 @@ TypeScript types and a breaking-change log to `.harness/api/`.
 Before a commit, `/precommit` (or `harness review` from a terminal or IDE) reviews the
 staged changes and writes `.harness/reviews/<fingerprint>.json`. The git pre-commit
 hook blocks a commit only on open critical or high security findings in that stamp,
-unresolved conflict markers and secrets, plus its existing hygiene blocks; a missing or
-out-of-date review only warns. In Claude Code, a separate hook applies the same rule before
-Claude's own `git commit` runs: open critical or high findings stop it, and a missing review
-shows a note suggesting `/precommit`.
+unresolved conflict markers and secrets, plus its existing hygiene blocks. Changing the
+staged changes after a review does not lift a block: without a stamp for exactly what is
+staged, the newest review's open critical or high findings still block while their files
+are staged. A missing or out-of-date review with nothing open only warns. In Claude Code, a
+separate hook applies the same rules before Claude's own `git commit` runs: open critical or
+high findings stop it, `--no-verify` included, and a missing review shows a note suggesting
+`/precommit`. `harness review` runs only in a repository you trust, without the
+repository's Claude Code settings, MCP servers or agents.
 
 `harness context QUERY|AREA|--full|--build|--eval` finds the `.harness/` sections a
 prompt or area needs, from a local index. The prompt hook runs it in shadow mode (log
