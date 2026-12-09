@@ -9,6 +9,8 @@ that are not slash commands, it may add:
                                          memory this prompt points to, not named before
                                          in the session
 Both suggestions go through the decision engine (~/.ai-rules/engine/decide.py).
+The context mapper (engine/mapper.py) also runs on these prompts: in shadow mode it only
+logs what it would add; in live mode it adds pointers to matching .harness/ sections.
 
 It prints at most one JSON object and never blocks a prompt. A failure in one
 part never stops the others. AI_ROUTER_OFF=1 or ~/.ai-rules/router.off turns off

@@ -7,7 +7,7 @@ SRC="$(cd "$AGENT_DIR/../.." && pwd)"
 PYTHON="${PYTHON:-$(command -v python3)}"
 
 mkdir -p "$HOME/.claude/hooks"
-for f in pre-write-guard.sh post-write-audit.sh prompt-route.py session-start.py project-lifecycle.py; do
+for f in pre-write-guard.sh post-write-audit.sh prompt-route.py session-start.py project-lifecycle.py pre-commit-review.sh; do
   install -m 0755 "$AGENT_DIR/hooks/$f" "$HOME/.claude/hooks/$f"
 done
 
@@ -140,6 +140,7 @@ def ours(command, script_path):
 
 for event, matcher, script, timeout in [
     ("PreToolUse",  "Write|Edit|NotebookEdit", "pre-write-guard.sh",  15),
+    ("PreToolUse",  "Bash",                    "pre-commit-review.sh", 30),
     ("PostToolUse", "Write|Edit",              "post-write-audit.sh", 20),
     ("UserPromptSubmit", None,                 "prompt-route.py",     10),  # no matcher support
     ("SessionStart", None,                     "session-start.py",    30),
@@ -195,5 +196,5 @@ except OSError as exc:
     except OSError:
         pass
     leave("cannot write a new copy in %s (%s)" % (os.path.dirname(path), exc.strerror or exc))
-print("  ok    hooks (write guard, write audit, prompt-route, session-start, project-lifecycle), settings.json")
+print("  ok    hooks (write guard, write audit, prompt-route, session-start, project-lifecycle, pre-commit review), settings.json")
 PY

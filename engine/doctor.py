@@ -17,7 +17,8 @@ from . import BASE, SHARED, context, generate, harness_off, memory, project, saf
 SYNCED = (("bin", "bin"), ("engine", "engine"), ("rules", "rules"), ("config", "config"), ("skills", "skills"),
           ("shell", "shell"), ("agents/definitions", "agents/definitions"))
 IGNORED = {".DS_Store", "__pycache__"}
-HOOKS = ("session-start.py", "prompt-route.py", "pre-write-guard.sh", "post-write-audit.sh", "project-lifecycle.py")
+HOOKS = ("session-start.py", "prompt-route.py", "pre-write-guard.sh", "post-write-audit.sh", "project-lifecycle.py",
+         "pre-commit-review.sh")
 IMPORT_RE = re.compile(r"(?m)^@(\S+)\s*$")
 
 

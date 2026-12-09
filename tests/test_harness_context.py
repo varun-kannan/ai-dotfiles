@@ -2,6 +2,7 @@
 memory reminders, subagent briefs, freshness in doctor and status, and the commit gate."""
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -319,7 +320,11 @@ class HarnessFolder(Base):
         root = self.shop()
         generate.setup(root, "session")
         outside = make(self.tmp / "elsewhere", {"cards.json": "[]"})
-        os.symlink(outside, root / ".harness" / "index")
+        index = root / ".harness" / "index"
+        if index.is_dir():
+            # setup already built a real index; swap it for a link to test that removal does not follow it.
+            shutil.rmtree(index)
+        os.symlink(outside, index)
         generate.remove(root)
         self.assertTrue((outside / "cards.json").exists())
 
@@ -587,19 +592,22 @@ class CommitGate(Sandbox):
         make(self.repo, {".harness/CHANGELOG.md": "x\n", "app.py": "x = 1\n"})
         r = self.commit()
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("security review not run for these changes", r.stderr)
+        self.assertIn("review not run for these changes", r.stderr)
         make(self.repo, {"app.py": "x = 2\n"})
         git(self.repo, "add", "-A")
         fp = subprocess.run([sys.executable, "-c", "import hashlib,subprocess,sys;print(hashlib.sha256(subprocess.run("
                              "['git','diff','--cached','--binary','--no-color','--no-ext-diff'],capture_output=True).stdout).hexdigest())"],
                             capture_output=True, text=True, cwd=str(self.repo), env=git_env()).stdout.strip()
         finding = {"id": "S1", "severity": "critical", "title": "eval of input", "file": "app.py", "line": 1, "status": "open"}
-        stamp = {"version": 1, "fingerprint": fp, "security": {"status": "done", "findings": [finding]}}
+        stamp = {"version": 1, "fingerprint": fp, "created": "2026-12-09T10:00:00Z",
+                 "qc": {"status": "skipped", "report": "", "counts": {"pass": 0, "fail": 0, "rare": 0}},
+                 "security": {"status": "done", "report": ".harness/security/r.md", "findings": [finding]}}
         make(self.repo, {".harness/reviews/%s.json" % fp: json.dumps(stamp)})
         r = subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=x", "-c", "user.email=" + ME, "commit", "-m", "c"],
                            capture_output=True, text=True, env=git_env())
         self.assertNotEqual(r.returncode, 0)
-        self.assertIn("app.py:1:1  security-review  critical finding S1 open: eval of input", r.stderr)
+        self.assertIn("S1", r.stderr)
+        self.assertIn("eval of input", r.stderr)
         finding["status"] = "accepted"
         make(self.repo, {".harness/reviews/%s.json" % fp: json.dumps(stamp)})
         r = subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=x", "-c", "user.email=" + ME, "commit", "-m", "c"],

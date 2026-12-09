@@ -32,7 +32,7 @@ import unicodedata
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from . import BASE, DATA, ENGINE_VERSION, SHARED, context, decide, gitsafe, harness_off, memory, project, safefs, tokens
+from . import BASE, DATA, ENGINE_VERSION, SHARED, context, decide, gitsafe, harness_off, mapper, memory, project, safefs, tokens
 
 BEGIN = "<!-- BEGIN ai-dotfiles:harness -->"
 END = "<!-- END ai-dotfiles:harness -->"
@@ -1475,7 +1475,15 @@ def _setup(root, trigger, force):
             _write_generated(root, ".harness/context.md", context.CONTEXT_MARK, context.build_context(root, facts), state, notes)
             _write_generated(root, ".harness/README.md", context.README_MARK, context.build_readme(mode, rules), state, notes)
             _keep_reviews_untracked(root, state, notes)
-        # Derived files that read the ones above (the context mapper's .harness/index/) are built here.
+        # The context mapper's index reads the files above, so it is rebuilt after them; the prompt
+        # hook rebuilds it too, so a failure here only costs the first prompt a re-read.
+        # Same gate as the prompt hook's mapper: .harness/ in a repo nobody trusted is not indexed.
+        ours = is_trusted(root) if _repo(root) is not None else bool(state.get("seen_empty"))
+        if ours and safefs.is_dir(root, root / ".harness"):
+            try:
+                mapper.build(root)
+            except (safefs.Unsafe, OSError, ValueError):
+                pass
 
         import_state = _write_import(root, mode, importer, state)
         if import_state == "references":

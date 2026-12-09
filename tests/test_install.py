@@ -48,8 +48,9 @@ class Install(Installed):
         r = self.install()
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.settings(), first)
-        for event in ("PreToolUse", "UserPromptSubmit", "SessionStart", "PreCompact", "Stop", "SubagentStart"):
+        for event in ("UserPromptSubmit", "SessionStart", "PreCompact", "Stop", "SubagentStart"):
             self.assertEqual(len(first["hooks"][event]), 1, event)
+        self.assertEqual(len(first["hooks"]["PreToolUse"]), 2, "the write guard and the commit review hook")
         self.assertEqual(len(first["hooks"]["PostToolUse"]), 2, "the write audit and the lifecycle hook")
         self.assertNotIn("matcher", first["hooks"]["UserPromptSubmit"][0])
         self.assertTrue(first["hooks"]["SessionStart"][0]["hooks"][0]["command"].split()[0].startswith("/"))

@@ -83,6 +83,9 @@ def fieldbook_env(path):
     env = gitsafe.child_env(path)
     env["FIELDBOOK_STORE"] = STORE
     env["FIELDBOOK_TARGETS"] = targets()
+    # .harness/context.md already indexes the bank, so fieldbook's rules block stays short and
+    # skips its overview import; a fieldbook without the setting ignores it.
+    env["FIELDBOOK_RULES"] = "lean"
     return env
 
 
