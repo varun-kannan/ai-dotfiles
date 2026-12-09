@@ -32,7 +32,7 @@ import unicodedata
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from . import BASE, DATA, ENGINE_VERSION, SHARED, context, decide, gitsafe, harness_off, mapper, memory, project, safefs, tokens
+from . import BASE, DATA, ENGINE_VERSION, SHARED, context, decide, gitsafe, harness_off, mapper, memory, project, safefs, skills, tokens
 
 BEGIN = "<!-- BEGIN ai-dotfiles:harness -->"
 END = "<!-- END ai-dotfiles:harness -->"
@@ -50,6 +50,7 @@ AREA_RULES = tuple(".claude/rules/%s.md" % a for a in context.AREAS)
 # An area rule's info/exclude line: anchored at the repository's top, because a pattern with a
 # slash in it is matched from there, and the project may be a folder below it.
 AREA_EXCLUDE = re.compile(r"^/(?:[A-Za-z0-9_][A-Za-z0-9._-]*/)*\.claude/rules/(?:%s)\.md$" % "|".join(context.AREAS))
+SKILL_EXCLUDE = re.compile(r"^/(?:[A-Za-z0-9_][A-Za-z0-9._-]*/)*\.claude/skills/(?:%s)/SKILL\.md$" % "|".join(skills.NAMES))
 IMPORT_LINE = re.compile(r"(?m)^[ \t]*@\.?/?AGENTS\.md[ \t]*$")
 SHA = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
 FIELDBOOK_RETRY_SECONDS = 6 * 3600
@@ -582,7 +583,7 @@ def _carry_decisions(root):
 # so a slow listing is paid once per run instead of once per name on the prompt hook.
 TRACKED_NAMES = (".harness", ".harness/AGENTS.md", ".harness/CHANGELOG.md", ".harness/decisions.md", ".harness/.born",
                  ".harness/context.md", ".harness/README.md", ".harness/.gitignore", ".harness/index", "CLAUDE.local.md",
-                 ".harness-skip", "AGENTS.md", "CLAUDE.md") + AREA_RULES
+                 ".harness-skip", "AGENTS.md", "CLAUDE.md") + AREA_RULES + skills.FILES
 _tracked_memo = None                     # {root: {rel: tracked}} while a run is active, else None
 
 
@@ -821,7 +822,8 @@ def _unhide(root, keep=()):
             if lines[i] == EXCLUDE_MARK:
                 i += 1
                 held = []
-                while i < len(lines) and (lines[i] in LOCAL_EXCLUDES or AREA_EXCLUDE.match(lines[i])):
+                while i < len(lines) and (lines[i] in LOCAL_EXCLUDES or AREA_EXCLUDE.match(lines[i])
+                                          or SKILL_EXCLUDE.match(lines[i])):
                     if lines[i] in keep:
                         held.append(lines[i])
                     i += 1
@@ -870,7 +872,7 @@ def _withdraw_local(root):
 # --- context files ---------------------------------------------------------------
 
 GENERATED = ((".harness/context.md", context.CONTEXT_MARK), (".harness/README.md", context.README_MARK)) \
-    + tuple((rel, context.RULE_MARK) for rel in AREA_RULES)
+    + tuple((rel, context.RULE_MARK) for rel in AREA_RULES) + tuple((rel, skills.SKILL_MARK) for rel in skills.FILES)
 
 
 def _write_generated(root, rel, mark, text, state, notes):
@@ -984,9 +986,80 @@ def _write_area_rules(root, mode, rules, state, notes):
     return kept
 
 
+def _skills_hidden(root, rels):
+    """_area_rules_hidden for project skills: (True, None) when these SKILL.md files can be written
+    in local mode without showing in git status, else (False or None, why)."""
+    repo = _repo(root)
+    prefix = list(root.relative_to(repo).parts) if repo is not None else []
+    if any(not context.PART.match(p) for p in prefix):
+        return False, "project skills not written: the project's path inside the repository cannot be written as an info/exclude line"
+    for rel in rels:
+        folder = root
+        for part in rel.split("/"):
+            if not safefs.is_dir(root, folder):
+                break
+            if _aliased(folder, (part,)) is not None:
+                return False, ("project skills not written: .claude/skills holds another spelling of a skill path "
+                               "(this file system folds letter case)")
+            folder = folder / part
+    if not _hide_locally(root, tuple("/" + "/".join(prefix + [r]) for r in rels)):
+        return False, "project skills not written: cannot list them in this checkout's info/exclude"
+    hidden = _ignored(root, list(rels))
+    if hidden is None:
+        return None, None
+    if not hidden:
+        return False, "project skills not written: this repository's ignore rules would show them in git status"
+    return True, None
+
+
+def _write_skills(root, mode, texts, state, notes):
+    """Bring .claude/skills/project-*/SKILL.md in line with texts by the area rules' policy: a skill
+    without the engine's marker is never touched, a generated one whose facts are gone is deleted,
+    and in local mode one is written only when info/exclude provably hides it. Returns the names
+    whose skill is the engine's and current."""
+    if mode == "local" and texts:
+        texts = {n: t for n, t in texts.items() if not _tracked_any(root, skills.rel(n))}
+        ok, why = _skills_hidden(root, [skills.rel(n) for n in texts]) if texts else (True, None)
+        if ok is None:
+            return set()                  # git could not say: change nothing this run
+        if not ok:
+            if state.get("skill_note") != why:
+                notes.append(why)
+                state["skill_note"] = why
+            texts = {}
+        else:
+            state.pop("skill_note", None)
+    kept = set()
+    for name in skills.NAMES:
+        rel = skills.rel(name)
+        path = root / rel
+        old = safefs.read_text(root, path)
+        if (old is None and safefs.exists(root, path)) or (old is not None and skills.SKILL_MARK not in old):
+            continue
+        if mode == "local" and old is not None and _tracked_any(root, rel):
+            continue
+        try:
+            if name in texts:
+                if old != texts[name]:
+                    safefs.write_text(root, path, texts[name])
+                kept.add(name)
+            elif old is not None:
+                safefs.remove(root, path)
+                safefs.rmdir(root, path.parent)          # only when empty: a file of yours keeps the folder
+        except (safefs.Unsafe, OSError):
+            notes.append("could not write %s" % rel)
+    if not kept:
+        for rel in (".claude/skills", ".claude"):
+            try:
+                safefs.rmdir(root, root / rel)
+            except (safefs.Unsafe, OSError):
+                pass
+    return kept
+
+
 def _drop_generated(root, keep_tracked):
-    """Delete the context index, the folder guide and the area rules the engine generated. A file
-    without the marker is yours; with keep_tracked, a file git tracks is left for its owners."""
+    """Delete the context index, the folder guide, the area rules and the project skills the engine
+    generated. A file without the marker is yours; with keep_tracked, a file git tracks is left for its owners."""
     for rel, mark in GENERATED:
         text = safefs.read_text(root, root / rel)
         if text is None or mark not in text or (keep_tracked and _repo(root) is not None and _tracked_any(root, rel)):
@@ -1001,7 +1074,7 @@ def _drop_generated(root, keep_tracked):
             safefs.remove(root, root / ".harness" / ".gitignore")
         except (safefs.Unsafe, OSError):
             pass
-    for rel in (".claude/rules", ".claude"):
+    for rel in tuple(f.rsplit("/", 1)[0] for f in skills.FILES) + (".claude/skills", ".claude/rules", ".claude"):
         try:
             safefs.rmdir(root, root / rel)
         except (safefs.Unsafe, OSError):
@@ -1106,6 +1179,8 @@ def _fast_path(root, state, stamp0, trigger):
     """The action to return without locking, or None when setup has to run."""
     if state.get("stamp0") != stamp0 or state.get("engine") != ENGINE_VERSION:
         return None
+    if skills.inputs_stamp(root, state.get("skill_inputs")) != state.get("skill_stamp", ""):
+        return None                       # a route file or component folder a skill was built from changed
     if state.get("root") and state["root"] != str(root):
         return None                       # moved or renamed: let setup record where it is now
     if state.get("removed"):
@@ -1297,7 +1372,9 @@ def _setup(root, trigger, force):
             kept = {k: v for k, v in state.items() if k not in ("blocked", "blocked_target", "blocked_mtime", "blocked_mode", "blocked_why")}
             if "blocked" in extra:
                 extra.update(blocked_target=str(target), blocked_mtime=_mtime(target), blocked_mode=mode, blocked_why=note or "")
-            _save_state(state_path, dict(kept, stamp0=stamp0, engine=ENGINE_VERSION, root=str(root), **extra))
+            # The skill stamp is refreshed with stamp0, or a stopped project would miss the fast path for good.
+            _save_state(state_path, dict(kept, stamp0=stamp0, engine=ENGINE_VERSION, root=str(root),
+                                         skill_stamp=skills.inputs_stamp(root, state.get("skill_inputs")), **extra))
             return result
 
         if state.get("removed") and not force:
@@ -1464,6 +1541,9 @@ def _setup(root, trigger, force):
         store_rel = memory.store(root) if own else None
         areas = context.detect_areas(root, store_rel)
         rules = _write_area_rules(root, mode, context.build_area_rules(root, store_rel, areas, commands), state, notes)
+        skill_texts, skill_inputs = skills.build(root, store_rel, tags)
+        skill_stamp = skills.inputs_stamp(root, skill_inputs)      # taken right after the reads it describes
+        _write_skills(root, mode, skill_texts, state, notes)
         decisions_text = (safefs.read_text(root, decisions_path) or "") if decisions_ref == ".harness/decisions.md" else ""
         facts = {"name": root.name, "tags": tags, "pm": project.package_manager(root), "commands": commands,
                  "workspace": code.name if code != root else None, "store": store_rel, "decisions_ref": decisions_ref,
@@ -1548,12 +1628,13 @@ def _setup(root, trigger, force):
                "tags": tags, "commands": commands, "head": _head(root) if git else "",
                "reflog": _reflog(root)[1] if git else 0, "set_up_at": state.get("set_up_at") or int(time.time()),
                "fb_attempt": state.get("fb_attempt", 0), "fb_move_attempt": state.get("fb_move_attempt", 0),
-               "imports_added": sorted(imports),
+               "imports_added": sorted(imports), "skill_inputs": skill_inputs,
+               "skill_stamp": skill_stamp,
                "born_plain": bool(state.get("born_plain")) or bool(first and not git and born_token)}
         if born_token:
             new["born_token"] = born_token
         for key in ("fb_note", "born_trust_done", "seen_empty", "shipped_local", "shipped_claude_local", "decisions_own",
-                    "shipped_memory", "area_note", "summary", "kept_.harness/.gitignore") \
+                    "shipped_memory", "area_note", "skill_note", "summary", "kept_.harness/.gitignore") \
                 + tuple("kept_" + rel for rel, _ in GENERATED):
             if key in state:
                 new[key] = state[key]

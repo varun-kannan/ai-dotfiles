@@ -11,7 +11,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import BASE, SHARED, context, generate, harness_off, memory, project, safefs, token_usage, tokens
+from . import BASE, SHARED, context, generate, harness_off, memory, project, safefs, skills, token_usage, tokens
 
 # What install.sh copies, as (path in the repo, path in an installed release).
 SYNCED = (("bin", "bin"), ("engine", "engine"), ("rules", "rules"), ("config", "config"), ("skills", "skills"),
@@ -297,6 +297,15 @@ def run(cwd):
             rule = safefs.read_text(root, root / rel)
             if rule is not None and context.RULE_MARK in rule:
                 row("area rule %s (when its files are read)" % rel.rsplit("/", 1)[1], tokens(rule), caps.get("area_rule"))
+        made = [(n, t) for n, t in ((n, safefs.read_text(root, root / skills.rel(n))) for n in skills.NAMES)
+                if t is not None and skills.SKILL_MARK in t]
+        if made:
+            # Descriptions load at every session start, so they count toward the harness share; a body loads only when used.
+            desc_tokens = sum(tokens(skills.description(t)) for _, t in made)
+            harness_total += desc_tokens
+            row("project skill descriptions", desc_tokens, caps.get("project_skill_descriptions"))
+            for name, text in made:
+                row("skill %s (when used)" % name, tokens(text))
         own = generate.owns_memory(root, state)
         fb = fieldbook_status(root, state)
         if state.get("setup"):

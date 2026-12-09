@@ -50,7 +50,8 @@ MANIFESTS = {
 }
 GLOB_MANIFESTS = {".csproj": "dotnet", ".fsproj": "dotnet", ".sln": "dotnet"}
 STAMP_FILES = list(MANIFESTS) + ["AGENTS.md", "Makefile", "Rakefile", "mypy.ini", "package-lock.json", "pnpm-lock.yaml",
-                                 "yarn.lock", "bun.lock", "bun.lockb", "uv.lock", "poetry.lock", "mvnw", "gradlew"]
+                                 "yarn.lock", "bun.lock", "bun.lockb", "uv.lock", "poetry.lock", "mvnw", "gradlew",
+                                 "tox.ini", "alembic.ini", "manage.py"]
 EXISTENCE_ONLY = [".github/workflows", "migrations", "prisma", "alembic", "CLAUDE.md",
                   ".claude/CLAUDE.md", ".fieldbook/config.yml", ".fieldbook/bank/04-decisions.md",
                   ".harness/memory/config.yml", ".harness/memory/bank/04-decisions.md"]
@@ -387,6 +388,15 @@ def _executable(path):
     return os.path.isfile(path) and os.access(path, os.X_OK) and not os.path.islink(path)
 
 
+def makefile_targets(root):
+    """Target names the Makefile defines, in order. Variable assignments (a := b, a ::= b) are not targets."""
+    makefile = "\n".join(l[:300] for l in _read(root, "Makefile").split("\n"))     # a target line is short
+    out = []
+    for line in re.findall(r"(?m)^([A-Za-z][\w.-]{0,80}(?:[ \t]{1,8}[A-Za-z][\w.-]{0,80}){0,20})[ \t]{0,8}:(?![=:])", makefile):
+        out += [t for t in line.split() if t not in out]
+    return out
+
+
 def detect_commands(root):
     """Commands read from the project's own files. Nothing is listed that the files do not define."""
     root, prefix = code_root(root)
@@ -408,11 +418,9 @@ def detect_commands(root):
         if key in composer:
             cmds.setdefault(key, "composer run %s" % key)
 
-    makefile = "\n".join(l[:300] for l in _read(root, "Makefile").split("\n"))     # a target line is short
-    for line in re.findall(r"(?m)^([A-Za-z][\w.-]{0,80}(?:[ \t]{1,8}[A-Za-z][\w.-]{0,80}){0,20})[ \t]{0,8}:(?![=:])", makefile):
-        for target in line.split():
-            if target in ("test", "build", "lint", "check", "format", "fmt"):
-                cmds.setdefault("format" if target == "fmt" else target, "make %s" % target)
+    for target in makefile_targets(root):
+        if target in ("test", "build", "lint", "check", "format", "fmt"):
+            cmds.setdefault("format" if target == "fmt" else target, "make %s" % target)
 
     py = _code_lines(_read(root, "pyproject.toml") + "\n" + _read(root, "requirements.txt") + "\n"
                      + _read(root, "setup.cfg") + "\n" + _read(root, "Pipfile"))
