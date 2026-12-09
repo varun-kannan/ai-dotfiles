@@ -149,7 +149,7 @@ def model_note(prompt, model, current, n_prompt, router, decide, ctx):
     return text, new["id"]
 
 
-def pointer_text(fresh):
+def pointer_text(fresh, store=None):
     parts = ["For this task:"]
     if fresh.get("rules"):
         parts.append("domain rules %s, in ~/.ai-rules/rules/domains/." % ", ".join(n + ".md" for n in fresh["rules"]))
@@ -158,7 +158,7 @@ def pointer_text(fresh):
     if fresh.get("agents"):
         parts.append("Subagents that fit: %s." % ", ".join(fresh["agents"]))
     if fresh.get("memory"):
-        parts.append("Project memory worth reading, in .fieldbook/bank/: %s." % ", ".join(fresh["memory"]))
+        parts.append("Project memory worth reading, in %s/bank/: %s." % (store or ".harness/memory", ", ".join(fresh["memory"])))
     return " ".join(parts)
 
 
@@ -189,7 +189,7 @@ def run(data):
         return None, {}
     sys.path.insert(0, str(SHARED))
     import engine
-    from engine import decide, generate, session
+    from engine import decide, generate, memory, session
     if engine.harness_off():
         return None, {}
     cwd = data.get("cwd") if isinstance(data.get("cwd"), str) else os.getcwd()
@@ -242,15 +242,10 @@ def run(data):
                 picked = cm.task_matches(prompt, root, use_config=result.get("action") in ("current", "setup", "updated"))
             except (Exception, SystemExit):
                 picked = {}
-            # .fieldbook/bank/ in a repo nobody trusted, or in a folder that arrived with its files
-            # (an unpacked download), is whatever came with it: not memory.
-            if picked.get("memory"):
-                if generate._repo(root) is not None:
-                    ours = generate.is_trusted(root)
-                else:
-                    ours = bool(generate._load_state(root).get("seen_empty"))
-                if not ours:
-                    picked.pop("memory")
+            # A bank in a repo nobody trusted, or in a folder that arrived with its files (an
+            # unpacked download), is whatever came with it: not memory.
+            if picked.get("memory") and not generate.owns_memory(root):
+                picked.pop("memory")
             shown = set(state.get("shown", []))
             fresh = {c: [n for n in names if n not in shown] for c, names in picked.items()}
             fresh = {c: v for c, v in fresh.items() if v}
@@ -262,7 +257,7 @@ def run(data):
                     "short_prompt": int(len(prompt) < 60),
                 }, ctx=dict(ctx, names=fresh))
                 if d["answer"] is True:
-                    context.append(pointer_text(fresh))
+                    context.append(pointer_text(fresh, memory.store(root)))
                     state["shown"] = sorted(shown | {n for v in fresh.values() for n in v})
                     pointed = True
     record.update(suggested=bool(message), pointer=pointed)

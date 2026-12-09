@@ -52,7 +52,15 @@ GLOB_MANIFESTS = {".csproj": "dotnet", ".fsproj": "dotnet", ".sln": "dotnet"}
 STAMP_FILES = list(MANIFESTS) + ["AGENTS.md", "Makefile", "Rakefile", "mypy.ini", "package-lock.json", "pnpm-lock.yaml",
                                  "yarn.lock", "bun.lock", "bun.lockb", "uv.lock", "poetry.lock", "mvnw", "gradlew"]
 EXISTENCE_ONLY = [".github/workflows", "migrations", "prisma", "alembic", "CLAUDE.md",
-                  ".claude/CLAUDE.md", ".fieldbook/config.yml", ".fieldbook/bank/04-decisions.md"]
+                  ".claude/CLAUDE.md", ".fieldbook/config.yml", ".fieldbook/bank/04-decisions.md",
+                  ".harness/memory/config.yml", ".harness/memory/bank/04-decisions.md"]
+# What .harness/context.md and the area rules are built from, in either store location, so an
+# edit to the bank or the profile regenerates them. The bank folders are listed too: a new
+# pitfall file (any name with error, pitfall or gotcha) changes the folder, not a listed file.
+CONTEXT_SOURCES = [".harness/profile.md", ".harness/decisions.md", ".harness/memory/bank", ".fieldbook/bank"] + [
+    "%s/bank/%s" % (store, name) for store in (".harness/memory", ".fieldbook")
+    for name in ("03-conventions.md", "04-decisions.md", "06-gotchas.md", "07-project-brief.md",
+                 "08-system-patterns.md", "10-security.md", "12-progress.md", "13-errors.md", "memory-index.md")]
 DB_DIRS = ("migrations", "prisma", "alembic")
 HOME_CONTAINERS = {"desktop", "documents", "downloads", "movies", "music", "pictures", "public", "applications",
                    "developer", "projects", "code", "src", "dev", "repos", "sites", "work", "github", "git",
@@ -698,6 +706,12 @@ def stamp(root):
     root = Path(root)
     code, _ = code_root(root)
     parts = _stat_parts(root, "")
+    for name in CONTEXT_SOURCES:
+        try:
+            st = os.lstat(root / name)
+            parts.append("%s:%d:%d" % (name, st.st_mtime_ns, st.st_size))
+        except OSError:
+            pass
     if code != root:
         parts += _stat_parts(code, code.name + "/")
     parts.append("git:%d" % os.path.lexists(root / ".git"))

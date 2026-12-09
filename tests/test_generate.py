@@ -303,7 +303,10 @@ class Full(Sandbox):
     def test_import_rules(self):
         stub = make(self.docs / "stub", {"package.json": "{}", "CLAUDE.md": "@AGENTS.md\n"})
         generate.auto(stub, "session")
-        self.assertEqual((stub / "CLAUDE.md").read_text(), "@AGENTS.md\n")
+        stub_text = (stub / "CLAUDE.md").read_text()
+        self.assertTrue(stub_text.startswith("@AGENTS.md\n"))
+        self.assertEqual(stub_text.count("@AGENTS.md"), 1, "an existing AGENTS.md import is not repeated")
+        self.assertIn(generate.IMPORT_BEGIN + "\n@.harness/context.md\n" + generate.IMPORT_END, stub_text)
         prose = make(self.docs / "prose", {"package.json": "{}", "CLAUDE.md": "Do not edit AGENTS.md by hand.\n"})
         generate.auto(prose, "session")
         self.assertIn(generate.IMPORT_BEGIN, (prose / "CLAUDE.md").read_text())

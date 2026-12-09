@@ -12,13 +12,13 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import BASE, SHARED, generate, harness_off, project, safefs, tokens
+from . import BASE, SHARED, context, generate, harness_off, memory, project, safefs, tokens
 
 # What install.sh copies, as (path in the repo, path in an installed release).
 SYNCED = (("bin", "bin"), ("engine", "engine"), ("rules", "rules"), ("config", "config"), ("skills", "skills"),
           ("shell", "shell"), ("agents/definitions", "agents/definitions"))
 IGNORED = {".DS_Store", "__pycache__"}
-HOOKS = ("session-start.py", "prompt-route.py", "pre-write-guard.sh", "post-write-audit.sh")
+HOOKS = ("session-start.py", "prompt-route.py", "pre-write-guard.sh", "post-write-audit.sh", "project-lifecycle.py")
 IMPORT_RE = re.compile(r"(?m)^@(\S+)\s*$")
 
 
@@ -231,6 +231,39 @@ def _hooks_registered():
     return out
 
 
+def fieldbook_status(root, state):
+    """memory.doctor() for a project where the engine may run fieldbook and that has a store, else None."""
+    if state.get("mode", "full") != "full" or not memory.store(root) or not generate.owns_memory(root, state):
+        return None
+    if project.enclosing_repo(root) is not None and generate.fieldbook_blocker(root) is not None:
+        return None
+    return memory.doctor(generate.find_fieldbook(), root)
+
+
+def memory_lines(root, state, fb):
+    """(mark, text) rows on where the project's memory is and how fresh fieldbook says it is."""
+    rel = memory.store(root)
+    if not rel:
+        return [("--", "no fieldbook store (%s)" % (".harness/decisions.md holds decisions"
+                                                   if safefs.exists(root, root / ".harness" / "decisions.md") else "none yet"))]
+    rows = [("ok", "store %s" % rel)]
+    if fb is None:
+        return rows + [("--", "freshness not checked: fieldbook is not run in this project")]
+    if fb["state"] == "missing":
+        return rows + [("--", "freshness not checked: fieldbook binary not found")]
+    if fb["state"] == "outdated":
+        return rows + [("WARN", "fieldbook is outdated, rebuild it (it has no `doctor --json`, so memory stays in %s)" % rel)]
+    if rel == memory.LEGACY_STORE:
+        rows.append(("--", "memory is still in .fieldbook/; fieldbook moves it at the next session start or `harness init`"))
+    if fb["state"] == "uninitialized":
+        return rows
+    rows.append(("ok" if not fb["stale"] else "--", "stale sections: %s" % (", ".join(fb["stale"]) or "none")))
+    rows.append(("ok" if not fb["unfilled"] else "--", "unfilled sections: %s" % (", ".join(fb["unfilled"]) or "none")))
+    if fb["hooks"]:
+        rows.append(("ok" if fb["hooks"].count(" ok") == fb["hooks"].count(",") + 1 else "--", "fieldbook hooks: " + fb["hooks"]))
+    return rows
+
+
 def run(cwd):
     """Return (lines, failed)."""
     try:
@@ -279,6 +312,26 @@ def run(cwd):
             reason = ("excluded" if excluded else "you removed it; `harness init` brings it back" if state.get("removed")
                       else state.get("blocked") or "not set up yet")
             lines.append("  --   no generated block (%s)" % reason)
+        ctx = safefs.read_text(root, root / ".harness" / "context.md")
+        if ctx is not None:
+            row("  of which .harness/context.md", tokens(ctx), caps.get("context"))
+        for rel in generate.AREA_RULES:
+            rule = safefs.read_text(root, root / rel)
+            if rule is not None and context.RULE_MARK in rule:
+                row("area rule %s (when its files are read)" % rel.rsplit("/", 1)[1], tokens(rule), caps.get("area_rule"))
+        own = generate.owns_memory(root, state)
+        fb = fieldbook_status(root, state)
+        if state.get("setup"):
+            trusted = project.enclosing_repo(root) is not None and mode == "full"
+            summary = context.session_summary(root, own, trusted, None, fb)[0] or ""
+            row("session summary (characters)", len(summary), caps.get("session_summary_chars"))
+            brief = max((len(context.subagent_brief(root, a, own, [])) for a in
+                         ("general-purpose", "qc-analyst", "tester", "architect", "security-reviewer")), default=0)
+            row("subagent brief, longest (characters)", brief, caps.get("subagent_brief_chars"))
+        lines.append("")
+        lines.append("Project memory")
+        for mark, text in memory_lines(root, state, fb):
+            lines.append("  %-4s %s" % (mark, text))
         median, n = measured_first_turn(root)
         if median:
             lines.append("")

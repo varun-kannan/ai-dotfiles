@@ -5,8 +5,8 @@ Projects are set up and kept current automatically: at Claude Code session start
 on each prompt, on cd in zsh, and after git clone, checkout and merge. These
 commands are for looking and for overrides.
 
-    harness status [--all] [DIR]    what the engine sees and has done here, or list projects
-    harness doctor [DIR]            session-start token load against the caps, install health (exit 1 on a failure)
+    harness status [--all] [DIR]    what the engine sees and has done here, memory freshness, or list projects
+    harness doctor [DIR]            session-start token load and context caps, memory freshness, install health (exit 1 on a failure)
     harness trust [DIR]             this repo is yours: the engine may write AGENTS.md and CLAUDE.md and run fieldbook
     harness untrust [DIR]           back to local mode: nothing git tracks is touched
     harness init [--all] [DIR]      set one project up now, or every project under DIR
@@ -44,7 +44,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import engine  # noqa: E402
-from engine import decide, doctor, generate, outcomes, project, safefs  # noqa: E402
+from engine import decide, doctor, generate, outcomes, project  # noqa: E402
 
 
 OPTIONS = {"plan": ("--task",), "auto": ("--trigger", "--cwd", "--previous-head"),
@@ -115,9 +115,8 @@ def status(root, why):
     print("stack     %s" % (", ".join(project.detect_tags(root)) or "none detected"))
     for k, v in project.detect_commands(root).items():
         print("command   %s: %s" % (k, v))
-    memory = ("fieldbook" if generate._has_fieldbook(root) else
-              ".harness/decisions.md" if safefs.exists(root, root / ".harness" / "decisions.md") else "none yet")
-    print("memory    %s" % memory)
+    for _, text in doctor.memory_lines(root, state, doctor.fieldbook_status(root, state)):
+        print("memory    %s" % text)
     if engine.harness_off():
         print("engine    switched off (~/.ai-rules/harness.off or AI_HARNESS_OFF=1)")
 

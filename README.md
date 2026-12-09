@@ -40,13 +40,14 @@ config/                     token budgets, relevance, decisions, project rules (
 engine/                     project engine: detection, safe file and git access, decisions, generation, doctor
 shell/                      zsh cd trigger
 tests/                      engine, hook, CLI and installer tests
-bin/                        only these four are installed
+bin/                        only these five are installed
+  commit-gate               pre-commit checks that block: secrets, merge conflict markers, open high review findings
   content-hygiene           scanner: hidden text, invisible chars, placeholders, scaffolding, acrostics, prose tells
   check-deps                imports not declared in the project manifest
   context-manager.py        picks which agents, skills and rules fit a task and tier budget
   harness                   project engine CLI: status, doctor, trust, untrust, init, remove, plan, eval, learn
 hooks/git/
-  pre-commit                blocks hygiene violations in the staged content
+  pre-commit                blocks hygiene violations, secrets and conflict markers in the staged content
   commit-msg                strips AI attribution trailers
   pre-applypatch,
   applypatch-msg            hand git am patches to our pre-commit and commit-msg, when those are ours
@@ -77,15 +78,27 @@ and do's and don'ts, logs its changes to `.harness/CHANGELOG.md`, and regenerate
 the project changes. In a folder without git the block goes into `AGENTS.md`. A git repo
 gets the same once you run `harness trust` in it, when the engine set the folder up
 before it had git, or when its first clone checkout matches an account listed in
-`~/.ai-rules/trusted-owners`; fieldbook memory is then added if the fieldbook binary is
-installed. In every other git repo nothing tracked is touched: the block goes into
-`.harness/AGENTS.md`, loaded through `CLAUDE.local.md`, both hidden from git. The engine
+`~/.ai-rules/trusted-owners`; fieldbook memory is then added in `.harness/memory/` if the
+fieldbook binary is installed. Beside the block the engine keeps `.harness/context.md`, a
+short index (recent decisions, pitfalls, commands and where to look, at most 900 tokens)
+that `CLAUDE.md` imports, and `.claude/rules/<area>.md` for the api, data, tests, ui,
+workers and infra folders the memory says something about, each loaded only when Claude
+reads a file there. `.harness/README.md` explains the folder. In every other git repo
+nothing tracked is touched: the block goes into `.harness/AGENTS.md`, loaded through
+`CLAUDE.local.md`, both hidden from git. The engine
 does not guess whose a repo is, because commit authors can be forged. Home, container
 folders, `~/.ai-rules/harness-exclude` and `.harness-skip` are left alone. `harness
 status`, `harness status --all`, `harness init --all`, `harness doctor` and `harness remove`
 are for looking and overriding. Git hooks run a kept `<hook>.local` first, then do nothing
 in an excluded repository. Details:
 `docs/ENGINE.md`.
+
+In Claude Code a session starts with a short summary of what changed since the last one
+(branch, uncommitted files, new commits and dependencies, decisions recorded, stale memory
+sections), and nothing when nothing changed. After a turn that changed files, if no task log
+or memory file was written in the last 30 minutes, Claude is asked once to record progress,
+decisions and pitfalls; compaction carries the same request. Each subagent starts with a
+brief: stack, commands, the area being worked on, and the memory that fits its job.
 
 In Claude Code the prompt hook can show a `[model-router]` note when the model looks much
 too big or too small, and can name rules, skills or memory a prompt points to. Both are

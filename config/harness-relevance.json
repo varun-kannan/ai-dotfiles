@@ -1,5 +1,5 @@
 {
-  "_note": "Weights for bin/context-manager.py. A candidate scores weight x min(1, 0.5 + 0.25 x tag hits), plus its priority bonus; tags and task words are stemmed. Items with always: true are kept in plan() regardless of budget and never named by task_matches(). memory maps to a fieldbook bank (.fieldbook/bank/); 00-overview.md is excluded because the project AGENTS.md already imports it.",
+  "_note": "Weights for bin/context-manager.py. A candidate scores weight x min(1, 0.5 + 0.25 x tag hits), plus its priority bonus; tags and task words are stemmed. Items with always: true are kept in plan() regardless of budget and never named by task_matches(). memory maps to a fieldbook bank (.harness/memory/bank/, or .fieldbook/bank/ before fieldbook has moved it); 00-overview.md is excluded because the project AGENTS.md already imports it.",
   "priority_bonus": {
     "high": 0.3,
     "medium": 0.15,

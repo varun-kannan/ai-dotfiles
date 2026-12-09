@@ -7,7 +7,7 @@ SRC="$(cd "$AGENT_DIR/../.." && pwd)"
 PYTHON="${PYTHON:-$(command -v python3)}"
 
 mkdir -p "$HOME/.claude/hooks"
-for f in pre-write-guard.sh post-write-audit.sh prompt-route.py session-start.py; do
+for f in pre-write-guard.sh post-write-audit.sh prompt-route.py session-start.py project-lifecycle.py; do
   install -m 0755 "$AGENT_DIR/hooks/$f" "$HOME/.claude/hooks/$f"
 done
 
@@ -103,7 +103,7 @@ if isinstance(cfg.get("permissions"), dict) and "allow" in cfg["permissions"] an
     leave('"permissions.allow" is not a list')
 if "hooks" in cfg and not isinstance(cfg["hooks"], dict):
     leave('"hooks" is not an object')
-for event in ("PreToolUse", "PostToolUse", "UserPromptSubmit", "SessionStart"):
+for event in ("PreToolUse", "PostToolUse", "UserPromptSubmit", "SessionStart", "PreCompact", "Stop", "SubagentStart"):
     if isinstance(cfg.get("hooks"), dict) and event in cfg["hooks"] and not isinstance(cfg["hooks"][event], list):
         leave('"hooks.%s" is not a list' % event)
 
@@ -143,6 +143,10 @@ for event, matcher, script, timeout in [
     ("PostToolUse", "Write|Edit",              "post-write-audit.sh", 20),
     ("UserPromptSubmit", None,                 "prompt-route.py",     10),  # no matcher support
     ("SessionStart", None,                     "session-start.py",    30),
+    ("PostToolUse", "Write|Edit|NotebookEdit", "project-lifecycle.py", 5),
+    ("PreCompact", None,                       "project-lifecycle.py", 5),
+    ("Stop", None,                             "project-lifecycle.py", 5),
+    ("SubagentStart", None,                    "project-lifecycle.py", 5),
 ]:
     script_path = os.path.join(dest, "hooks", script)
     # Python hooks run with the absolute interpreter, so a python3 planted in a repo
@@ -191,5 +195,5 @@ except OSError as exc:
     except OSError:
         pass
     leave("cannot write a new copy in %s (%s)" % (os.path.dirname(path), exc.strerror or exc))
-print("  ok    hooks (write guard, write audit, prompt-route, session-start), settings.json")
+print("  ok    hooks (write guard, write audit, prompt-route, session-start, project-lifecycle), settings.json")
 PY
