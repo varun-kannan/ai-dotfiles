@@ -482,7 +482,7 @@ def build_block(tags, commands, pm, decisions_ref, workspace=None):
                   "domain rules and where the project memory is.",
                   "Base rules are the machine-wide rules your tool already loads. If it loaded none, read ~/.ai-rules/RULES.md."]
         if decisions_ref:
-            lines.append("Decisions: check %s before contradicting one, and record a new one there (dated: decision, reason, what was rejected) when a choice will still matter later." % decisions_ref)
+            lines.append("Decisions: check %s before contradicting one, and record a new one there (starting with the date, YYYY-MM-DD: decision, reason, what was rejected) when a choice will still matter later." % decisions_ref)
         return "\n".join(lines)
 
     text = render()
@@ -817,10 +817,17 @@ def _hide_locally(root, entries=LOCAL_EXCLUDES):
             if safefs.exists(gitdir, path):
                 return False
             text = ""
-        missing = [e for e in entries if e not in text.splitlines()]
+        lines = text.splitlines()
+        missing = [e for e in entries if e not in lines]
         if missing:
-            safefs.write_text(gitdir, path, text.rstrip("\n") + ("\n" if text else "")
-                              + "\n".join([EXCLUDE_MARK] + missing + [EXCLUDE_END]) + "\n")
+            # Into the engine's block when there is one, so remove finds every line in one place.
+            start = lines.index(EXCLUDE_MARK) if EXCLUDE_MARK in lines else -1
+            end = lines.index(EXCLUDE_END, start) if start >= 0 and EXCLUDE_END in lines[start:] else -1
+            if end >= 0:
+                text = "\n".join(lines[:end] + missing + lines[end:]) + "\n"
+            else:
+                text = text.rstrip("\n") + ("\n" if text else "") + "\n".join([EXCLUDE_MARK] + missing + [EXCLUDE_END]) + "\n"
+            safefs.write_text(gitdir, path, text)
         return True
     except (safefs.Unsafe, OSError):
         return False
@@ -1097,19 +1104,23 @@ def _write_skills(root, mode, texts, state, notes):
 
 def _drop_generated(root, keep_tracked):
     """Delete the context index, the folder guide, the area rules and the project skills the engine
-    generated. A file without the marker is yours; with keep_tracked, a file git tracks is left for its owners."""
+    generated. A file without the marker is yours; with keep_tracked, a file git tracks is left for its owners.
+    Returns the files it deleted."""
+    gone = []
     for rel, mark in GENERATED:
         text = safefs.read_text(root, root / rel)
         if text is None or mark not in text or (keep_tracked and _repo(root) is not None and _tracked_any(root, rel)):
             continue
         try:
             safefs.remove(root, root / rel)
+            gone.append(rel)
         except (safefs.Unsafe, OSError):
             pass
     if safefs.read_text(root, root / ".harness" / ".gitignore") in (REVIEWS_IGNORE,) + OLD_REVIEWS_IGNORE and not (
             keep_tracked and _repo(root) is not None and _tracked_any(root, ".harness/.gitignore")):
         try:
             safefs.remove(root, root / ".harness" / ".gitignore")
+            gone.append(".harness/.gitignore")
         except (safefs.Unsafe, OSError):
             pass
     for rel in tuple(f.rsplit("/", 1)[0] for f in skills.FILES) + (".claude/skills", ".claude/rules", ".claude"):
@@ -1117,13 +1128,15 @@ def _drop_generated(root, keep_tracked):
             safefs.rmdir(root, root / rel)
         except (safefs.Unsafe, OSError):
             pass
+    return gone
 
 
 def _drop_index(root, keep_tracked):
     """Delete .harness/index/, the context mapper's rebuildable cache, so .harness/ can go. Only
-    its own files: a symlinked index is not followed, and a subfolder keeps it in place."""
+    its own files: a symlinked index is not followed, and a subfolder keeps it in place. True when
+    it is gone."""
     if keep_tracked and _repo(root) is not None and _tracked_any(root, ".harness/index"):
-        return
+        return False
     index = root / ".harness" / "index"
     for name, st in safefs.list_dir(root, index):
         if not stat.S_ISDIR(st.st_mode):
@@ -1131,7 +1144,7 @@ def _drop_index(root, keep_tracked):
                 safefs.remove(root, index / name)
             except (safefs.Unsafe, OSError):
                 pass
-    safefs.rmdir(root, index)
+    return bool(safefs.rmdir(root, index))
 
 
 def _context_ok(root, mode):
@@ -1872,12 +1885,13 @@ def _remove(root):
             safefs.remove(root, root / ".harness" / ".born")
         except (safefs.Unsafe, OSError):
             pass
-    _drop_generated(root, keep_tracked=local)
+    done.extend(_drop_generated(root, keep_tracked=local))
     decisions = safefs.read_text(root, root / ".harness" / "decisions.md")
     if decisions is not None and decisions.strip() == DECISIONS_TEMPLATE.strip():
         attempt(".harness/decisions.md (empty template)", lambda: safefs.remove(root, root / ".harness" / "decisions.md"),
                 ".harness/decisions.md")
-    _drop_index(root, keep_tracked=local)
+    if _drop_index(root, keep_tracked=local):
+        done.append(".harness/index/ (the context mapper's cache)")
     if safefs.is_dir(root, root / ".harness"):
         if safefs.rmdir(root, root / ".harness"):
             done.append(".harness/")
@@ -1888,6 +1902,9 @@ def _remove(root):
             os.remove(_state_path(root))
         except OSError:
             pass
+        if local:
+            # The opt-out file, and what of yours is left, stay hidden; the area rule and skill lines go.
+            _unhide(root, keep=[e for e in LOCAL_EXCLUDES if os.path.lexists(root / e.rstrip("/"))])
     elif not any(os.path.lexists(root / n) for n in (".harness", "CLAUDE.local.md")):
         _unhide(root)
     return done + ["FAILED: " + f for f in failed]

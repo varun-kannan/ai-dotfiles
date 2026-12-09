@@ -51,12 +51,23 @@ MEMORY_SKIP = ("00-overview.md",)
 UNLISTED_WEIGHT = 0.5
 
 sys.path.insert(0, str(BASE))
-from engine import memory, safefs  # noqa: E402
+from engine import SHARED, memory, safefs  # noqa: E402
 from engine.project import detect_tags  # noqa: E402
 
 
 class ConfigError(Exception):
     pass
+
+
+def shown(path):
+    """The path to print: through the stable ~/.ai-rules links when this copy is the current
+    release, since the release folder itself is pruned after three more installs."""
+    try:
+        if (SHARED / "current").resolve() == BASE:
+            return str(SHARED / Path(path).relative_to(BASE))
+    except (OSError, ValueError):
+        pass
+    return str(path)
 
 
 def load_json(path):
@@ -224,7 +235,7 @@ def plan(task, project, tier_flag="auto"):
             warnings.append("%s kept although it exceeds the %s budget" % (name, cat))
         used[cat] += toks
         total += toks
-        selected[cat].append({"name": name, "tokens": toks, "score": None if s == float("inf") else s, "path": str(path)})
+        selected[cat].append({"name": name, "tokens": toks, "score": None if s == float("inf") else s, "path": shown(path)})
 
     return {"tier": tier, "tier_source": source, "model": budget.get("model"), "project_tags": sorted(detect(project)),
             "budget": budget, "used": dict(used, total=total), "selected": selected, "skipped": skipped,

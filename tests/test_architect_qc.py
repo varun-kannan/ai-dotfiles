@@ -62,7 +62,7 @@ class AgentDefinitions(unittest.TestCase):
         self.assertIn("never write source code", body)
 
     def test_qc_analyst_frontmatter(self):
-        self.check("qc-analyst", ["Read", "Grep", "Glob", "Bash", "Write"])
+        self.check("qc-analyst", ["Read", "Grep", "Glob", "Bash", "Write", "Edit"])
 
     def test_qc_analyst_states_pass_fail_rare_order(self):
         _, body = frontmatter(AGENTS / "qc-analyst.md")

@@ -68,7 +68,7 @@ Check every library, service and price you name against the repo, its registry o
 
 ## Phase 4: record
 
-After each pick, append a dated entry to `.harness/memory/bank/04-decisions.md` (or `.harness/decisions.md` when the bank folder does not exist). Never rewrite past entries; a later change gets its own entry that names the one it replaces.
+After each pick, append a dated entry to `.harness/memory/bank/04-decisions.md` (or `.harness/decisions.md` when the bank folder does not exist). Never rewrite past entries; a later change gets its own entry that names the one it replaces, and the old entry's Status line becomes `superseded by <date of the new entry>`. Keep the heading and Status line exactly in this shape: the engine reads them to list recent decisions and skips superseded and `no longer fits` ones.
 
 ```
 ## YYYY-MM-DD: <decision title>

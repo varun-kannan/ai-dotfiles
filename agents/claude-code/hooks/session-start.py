@@ -157,7 +157,7 @@ def _summary(result):
     trusted = project.enclosing_repo(root) is not None and state.get("mode") == "full"
     fb = None
     if own and state.get("mode") == "full" and memory.store(root) and generate.fieldbook_blocker(root) is None:
-        fb = memory.doctor(generate.find_fieldbook(), root)
+        fb = memory.doctor_cached(generate.find_fieldbook(), root)
     text, snap = context.session_summary(root, own, trusted, state.get("summary"), fb)
     if snap != state.get("summary"):
         generate.save_summary(root, snap)
