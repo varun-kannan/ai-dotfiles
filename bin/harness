@@ -12,6 +12,7 @@ commands are for looking and for overrides.
     harness init [--all] [DIR]      set one project up now, or every project under DIR
     harness remove [DIR]            delete what the engine wrote here and keep it out (.harness-skip)
     harness plan --task TEXT [DIR]  which rules, skills, agents and memory fit a task
+    harness review [--status] [DIR] QC and security review of what is staged (--status: read the stamp only)
     harness eval                    decision engine report from labelled outcomes
     harness learn                   label outcomes, refit weights, rebuild calibration
     harness auto [--trigger T] [--cwd DIR] what the triggers run (T: session, prompt, cd, git or manual, the default); prints nothing
@@ -25,7 +26,8 @@ Keep it out of one project with a .harness-skip file, or a line in ~/.ai-rules/h
 init and trust respect both: they set nothing up while the engine is off or the project is listed.
 
 Exit: 0 done; 1 a check or a write failed, or init could not set the project up and says why
-(skipped, busy); 3 usage error,
+(skipped, busy); review: 1 the stamp blocks the commit or no valid stamp came back, 2 Claude Code
+cannot run it; 3 usage error,
 no project here, or init refused (engine off, project excluded). status exits 0 when there is
 no project; trust and untrust exit 0 when they record the change but may not set the project up
 now, and say why.
@@ -44,11 +46,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import engine  # noqa: E402
-from engine import decide, doctor, generate, outcomes, project, safefs  # noqa: E402
+from engine import decide, doctor, generate, outcomes, project, review, safefs  # noqa: E402
 
 
 OPTIONS = {"plan": ("--task",), "auto": ("--trigger", "--cwd", "--previous-head"),
-           "status": ("--all",), "init": ("--all",), "excluded": ("--cwd",)}
+           "status": ("--all",), "init": ("--all",), "excluded": ("--cwd",), "review": ("--status",)}
 FAILED_ACTIONS = ("unsafe", "damaged", "skipped", "busy", "error")
 
 
@@ -65,7 +67,7 @@ def parse(cmd, args):
         if a == "--":
             positional += args[i + 1:]
             break
-        if a in ("--all",) and a in allowed:
+        if a in ("--all", "--status") and a in allowed:
             options[a] = True
             i += 1
             continue
@@ -165,7 +167,8 @@ def main(argv):
         print(__doc__.strip())
         return 0
     cmd, args = argv[0], argv[1:]
-    if cmd not in ("status", "doctor", "trust", "untrust", "init", "remove", "plan", "eval", "learn", "auto", "excluded"):
+    if cmd not in ("status", "doctor", "trust", "untrust", "init", "remove", "plan", "eval", "learn", "auto", "excluded",
+                   "review"):
         print("harness: unknown command %r; `harness help` lists them" % cmd, file=sys.stderr)
         return 3
     try:
@@ -209,6 +212,9 @@ def main(argv):
     except Usage as exc:
         print("harness: %s" % exc, file=sys.stderr)
         return 3
+
+    if cmd == "review":
+        return review.cli(target, status_only=bool(options.get("--status")))
 
     if cmd == "doctor":
         lines, failed = doctor.run(target)
