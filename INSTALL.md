@@ -86,8 +86,9 @@ into it, so everything switches at once. The newest three releases are kept.
 | `hooks/pre-write-guard.sh` | PreToolUse on Write, Edit, NotebookEdit: blocks defective writes |
 | `hooks/post-write-audit.sh` | PostToolUse: reports unresolved imports |
 | `hooks/session-start.py`, `hooks/prompt-route.py` | Project setup, model and task notes |
-| `skills/`, `agents/`, `commands/` | All skills, the seven subagents, the seven slash commands |
-| `settings.json` | The four hooks and `Read(~/.claude/skills/**)`; merged, your other keys and hooks kept, with numbers and non-ASCII text written as they were. A symlinked file is written through its link and the file's mode is kept (a new one is created private). A file the installer cannot safely rewrite is left untouched, the hooks are then not registered, and the installer says so and exits 1: one that is not valid JSON (comments and trailing commas are not JSON), is read-only, sits in a folder the installer cannot write (the new copy is made beside it), repeats a key within one object (only the last would survive a rewrite), or whose `hooks` or `permissions` have an unexpected shape |
+| `hooks/pre-commit-review.sh` | PreToolUse on Bash: holds back `git commit` until the staged changes have a review stamp, and while it lists open critical or high findings |
+| `skills/`, `agents/`, `commands/` | All skills, the ten subagents, the 15 slash commands |
+| `settings.json` | The five hooks and `Read(~/.claude/skills/**)`; merged, your other keys and hooks kept, with numbers and non-ASCII text written as they were. A symlinked file is written through its link and the file's mode is kept (a new one is created private). A file the installer cannot safely rewrite is left untouched, the hooks are then not registered, and the installer says so and exits 1: one that is not valid JSON (comments and trailing commas are not JSON), is read-only, sits in a folder the installer cannot write (the new copy is made beside it), repeats a key within one object (only the last would survive a rewrite), or whose `hooks` or `permissions` have an unexpected shape |
 
 **Codex** (`~/.codex/`) gets `AGENTS.md` and all skills. **Gemini CLI** (`~/.gemini/`)
 gets `GEMINI.md` and all skills. **OpenCode** (`~/.config/opencode/`) gets `AGENTS.md`;
@@ -133,7 +134,7 @@ and the step fails until git is installed.
 
 A skill folder is replaced whole on install, so do not keep notes inside one. A skill
 the repo no longer has is removed; a skill of your own under another name is kept. The
-seven subagents and slash commands are overwritten by name.
+ten subagents and 15 slash commands are overwritten by name.
 
 `AI_RULES_HOME` moves the shared folder away from `~/.ai-rules`. The hooks look it up
 when they run, so it has to be set in the environment of your shell and your tools as
@@ -185,6 +186,17 @@ git commit -m "test"
 ```
 
 Expect the commit to be blocked with a curly-quote finding.
+
+Review gate (in a repo with something staged and no review yet):
+
+```bash
+printf '{"tool_name":"Bash","tool_input":{"command":"git commit -m x"},"cwd":"%s"}' "$PWD" \
+  | ~/.claude/hooks/pre-commit-review.sh; echo "exit $?"
+```
+
+Expect exit 0 and a JSON `systemMessage` saying the review has not run. With a stamp that
+lists an open high finding, expect "Commit held back" and exit 2. `harness review --status`
+prints the fingerprint and the verdict without running anything.
 
 ---
 
@@ -376,6 +388,28 @@ only moved is not judged again, unless the move changes how it is judged (a new
 controls, lookalikes, hidden instructions) without blocking. Bypass with
 `AI_HYGIENE_SKIP=1 git commit` or `--no-verify`.
 
+The hook also reads the review stamp (`.harness/reviews/<fingerprint>.json`, written by
+`/precommit` or `harness review`) for the staged changes. A commit is blocked only by open
+high or critical security findings in that stamp, unresolved conflict markers and secrets,
+plus the hygiene blocks above. A missing, stale or malformed review only warns. The stamp
+check fails open: an install without `engine/review.py`, a missing `python3` or a crash
+lets the commit go on.
+
+**`pre-commit-review.sh`** acts on `git commit` run through Claude Code's Bash tool, in any
+of its forms: with -m, -am, env assignments, `git -C dir`, `git -c k=v`, after `cd` or `&&`,
+inside `bash -c`. It does not act on `git commit-tree`, `echo git commit` or a commit message
+that mentions one. It computes the fingerprint of what the commit would record (a `git add`
+earlier in the same command, `-a` and paths included) and looks for
+`.harness/reviews/<fingerprint>.json`. A stamp with open critical or high findings: stopped,
+with the list. Staging more in the same command does not get past findings already open for
+the staged changes. No valid stamp (missing, stale or malformed): the command runs and a note
+suggests /precommit. Another index-changing git command before the commit in the same command
+(rm, mv, reset, restore, stash, apply, merge, pull, rebase and similar) gets a note asking to
+run it on its own first, since its effect cannot be replayed in advance. Nothing staged, `--dry-run`,
+excluded repos and `harness.off`: no effect. Any error of its own lets the command run and is
+logged to `~/.ai-rules/logs/pre-commit-review.log`. `--no-verify` does not get past it; it
+only skips git's own hooks.
+
 **`commit-msg`** removes, in any letter case: a `Co-authored-by`, `Co-developed-by`,
 `Assisted-by`, `Generated-by`, `Signed-off-by` or `Reviewed-by` trailer that carries an
 AI tool's own address; a `Co-authored-by`, `Co-developed-by`, `Signed-off-by`, `Assisted-by` or `Generated-by`
@@ -438,6 +472,11 @@ sibling folders are checked. A path containing `..` gets no exemption.
   init or clone from now on; `--existing-repos DIR` adds them to repos up to four
   levels below DIR, skipping any that set `core.hooksPath` (husky and similar) or
   whose hooks folder is a symlink.
+- The review gate does not resolve git aliases (`git ci`), `--pathspec-from-file`, or a
+  commit started from a script file. Each git call it makes has a 10 second limit; past that
+  it lets the commit run.
+- `harness review` runs `claude -p`, which skips Claude Code's workspace trust dialog. Run it
+  only in repositories you trust.
 
 ---
 
@@ -465,8 +504,8 @@ artifacts, which are a different thing.
 
 What `install.sh` now installs beyond rules and skills:
 
-- Subagents (`agents/definitions/*.md`): copied to `~/.claude/agents/` by the claude-code setup. Seven agents: planner, code-reviewer, security-reviewer, tester, architect, performance-optimizer, documentation-guide.
-- Slash commands (`commands/*.md`): copied to `~/.claude/commands/`. Seven commands: `/plan`, `/review`, `/test`, `/security`, `/architecture`, `/optimize`, `/docs`.
+- Subagents (`agents/definitions/*.md`): copied to `~/.claude/agents/` by the claude-code setup. Ten agents: planner, architect, code-reviewer, tester, security-reviewer, performance-optimizer, documentation-guide, qc-analyst, clean-code, api-documenter.
+- Slash commands (`commands/*.md`): copied to `~/.claude/commands/`. 15 commands: `/plan`, `/architecture`, `/review`, `/test`, `/security`, `/optimize`, `/docs`, `/scope`, `/design`, `/explain-architecture`, `/qc`, `/clean`, `/api-docs`, `/precommit`, `/context`.
 - Shared copies under `~/.ai-rules/`: `rules/` (domain rules), `skills/`, `agents/definitions/`, `config/` (budgets, relevance, skill metadata), and `bin/` (only `check-deps`, `content-hygiene`, `context-manager.py` and `harness`; any other file in the repo's `bin/` is not installed).
 - Vendors: Cursor (paste step for user rules; project rules are `.cursor/rules/*.mdc` per repo), Hermes (skills to `~/.hermes/skills/`), Devin (reads `AGENTS.md` per repo; no local install).
 

@@ -105,6 +105,8 @@ Commands are listed only when the project's files define them: `package.json` sc
 
 The do's and don'ts come from `config/project-rules.json`: a universal set plus lines per detected stack.
 
+Four subagents write into `.harness/`, and only there. The architect writes `.harness/profile.md`, `.harness/architecture/overview.md` and its decision entries. The qc-analyst writes `.harness/qc/<date>-<slug>.md`. The security-reviewer writes `.harness/security/<date>-<slug>.md` and the `security` key of `.harness/reviews/<fingerprint>.json`, keeping any `qc` key already there, and appends repeat findings to the bank's errors file. The api-documenter writes `.harness/api/openapi.yaml`, `.harness/api/endpoints/<group>.md`, `.harness/api/types.ts` and `.harness/api/CHANGELOG.md`. The clean-code agent writes nothing under `.harness/`; it edits only the files in its scope.
+
 ### Staying out
 
 - Delete the generated block from a file and the engine treats that as a no for this project. It stays out until `harness init`. This is remembered on this machine for this folder; a copy or a restore of the folder is a new folder to the engine. For an opt-out that travels with the project, use `harness remove`, which leaves a `.harness-skip` file.
@@ -148,7 +150,10 @@ Not covered: a process that swaps folders for symlinks while the engine is writi
 |---|---|---|
 | `is_project` | whether to set up a folder that has no git and no manifest | nothing: no outcome measures it reliably |
 | `pointer_useful` | whether to add the "For this task" note to a prompt | whether, in the turn answering that prompt, Claude read a named rule or memory file, used a named skill, or ran a named subagent |
-| `model_suggestion_useful` | whether to show a `[model-router]` note | whether your next turn ran on the suggested model |
+| `model_suggestion_useful` | whether to show the conversation's one `[model-router]` note | whether your next turn ran on the suggested model |
+| `subagent_model_useful` | whether to suggest a model for a subagent a prompt starts | nothing yet: no outcome reads which model the subagent ran on |
+
+The model note picks a tier from the prompt's task type (design or architecture, debugging, refactor, small edit, question, docs). A growth or scale stage in `.harness/profile.md`, a memory bank over about 75 KB, three or more files named in the prompt (or "across the codebase" and similar), and words for hard-to-reproduce faults (race, deadlock, intermittent) each move it up one tier and raise the effort level. A small edit is not moved up by the project. The model id comes from the tier's `model` in `config/harness-budgets.json`. The project's profile and bank are read only where the engine set the project up. Outcomes from before this change carry the old signals (`down_late` in place of `steps` and `first_prompt`); `harness learn` starts each refit from the configured weights, but the first refits after the change mix both. Removing the `model_suggestion_useful` entry from `~/.ai-rules/data/weights.json` and `~/.ai-rules/data/calibration.json` starts it clean.
 
 `harness learn` runs at most once a day in the background from the session-start hook. It labels finished turns from Claude Code transcripts, refits the weights of the two learned questions when at least 60 outcomes exist, and rebuilds calibration. A refit trains on the oldest 70% of outcomes, is kept only when it lowers log loss on the newest 30% by more than 0.005, and moves no weight more than 1.5 from the configured value. Calibration blends the formula's probability with the observed hit rate of its range once that range has 30 outcomes, using the newest 200. Changes are written to `~/.ai-rules/logs/learn.log`. Rule text never changes automatically.
 
@@ -166,6 +171,43 @@ Limits worth knowing:
 - A pointer "hit" means Claude used what the note named, which is compliance, not proof the note helped.
 - `harness eval` reports counts and, for labelled decisions only, the hit rate and calibration error.
 
+## Context mapper
+
+The always-loaded files say where project knowledge lives. The context mapper finds which parts of it a prompt needs, the way a database index finds rows.
+
+`engine/mapper.py` splits a project's knowledge into chunk cards: each section (by heading, up to `###`) of `.harness/profile.md`, the bank files in `.harness/memory/bank/` (and `.fieldbook/bank/` until it moves), `.harness/architecture/` and `.harness/api/`; each decision record in a bank file whose name contains "decision" or in `.harness/decisions.md`; each feature page in `.harness/memory/features/` as one card; and each generated area rule in `.claude/rules/` (only files carrying the generated marker; your own rules load through Claude Code already). `.harness/context.md` and `memory-index.md` are left out because they load anyway.
+
+A card holds an id, the file and heading, the first sentence as a summary, up to 16 keywords, the code paths and symbol names the section mentions, a token estimate (chars/4) and the line range. Cards go to `.harness/index/cards.json` with each file's size, mtime and SHA-256, and a BM25 inverted index over keywords, heading and summary goes to `.harness/index/terms.json`. `.harness/index/.gitignore` keeps both out of git. A rebuild re-reads only files whose size or mtime changed and re-chunks only those whose hash changed. Every read and write goes through `engine/safefs.py`, which refuses symlinks.
+
+A query scores each card as BM25 over the prompt's words, plus a boost when the prompt names a path or symbol the card mentions, plus a smaller boost when a file Claude read or edited recently in the session falls under a path the card mentions (area rule globs included). The sum is multiplied by a per-kind weight: decision and errors 1.2, feature 1.1, api, architecture and bank 1.0, area 0.9, profile 0.8. Numeric values under `context_mapper.weights` in `~/.ai-rules/data/weights.json` override these. It then takes the best chunks, at most six, until 1,500 tokens of chunk text are used, skipping chunks scoring under 1.5 or under 35% of the best score, chunks already sent in the session (kept in the engine's per-session state) and chunks whose file changed since indexing. Each chunk is a pointer, `file#heading` plus its summary; a chunk under 200 tokens that scores near the top is inlined.
+
+### Shadow mode first
+
+On each prompt the UserPromptSubmit hook refreshes the index and runs a query, under the same gate as the memory pointer: the project must have been set up by the engine and be yours (a trusted repo, or a folder the engine saw empty first). It logs what it would send to `~/.ai-rules/logs/mapper.jsonl`: chunk ids, files, kinds, scores, tokens, session id and transcript path. Prompt text is never logged. Nothing is injected until live mode is on:
+
+- `"mapper": "live"` in the project's `.harness/config.json`, or
+- the flag file `~/.ai-rules/mapper.live` for every project; a project's `"mapper": "shadow"` keeps it in shadow mode under the flag.
+
+In shadow mode the chunks it would send still count as sent for the session, so the log shows what live mode would have done. In live mode the list of sections is added to the same additionalContext note as the memory pointer.
+
+### Is it working
+
+`harness context --eval` labels each logged prompt from the Claude Code transcript, with the same turn parsing as the decision outcomes: a chunk is used when Claude Read its file in the turn that answered the prompt. Labels go to `~/.ai-rules/logs/mapper-outcomes.jsonl`, once per prompt, after the turn is complete. The report is JSON. It gives chunk and file precision and recall of the mapper's (would-)send against the knowledge files Claude read, the same figures for the memory files the pointer note named for the same prompt, and `beats_pointer` (higher F1 than the pointer note).
+
+### Commands
+
+| Command | Does |
+|---|---|
+| `harness context QUERY` | the sections a query points to, ranked, within `--budget` tokens (default 1,500) |
+| `harness context AREA` | every section of a kind (`decisions`, `api`, `architecture`, `features`, `errors`, `profile`, `bank`) or of a generated area rule, plus sections that mention a path under that rule's globs |
+| `harness context --full` | every indexed section with its size and the total |
+| `harness context --build` | rebuild the index now and print what changed |
+| `harness context --eval` | the report above |
+| `/context <area or query>` | Claude runs the focused form and reads what it points to |
+| `/context full` | Claude runs `--full` and reads the listed files |
+
+All forms take `--cwd DIR`; the default is the current folder. Every form but `--eval` builds the index first, so it exits 3 while the engine is off, the project is excluded or there is no project, and 1 when the project has no `.harness/` folder to index.
+
 ## Token budget
 
 `config/harness-budgets.json`:
@@ -174,11 +216,38 @@ Limits worth knowing:
 - `project_block`: 600 for the generated block.
 - `tiers`: what `harness plan` may select per model tier.
 
-`harness doctor` reports each against its cap, in either mode. It exits 1 when a cap is exceeded, the installed copy differs from the repo, or a Claude Code hook is not registered or not executable. It also shows whether the git template hooks and the zsh trigger are in place (the hooks count only when git's init.templateDir points at `~/.git-templates` and no global core.hooksPath or GIT_TEMPLATE_DIR replaces them; a commented-out trigger line does not count), without failing on them. It also reads your Claude Code transcripts for the median first-turn context in the project. Most of that is Claude Code itself, tool and MCP schemas, and plugins, which the engine does not control.
+`harness doctor` reports each against its cap, in either mode. It exits 1 when a cap is exceeded, the installed copy differs from the repo, or a Claude Code hook is not registered or not executable. It also shows whether the git template hooks and the zsh trigger are in place (the hooks count only when git's init.templateDir points at `~/.git-templates` and no global core.hooksPath or GIT_TEMPLATE_DIR replaces them; a commented-out trigger line does not count), without failing on them. It also reads your Claude Code transcripts and shows the measured median first-turn context of the last 30 days next to the estimates. Most of that is Claude Code itself, tool and MCP schemas, and plugins, which the engine does not control. When the median of the last 7 days is more than 20% above the median of the 7 days before, doctor prints a WARN line; it does not fail on it.
 
 The global rules are a core of about 1,800 tokens that loads every session. `rules/detail/` (prose style, characters, comments, scaffolding, scope, tooling) loads only when the core points to it.
 
-In Claude Code the prompt hook names rules, skills, subagents or memory files only when the prompt's own words point to items that were not named earlier in the session. With the shipped weights, three new items always get the note. Two get it too, except on a prompt under 60 characters that is not the first of the session, where the answer is unsure. One item is unsure on a first prompt of 60 characters or more and gets no note otherwise. An unsure answer is acted on 20% of the time, so the engine can learn from it. Always-on items are never repeated there.
+In Claude Code the prompt hook names rules, skills, subagents or memory files only when the prompt's own words point to items that were not named earlier in the session. With the shipped weights, three new items always get the note. Two get it too, except on a prompt under 60 characters that is not the first of the session, where the answer is unsure. One item is unsure on a first prompt of 60 characters or more and gets no note otherwise. An unsure answer is acted on 20% of the time, so the engine can learn from it. Always-on items are never repeated there. The hook also runs the context mapper (see Context mapper): in shadow mode, the default, that only writes a log line.
+
+## Measured tokens
+
+The budgets above are estimates (characters divided by 4). `harness tokens` reads what Claude Code actually reported, from the session transcripts in `~/.claude/projects/<folder>/*.jsonl`. The folder is the project path with every character other than a letter or digit replaced by a hyphen, so `/Users/me/my_app.v2` becomes `-Users-me-my-app-v2`.
+
+```
+harness tokens                                   every project with sessions in the last 30 days
+harness tokens --project PATH                    one project, with the first turn split by source
+harness tokens --since 7d                        another window (h, d or w)
+harness tokens --project PATH --compare 2026-12-01   before and after a change; every session unless --since is given
+harness tokens --json                            the same numbers as JSON
+```
+
+Per session it takes the usage of each main-conversation reply (`input_tokens`, `cache_creation_input_tokens`, `cache_read_input_tokens`, `output_tokens`), counting a reply once although Claude Code writes one line per content block. The first turn is the input of the first reply: the fixed cost of starting a session. The table shows sessions, how many of them gave a first-turn sample, the median first turn, the cache hit ratio (cache reads over all input), total input and output, and the change of the 7-day median against the 7 days before.
+
+Some sessions give no first-turn sample, because their first reply already carries an earlier conversation:
+
+- a resumed session, recognised by replies copied from an earlier transcript or by a compaction summary before its first reply;
+- a session whose first reply has no usage.
+
+Their later replies still count toward input, output and the cache ratio. Subagent replies (`isSidechain`, and the files under `<session>/subagents/`) are reported apart and never count as a first turn. Compactions and replies without usage are counted.
+
+With `--project`, the first turn of the newest session with a sample is split by source: the system prompt, rules files and listings Claude Code recorded in the transcript, hook additionalContext by hook name, and the first prompt. These are estimates (characters divided by 4). Where the transcript recorded no rules files or listings, which older Claude Code versions did not, the files on disk stand in and are marked "size now". What is left is printed as not attributed: tool schemas, parts of Claude Code the transcript does not record, and the error of the estimates.
+
+Prompt and response text is read only to take its length. The output holds numbers, file names, paths and hook names, never text from a session.
+
+The code is `engine/token_usage.py`. It is not `engine/tokens.py` because `engine.tokens` is already the chars/4 estimate the other modules import, and a submodule of that name would replace it.
 
 ## Self-updating
 
@@ -186,10 +255,37 @@ In Claude Code the prompt hook names rules, skills, subagents or memory files on
 - The install: at session start, at most once an hour, the engine re-runs `install.sh` in the background when all of these hold: the last install was made from a clean commit, the repo is on the same branch, its HEAD is a descendant of the installed commit, every commit since then was made in this checkout (read from the reflog), the tree is clean, and no other install is running. Another branch, an older commit, a rewritten history, and commits that arrived by pull, merge, cherry-pick or rebase are never installed automatically: after a pull, run `./install.sh` yourself. The engine never pulls. This is a check on how HEAD moved, not on where the content came from: a commit you make here is installed whatever is in it, including a squash merge or files checked out from another branch.
 - `harness doctor` shows drift between the installed copy and the repo, and says when automatic updates are off because the last install came from uncommitted changes.
 
+## Pre-commit review
+
+A review stamp records that the staged changes were checked by the qc-analyst and security-reviewer agents. It lives at `.harness/reviews/<fingerprint>.json`, where the fingerprint is the sha256 of `git diff --cached --binary --no-color --no-ext-diff`:
+
+```json
+{"version": 1, "fingerprint": "<sha256>", "created": "2026-01-31T14:05:00Z",
+ "qc": {"status": "done", "report": ".harness/qc/<file>.md", "counts": {"pass": 0, "fail": 0, "rare": 0}},
+ "security": {"status": "done", "report": ".harness/security/<file>.md",
+              "findings": [{"id": "S1", "severity": "high", "title": "...", "file": "app.py", "line": 3, "status": "open"}]}}
+```
+
+`status` is done or skipped; severity is critical, high, medium, low or info; a finding is open, fixed or accepted.
+
+What blocks a commit:
+
+- The git pre-commit hook blocks only on open critical or high security findings in a valid stamp for exactly the staged changes, on unresolved conflict markers and secrets, and on its existing hygiene checks. A missing, stale or malformed review only warns.
+- The Claude Code hook `pre-commit-review.sh` applies the same rule before Claude's own `git commit` runs: it holds the commit back only while a valid stamp lists an open critical or high finding, including when the same command stages more first. A missing, stale or malformed stamp gives a `systemMessage` note suggesting `/precommit`, and the commit runs.
+
+How the stamp is written:
+
+- `/precommit` in Claude Code runs both agents and writes the stamp.
+- `harness review [DIR]` does the same from a terminal or IDE through `claude -p <prompt> --permission-prompts none --allowedTools <list>`: reads, `git diff`, `git log`, `git show`, `git ls-files`, `git status` and `shasum`, subagents, and edits under `.harness/` only, so the review cannot change the code it checks. Afterwards it checks that the staged changes did not move and validates the stamp; a malformed stamp is renamed `<fingerprint>.json.rejected`. Exit 0 ok, 1 blocked or no valid stamp, 2 Claude Code missing or without those flags, 3 not a git repository. In an excluded repo, or with nothing staged, it does nothing.
+- `harness review --status [DIR]` prints the fingerprint, the stamp path and the verdict, and runs nothing (exit 1 when the stamp blocks).
+
+The fingerprint covers everything staged, `.harness/` included. If `.harness/reviews/` can be staged (a trusted repo that commits `.harness/`), a `git add -A` after a review puts the stamp into the diff it describes and the fingerprint never matches. Keep `.harness/reviews/` out of git, for example with a `.harness/.gitignore` holding `reviews/`.
+
 ## Switches
 
 - `touch ~/.ai-rules/harness.off` or `AI_HARNESS_OFF=1`: no setup, no notes, no background learning or updating. `harness init` and `harness trust` set nothing up either and say why. The write guard and the git hygiene hooks are separate and keep working.
 - `touch ~/.ai-rules/router.off` or `AI_ROUTER_OFF=1`: no model notes or task notes in Claude Code. Project setup still runs.
+- `touch ~/.ai-rules/mapper.live`: the context mapper adds its sections to prompts in every project instead of only logging. A project's `"mapper": "shadow"` in `.harness/config.json` opts out.
 - `.harness-skip` in a project, or a line in `~/.ai-rules/harness-exclude`: leave that project alone.
 
 ## Files under ~/.ai-rules
@@ -200,7 +296,7 @@ In Claude Code the prompt hook names rules, skills, subagents or memory files on
 | `harness-exclude`, `trusted`, `trusted-owners` | yours to edit; never overwritten by the installer. `trusted` is also written by `harness trust`, `harness untrust`, the born-here rule and trusted-owner clones |
 | `data/` | learned weights, calibration, per-project state (keyed by the folder's device and inode, so a new folder at an old path starts fresh), locks |
 | `state/` | per-session state for the Claude Code hooks, removed after 7 days |
-| `logs/` | `decisions.jsonl`, `outcomes.jsonl`, `routing.jsonl`, `learn.log`, `learn-runs.log`, `self-update.log`. `decisions.jsonl` and `outcomes.jsonl` rotate at about 2 MB and `routing.jsonl` at about 1 MB; the five newest rotated files of each are kept. None holds prompt text. The decision log holds project paths, transcript paths and session ids |
+| `logs/` | `decisions.jsonl`, `outcomes.jsonl`, `routing.jsonl`, `learn.log`, `learn-runs.log`, `self-update.log`, `mapper.jsonl`, `mapper-outcomes.jsonl`, `pre-commit-review.log` (errors of the review gate hook, cut back at about 1 MB). `decisions.jsonl` and `outcomes.jsonl` rotate at about 2 MB and `routing.jsonl` at about 1 MB; the five newest rotated files of each are kept. None holds prompt text. The decision log holds project paths, transcript paths and session ids |
 | `source`, `installed-commit`, `installed-branch`, `fieldbook-path` | recorded at install |
 
 ## Tests

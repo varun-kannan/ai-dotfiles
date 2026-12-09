@@ -459,18 +459,25 @@ def _scan(command, cwd, found, adds, other, depth):
 
 
 def check_commit(commit):
-    """Why this commit (a find_commits entry) must wait, or None to let it run."""
+    """(block, message) for a find_commits entry, or None when there is nothing to say.
+
+    Only an open critical or high finding in a valid stamp holds a commit back; a missing, stale or
+    malformed stamp and staging the gate cannot check in advance are warnings, as the git hook does."""
     folder, options = commit["folder"], commit["options"]
     if options["dry_run"]:
         return None
     top = toplevel(folder)
     if top is None or excluded(top):
         return None
+    current = fingerprint(top)
+    blocked = _blocking(top, current)
     same = [(f, x) for f, x in commit["other"] if toplevel(f) == top]
     if same:
-        return ("Commit held back in %s: this command runs git %s before git commit, which changes "
-                "what is staged in a way the review gate cannot check in advance. Run that on its own "
-                "first, then /precommit, then git commit." % (top, ", git ".join(sorted({x for _, x in same}))))
+        if blocked:
+            return True, blocked
+        return False, ("Review gate note for %s: this command runs git %s before git commit, so the gate "
+                       "cannot check the result in advance. Run that on its own first, then /precommit."
+                       % (top, ", git ".join(sorted({x for _, x in same}))))
     adds = [(f, args) for f, args in commit["adds"] if toplevel(f) == top]
     fp = commit_fingerprint(top, folder, options, adds)
     if fp is None:
@@ -481,21 +488,35 @@ def check_commit(commit):
     state, info = load_stamp(top, fp)
     if state == "ok":
         block, messages = verdict(info)
-        if not block:
-            return None
-        return "Commit held back in %s by the pre-commit review.\n%s" % (top, "\n".join(messages))
-    lines = ["Commit held back in %s: no valid review stamp for these changes (fingerprint %s)." % (top, fp[:12])]
+        if block:
+            return True, "Commit held back in %s by the pre-commit review.\n%s" % (top, "\n".join(messages))
+        return (False, "\n".join(messages)) if messages else None
+    if fp != current and blocked:
+        # Staging more in the same command must not slip past findings already open for the index.
+        return True, blocked
+    lines = ["Review gate note for %s: %s (fingerprint %s)." % (top, NOT_RUN, fp[:12])]
     if state == "malformed":
         lines.append("The stamp %s is malformed: %s." % (stamp_path(top, fp).relative_to(top), "; ".join(info)))
     elif state == "stale":
         lines.append("The last review was for other changes.")
-    if fp != fingerprint(top):
+    if fp != current:
         lines.append("This commit takes changes that are not staged yet (git add in the same command, -a, "
-                     "or paths). Stage them first in a separate command, so the review covers exactly "
-                     "what is committed, then commit with plain git commit.")
-    lines.append("Run /precommit first: it reviews the staged changes with the qc-analyst and "
-                 "security-reviewer agents and writes the stamp. Then run the commit again.")
-    return "\n".join(lines)
+                     "or paths), so a review of the staged changes would not cover them.")
+    lines.append("Run /precommit to review the staged changes and write the stamp.")
+    return False, "\n".join(lines)
+
+
+def _blocking(top, fp):
+    """The hold-back message when a valid stamp for fp has open critical or high findings, else None."""
+    if fp in (None, EMPTY):
+        return None
+    state, info = load_stamp(top, fp)
+    if state != "ok":
+        return None
+    block, messages = verdict(info)
+    if not block:
+        return None
+    return "Commit held back in %s by the pre-commit review.\n%s" % (top, "\n".join(messages))
 
 
 def log(record):
@@ -514,8 +535,8 @@ def log(record):
 
 
 def hook(stdin, default_cwd=None):
-    """PreToolUse on Bash. 2 with the reason on stderr holds the command back; 0 lets it run.
-    Any error of its own lets the command run and is logged."""
+    """PreToolUse on Bash. 2 with the reason on stderr holds the command back; 0 lets it run, with
+    any warning as a systemMessage on stdout. Any error of its own lets the command run and is logged."""
     try:
         payload = json.load(stdin)
         if not isinstance(payload, dict) or payload.get("tool_name") not in (None, "Bash"):
@@ -525,10 +546,14 @@ def hook(stdin, default_cwd=None):
             return 0
         cwd = payload.get("cwd")
         cwd = cwd if isinstance(cwd, str) and cwd.startswith("/") else default_cwd or os.getcwd()
-        reasons = [r for r in map(check_commit, find_commits(command, cwd)) if r]
-        if reasons:
-            sys.stderr.write("\n\n".join(reasons) + "\n")
+        results = [r for r in map(check_commit, find_commits(command, cwd)) if r]
+        held = [message for block, message in results if block]
+        if held:
+            sys.stderr.write("\n\n".join(held) + "\n")
             return 2
+        notes = [message for block, message in results if not block]
+        if notes:
+            print(json.dumps({"systemMessage": "\n\n".join(notes)}))
         return 0
     except Exception:
         log({"event": "error", "error": traceback.format_exc()})

@@ -313,13 +313,13 @@ class ClaudeHook(GateCase):
         return subprocess.run([str(HOOK)], input=raw if raw is not None else json.dumps(payload),
                               capture_output=True, text=True, env=e, timeout=60, cwd=str(self.tmp))
 
-    def test_commit_without_a_stamp_is_held_back_until_precommit_runs(self):
-        r = self.run_hook("git commit -m x")
-        self.assertEqual(r.returncode, 2)
-        self.assertIn("/precommit", r.stderr)
-        self.write_stamp(stamp_for(self.fp()))
+    def test_commit_without_a_stamp_warns_and_runs(self):
         r = self.run_hook("git commit -m x")
         self.assertEqual((r.returncode, r.stderr), (0, ""))
+        self.assertIn("/precommit", json.loads(r.stdout)["systemMessage"])
+        self.write_stamp(stamp_for(self.fp()))
+        r = self.run_hook("git commit -m x")
+        self.assertEqual((r.returncode, r.stderr, r.stdout), (0, "", ""))
 
     def test_open_high_findings_are_listed_and_hold_the_commit(self):
         self.write_stamp(stamp_for(self.fp(), [finding("high", fid="S7")]))
@@ -338,18 +338,28 @@ class ClaudeHook(GateCase):
         data["security"]["findings"] = [dict(finding(), severity="urgent")]
         self.write_stamp(data)
         r = self.run_hook("git commit -m x")
-        self.assertEqual(r.returncode, 2)
-        self.assertIn("malformed", r.stderr)
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("malformed", json.loads(r.stdout)["systemMessage"])
 
-    def test_changes_staged_in_the_same_command_need_their_own_review(self):
+    def test_changes_staged_in_the_same_command_warn_unless_findings_are_open(self):
         self.write_stamp(stamp_for(self.fp()))
         (self.repo / "extra.py").write_text("x = 1\n", encoding="utf-8")
         r = self.run_hook("git add extra.py && git commit -m x")
-        self.assertEqual(r.returncode, 2, "the stamp covers the index before extra.py was added")
-        self.assertIn("not staged yet", r.stderr)
+        self.assertEqual(r.returncode, 0, "the stamp covers the index before extra.py was added")
+        self.assertIn("not staged yet", json.loads(r.stdout)["systemMessage"])
         (self.repo / "app.py").write_text("print(5)\n", encoding="utf-8")
-        self.assertEqual(self.run_hook("git commit -am x").returncode, 2)
-        self.assertEqual(self.run_hook("git rm -q --cached app.py && git commit -m x").returncode, 2)
+        self.assertEqual(self.run_hook("git commit -am x").returncode, 0)
+        r = self.run_hook("git rm -q --cached app.py && git commit -m x")
+        self.assertEqual(r.returncode, 0)
+        self.assertIn("git rm", json.loads(r.stdout)["systemMessage"])
+        # Open high findings on the staged changes cannot be slipped past by staging more or by git rm first.
+        self.write_stamp(stamp_for(self.fp(), [finding("high", fid="S9")]))
+        for command in ("git add extra.py && git commit -m x", "git commit -am x",
+                        "git rm -q --cached app.py && git commit -m x"):
+            with self.subTest(command=command):
+                r = self.run_hook(command)
+                self.assertEqual(r.returncode, 2)
+                self.assertIn("S9", r.stderr)
 
     def test_not_a_commit_and_dry_runs_pass(self):
         for command in ("git status", "git commit-tree HEAD^{tree} -m x", "echo git commit",
@@ -368,8 +378,9 @@ class ClaudeHook(GateCase):
         (self.repo / ".harness-skip").write_text("", encoding="utf-8")
         self.assertEqual(self.run_hook("git commit -m x").returncode, 0)
         (self.repo / ".harness-skip").unlink()
-        self.assertEqual(self.run_hook("git commit -m x", env={"AI_HARNESS_OFF": "1"}).returncode, 0)
-        self.assertEqual(self.run_hook("git commit -m x").returncode, 2)
+        r = self.run_hook("git commit -m x", env={"AI_HARNESS_OFF": "1"})
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+        self.assertIn("systemMessage", self.run_hook("git commit -m x").stdout)
 
     def test_fails_open_and_logs_on_its_own_errors(self):
         log = self.shared / "logs" / "pre-commit-review.log"

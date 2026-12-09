@@ -24,7 +24,7 @@ rules/
   detail/                   long sections of RULES.md, loaded only when the core points to them
 agents/
   app-setup.sh              shared by the chat apps below
-  definitions/              seven subagents, installed to ~/.claude/agents
+  definitions/              ten subagents, installed to ~/.claude/agents
   claude-code/              agent.env, setup.sh, hooks/
   codex/                    agent.env
   gemini-cli/               agent.env (installed even before Gemini CLI is)
@@ -34,8 +34,8 @@ agents/
   devin/                    agent.env, setup.sh (repo AGENTS.md, written by the engine)
   chatgpt-app/              agent.env, setup.sh (prints the paste step; keeps a local copy)
   claude-app/               agent.env, setup.sh (prints the paste step)
-commands/                   seven slash commands, installed to ~/.claude/commands
-skills/                     22 skills, one folder each with SKILL.md
+commands/                   15 slash commands, installed to ~/.claude/commands
+skills/                     23 skills, one folder each with SKILL.md
 config/                     token budgets, relevance, decisions, project rules (JSON)
 engine/                     project engine: detection, safe file and git access, decisions, generation, doctor
 shell/                      zsh cd trigger
@@ -44,7 +44,7 @@ bin/                        only these four are installed
   content-hygiene           scanner: hidden text, invisible chars, placeholders, scaffolding, acrostics, prose tells
   check-deps                imports not declared in the project manifest
   context-manager.py        picks which agents, skills and rules fit a task and tier budget
-  harness                   project engine CLI: status, doctor, trust, untrust, init, remove, plan, eval, learn
+  harness                   project engine CLI: status, doctor, tokens, trust, untrust, init, remove, plan, review, eval, learn, context
 hooks/git/
   pre-commit                blocks hygiene violations in the staged content
   commit-msg                strips AI attribution trailers
@@ -67,9 +67,49 @@ tool list and a model; each slash command hands the request to one of them.
 | `/review` | code-reviewer |
 | `/test` | tester |
 | `/security` | security-reviewer |
-| `/architecture` | architect |
+| `/design`, `/architecture` | architect |
+| `/scope` | architect |
+| `/explain-architecture` | architect |
+| `/qc` | qc-analyst |
 | `/optimize` | performance-optimizer |
 | `/docs` | documentation-guide |
+| `/clean` | clean-code |
+| `/api-docs` | api-documenter |
+| `/precommit` | qc-analyst, then security-reviewer; writes the review stamp |
+| `/context` | none; runs `harness context` and reads the sections it points to |
+
+The architect owns a project's `.harness/profile.md` (purpose, stage, requirements
+marked stated or inferred, growth plan), its design decisions and
+`.harness/architecture/overview.md`. It presents each decision as options A to D
+with cost, operational load, lock-in and where each breaks at the project's scale,
+waits for your pick, and appends the decision with its rejected options to
+`.harness/memory/bank/04-decisions.md`. It never writes source code.
+
+The qc-analyst writes the test cases for a change in a fixed order (pass, then fail
+and error, then rare) to `.harness/qc/<date>-<slug>.md`, pulling rare cases from the
+rare-case-catalogue skill. `/qc` then hands the automatable cases to the tester.
+
+`/security` fits its checks to `.harness/profile.md` (card data checks for a payments
+project, none of the server checks for a static site), writes a dated report to
+`.harness/security/`, and with `--staged` writes the security part of the review stamp in
+`.harness/reviews/`. Only open critical or high findings block a commit, so the agent
+reserves those levels for issues it can trace to an exploit. `/clean` cleans the changed
+files, or a path you name, one refactor at a time with the tests run before and after.
+`/api-docs <path>` or `/api-docs --changed` writes an OpenAPI 3.1 file, endpoint pages,
+TypeScript types and a breaking-change log to `.harness/api/`.
+
+Before a commit, `/precommit` (or `harness review` from a terminal or IDE) reviews the
+staged changes and writes `.harness/reviews/<fingerprint>.json`. The git pre-commit
+hook blocks a commit only on open critical or high security findings in that stamp,
+unresolved conflict markers and secrets, plus its existing hygiene blocks; a missing or
+out-of-date review only warns. In Claude Code, a separate hook applies the same rule before
+Claude's own `git commit` runs: open critical or high findings stop it, and a missing review
+shows a note suggesting `/precommit`.
+
+`harness context QUERY|AREA|--full|--build|--eval` finds the `.harness/` sections a
+prompt or area needs, from a local index. The prompt hook runs it in shadow mode (log
+only) until you switch it on; see `docs/ENGINE.md`. `/context <area or query> | full`
+runs it from a session.
 
 Every project is set up automatically: open a Claude Code session in it, `cd` into it,
 or clone it. The engine writes a capped block with the stack, the project's own commands
@@ -87,11 +127,13 @@ are for looking and overriding. Git hooks run a kept `<hook>.local` first, then 
 in an excluded repository. Details:
 `docs/ENGINE.md`.
 
-In Claude Code the prompt hook can show a `[model-router]` note when the model looks much
-too big or too small, and can name rules, skills or memory a prompt points to. Both are
-gated by the decision engine, which logs each choice and recalibrates from what happened
-next. It suggests only; it does not switch models. `touch ~/.ai-rules/router.off` turns
-the notes off and leaves project setup running.
+In Claude Code the prompt hook can suggest a model and an effort level once per
+conversation: on the first prompt, or on one of the first three when the kind of task
+moves to another tier. A prompt that hands work to a subagent can get its own note later.
+It can also name rules, skills or memory a prompt points to. Both are gated by the
+decision engine, which logs each choice and recalibrates from what happened next. It
+suggests only; it does not switch models. `touch ~/.ai-rules/router.off` turns the notes
+off and leaves project setup running.
 
 See `docs/` for the placement policy, agent roles, command reference and the base/project cascade.
 
