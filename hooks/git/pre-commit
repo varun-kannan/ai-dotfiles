@@ -17,8 +17,9 @@ H="${AI_RULES_HOME:-$HOME/.ai-rules}/bin/harness"
 # Copilot, a paste out of a chat window, or a human typing: all of it reaches git
 # eventually, and all of it passes through here.
 #
-# Blocks the commit on hard hygiene violations in the staged content, and reports
-# imports that no manifest declares.
+# Blocks the commit on hard hygiene violations, secrets and unresolved conflict markers in
+# the staged content, and on open high or critical findings in the security review stamp
+# for these changes (bin/commit-gate). Reports imports that no manifest declares.
 #
 # Bypass:  AI_HYGIENE_SKIP=1 git commit ...   or   git commit --no-verify
 
@@ -27,6 +28,7 @@ set -uo pipefail
 ROOT="${AI_RULES_HOME:-$HOME/.ai-rules}"
 HYGIENE="$ROOT/bin/content-hygiene"
 CHECKDEPS="$ROOT/bin/check-deps"
+GATE="$ROOT/bin/commit-gate"
 
 [ "${AI_HYGIENE_SKIP:-0}" = "1" ] && exit 0
 if [ ! -x "$HYGIENE" ]; then
@@ -91,6 +93,29 @@ if [ ${#moved[@]} -gt 0 ]; then
 fi
 
 [ ${#staged[@]} -eq 0 ] && exit 0
+
+# The security review stamp for exactly these staged changes. Read once; reported at the end.
+top="$(git rev-parse --show-toplevel 2>/dev/null)" || top="$PWD"
+review_out=""
+[ -x "$GATE" ] && review_out="$("$GATE" --review --root "$top" 2>/dev/null)"
+review_hard="$(printf '%s\n' "$review_out" | grep '^HARD ' || true)"
+review_warn="$(printf '%s\n' "$review_out" | grep '^warn ' || true)"
+review_gate() {  # say what the review stamp holds; with "exit", block on an open high or critical finding
+  [ -n "$review_warn" ] && printf '\nNot blocking: %s\n\n' "$review_warn" >&2
+  if [ -n "$review_hard" ]; then
+    {
+      echo
+      echo "Commit blocked: the security review of these changes lists open high or critical findings."
+      echo
+      echo "$review_hard"
+      echo
+      echo "Fix them and review again, or mark a finding fixed or accepted in the stamp under .harness/reviews/."
+      echo
+    } >&2
+    [ "${1:-}" = exit ] && exit 1
+  fi
+  return 0
+}
 
 # Scan what is being committed, not what is on disk: each staged blob is copied byte for byte
 # into a temporary folder and scanned there. Nothing is converted on the way (no
@@ -194,7 +219,10 @@ if [ -s "$tmp/.notchecked" ]; then
 "
   done < "$tmp/.notchecked"
 fi
-[ ${#scan[@]} -eq 0 ] && [ -z "$notchecked" ] && exit 0
+if [ ${#scan[@]} -eq 0 ] && [ -z "$notchecked" ]; then
+  review_gate exit
+  exit 0
+fi
 
 # In batches of 200 files, so a commit of any size fits on a command line.
 # --security prints the hard findings and the hidden-text warnings, not the prose-style ones.
@@ -205,6 +233,11 @@ all=""
 [ ${#scan[@]} -gt 0 ] && all="$(cd "$tmp" && printf '%s\0' "${scan[@]}" | xargs -0 -n 200 "$HYGIENE" --security --deadline 60 -- 2>/dev/null \
   | sed -E 's#^(HARD|warn)( +)[0-9]+/#\1\2#')"
 status=$?          # pipefail is on: the scanner's exit, not sed's
+# Secrets and conflict markers, in the same copies. Secrets always block; a project may turn
+# conflict markers into a warning in .harness/config.json.
+gate=""
+[ -x "$GATE" ] && [ ${#scan[@]} -gt 0 ] && gate="$(cd "$tmp" && printf '%s\0' "${scan[@]}" | xargs -0 -n 200 "$GATE" --root "$top" -- 2>/dev/null \
+  | sed -E 's#^(HARD|warn)( +)[0-9]+/#\1\2#')"
 report="$(printf '%s%s\n' "$notchecked" "$all" | grep '^HARD ' || true)"
 warnings="$(printf '%s\n' "$all" | grep '^warn ' | head -n 20 || true)"
 # The scanner prints one line per violation and exits non-zero when it found any (xargs passes
@@ -237,6 +270,25 @@ if [ -n "$warnings" ]; then
   } >&2
 fi
 
+gate_report="$(printf '%s\n' "$gate" | grep '^HARD ' || true)"
+gate_warn="$(printf '%s\n' "$gate" | grep '^warn ' | head -n 20 || true)"
+if [ -n "$gate_warn" ]; then
+  printf '\nNot blocking, but resolve before you push:\n\n%s\n\n' "$gate_warn" >&2
+fi
+if [ -n "$gate_report" ]; then
+  {
+    echo
+    echo "Commit blocked: secrets or unresolved merge conflicts in staged files."
+    echo
+    echo "$gate_report"
+    echo
+    echo "  secret     remove it from the file and the index; rotate it if it was ever pushed or shared."
+    echo "             Secrets cannot be opted out per file or in .harness/config.json."
+    echo "  conflict   finish the merge: keep the right side and delete the marker lines."
+    echo
+  } >&2
+fi
+
 if [ -n "$report" ]; then
   {
     echo
@@ -260,8 +312,14 @@ if [ -n "$report" ]; then
     fi
     echo
   } >&2
+  review_gate
   exit 1
 fi
+if [ -n "$gate_report" ]; then
+  review_gate
+  exit 1
+fi
+review_gate exit
 
 # Advisory: unresolved imports. Never blocks. It reads the working tree, where the
 # manifests are, so it can differ slightly from what is staged.

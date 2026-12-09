@@ -30,7 +30,7 @@ LEGACY_HOOK='^# (ai-dotfiles-hook:|strip-ai-attribution - git commit-msg hook|pr
 LINKED="bin engine rules config skills shell agents RULES.md"
 # Only these are copied from bin/, so a stray file there (a patch reject, an editor backup) never
 # ships as a command.
-TOOLS="check-deps content-hygiene context-manager.py harness"
+TOOLS="check-deps commit-gate content-hygiene context-manager.py harness"
 
 cleanup() {
   [ -n "$STAGE" ] && rm -rf "$STAGE"

@@ -6,13 +6,16 @@ On each session start it:
     compaction forgets which items the session was already told about,
   - sets up the project in the working directory, or refreshes it when its stack
     changed, and hands a new or changed block to this session as context,
+  - adds a short summary of the project's state (branch, uncommitted files, last task
+    log, new decisions, commits and dependencies, stale memory) when any of it changed
+    since the last summary for this project,
   - at most hourly, re-runs install.sh in the background when the ai-dotfiles repo
     moved forward on the installed branch with a clean tree (never for another
     branch, an older commit, or an install made from uncommitted changes),
   - at most daily, labels decision outcomes and recalibrates in the background.
 
 ~/.ai-rules/harness.off stops all of it. It prints nothing unless a block was
-generated or changed, and any failure exits 0 silently.
+generated or changed or the summary has news, and any failure exits 0 silently.
 """
 import os
 import sys
@@ -122,14 +125,40 @@ def main():
 
     cwd = data.get("cwd") if isinstance(data.get("cwd"), str) else os.getcwd()
     result = generate.auto(cwd, "session")
+    parts = []
     if result.get("action") in ("setup", "updated") and result.get("block"):
         where = ".harness/AGENTS.md (imported by CLAUDE.local.md)" if result.get("mode") == "local" else "AGENTS.md"
         verb = "generated" if result["action"] == "setup" else "updated"
-        print(json.dumps({"hookSpecificOutput": {
-            "hookEventName": "SessionStart",
-            "additionalContext": "The project harness block in %s was just %s for this project. "
-                                 "It loads from the file in later sessions. Its current content:\n\n%s" % (where, verb, result["block"]),
-        }}))
+        parts.append("The project harness block in %s was just %s for this project. "
+                     "It loads from the file in later sessions. Its current content:\n\n%s" % (where, verb, result["block"]))
+    try:
+        note = _summary(result)
+    except Exception:
+        note = None
+    if note:
+        parts.append(note)
+    if parts:
+        print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "\n\n".join(parts)}}))
+
+
+def _summary(result):
+    """A few facts about the project since the last summary, or None when nothing changed."""
+    from engine import context, generate, memory, project
+    if result.get("action") not in ("setup", "updated", "current") or not result.get("root"):
+        return None
+    root = Path(result["root"])
+    state = generate._load_state(root)
+    if not state.get("setup"):
+        return None
+    own = generate.owns_memory(root, state)
+    trusted = project.enclosing_repo(root) is not None and state.get("mode") == "full"
+    fb = None
+    if own and state.get("mode") == "full" and memory.store(root) and generate.fieldbook_blocker(root) is None:
+        fb = memory.doctor(generate.find_fieldbook(), root)
+    text, snap = context.session_summary(root, own, trusted, state.get("summary"), fb)
+    if snap != state.get("summary"):
+        generate.save_summary(root, snap)
+    return text
 
 
 if __name__ == "__main__":

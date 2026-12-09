@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """context-manager - choose which harness files fit one task and project.
 
-Each agent, skill, domain rule and fieldbook memory file is scored against the
+Each agent, skill, domain rule and fieldbook memory file (.harness/memory/bank/, or
+.fieldbook/bank/ before fieldbook has moved it) is scored against the
 task's words and the project's detected tags. plan() fills the tier budget
 (config/harness-budgets.json) from the highest score down; items marked "always"
 are kept regardless of budget. task_matches() returns only what the task's own
@@ -46,7 +47,7 @@ CONFIG = BASE / "config"
 CATEGORIES = ("agents", "skills", "rules", "memory")
 
 sys.path.insert(0, str(BASE))
-from engine import safefs  # noqa: E402
+from engine import memory, safefs  # noqa: E402
 from engine.project import detect_tags  # noqa: E402
 
 
@@ -130,8 +131,11 @@ def candidates(project, relevance):
         out.append(("skills", name, BASE / "skills" / name / "SKILL.md", dict(entry, always=always or entry.get("always"))))
     for name, entry in relevance.get("rules", {}).items():
         out.append(("rules", name, BASE / "rules" / "domains" / (name + ".md"), entry))
+    rel = memory.store(project) or next((s for s in (memory.STORE, memory.LEGACY_STORE)
+                                         if (Path(project) / s / "bank").is_dir()), memory.STORE)
+    bank = Path(project) / rel / "bank"
     for name, entry in relevance.get("memory", {}).items():
-        out.append(("memory", name, Path(project) / ".fieldbook" / "bank" / name, entry))
+        out.append(("memory", name, bank / name, entry))
     rows = []
     for cat, name, path, entry in out:
         if cat == "memory":

@@ -186,6 +186,36 @@ def is_dir(root, path):
         os.close(fd)
 
 
+def list_dir(root, path, limit=500):
+    """[(name, stat)] of the entries of a folder under root, first `limit` only, or [] when it is
+    missing, not a folder, or unsafe. Entries are not followed; callers check the mode."""
+    try:
+        parts = _parts(root, path)
+        fd = _open_parent(root, parts)
+    except (Unsafe, OSError):
+        return []
+    try:
+        try:
+            dfd = os.open(parts[-1], _DIR_FLAGS, dir_fd=fd)
+        except OSError:
+            return []
+        try:
+            out = []
+            for name in os.listdir(dfd):
+                if len(out) >= limit:
+                    break
+                st = _lstat_at(dfd, name)
+                if st is not None:
+                    out.append((name, st))
+            return out
+        except OSError:
+            return []
+        finally:
+            os.close(dfd)
+    finally:
+        os.close(fd)
+
+
 def write_text(root, path, text):
     """Atomically write a file under root. A symlink at the destination is replaced, not followed."""
     parts = _parts(root, path)

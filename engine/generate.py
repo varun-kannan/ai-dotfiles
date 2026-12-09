@@ -32,7 +32,7 @@ import unicodedata
 from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
-from . import BASE, DATA, ENGINE_VERSION, SHARED, decide, gitsafe, harness_off, project, safefs, tokens
+from . import BASE, DATA, ENGINE_VERSION, SHARED, context, decide, gitsafe, harness_off, memory, project, safefs, tokens
 
 BEGIN = "<!-- BEGIN ai-dotfiles:harness -->"
 END = "<!-- END ai-dotfiles:harness -->"
@@ -46,6 +46,10 @@ CHANGELOG_LINE = re.compile(r"^- \d{4}-\d{2}-\d{2} (setup \(|update: |retired: )
 EXCLUDE_MARK ="# ai-dotfiles (local harness)"
 EXCLUDE_END = "# end ai-dotfiles"
 LOCAL_EXCLUDES = (".harness/", "CLAUDE.local.md", ".harness-skip")
+AREA_RULES = tuple(".claude/rules/%s.md" % a for a in context.AREAS)
+# An area rule's info/exclude line: anchored at the repository's top, because a pattern with a
+# slash in it is matched from there, and the project may be a folder below it.
+AREA_EXCLUDE = re.compile(r"^/(?:[A-Za-z0-9_][A-Za-z0-9._-]*/)*\.claude/rules/(?:%s)\.md$" % "|".join(context.AREAS))
 IMPORT_LINE = re.compile(r"(?m)^[ \t]*@\.?/?AGENTS\.md[ \t]*$")
 SHA = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
 FIELDBOOK_RETRY_SECONDS = 6 * 3600
@@ -54,7 +58,7 @@ FIELDBOOK_TIMEOUT = {"session": 20, "cd": 60, "manual": 120}   # never from "pro
 # inside one of the folders, is a symlink.
 FIELDBOOK_FILES = ("AGENTS.md", "CLAUDE.md", "GEMINI.md", ".gitignore", ".windsurfrules", ".cursorrules",
                    ".clinerules", ".aider.conf.yml")
-FIELDBOOK_DIRS = (".fieldbook", ".cursor", ".github", ".junie", ".clinerules", ".claude", ".gemini", ".git/hooks")
+FIELDBOOK_DIRS = (".harness", ".fieldbook", ".cursor", ".github", ".junie", ".clinerules", ".claude", ".gemini", ".git/hooks")
 FIELDBOOK_WALK_LIMIT = 3000
 UNDECIDED_RETRY_SECONDS = 3600
 MAX_COMMANDS_WHEN_OVER = 4
@@ -423,9 +427,6 @@ def build_block(tags, commands, pm, decisions_ref, workspace=None):
     for tag in tags:
         extra_do += cfg.get("tags", {}).get(tag, {}).get("do", [])
         extra_dont += cfg.get("tags", {}).get(tag, {}).get("dont", [])
-    domains = ["security", "testing"] + [t for t in ("nodejs", "python", "java", "kotlin") if t in tags
-                                         or (t == "nodejs" and {"javascript", "typescript", "react"} & set(tags))]
-    domains = list(dict.fromkeys(domains))
     cmds = dict(commands)
 
     def render():
@@ -447,12 +448,13 @@ def build_block(tags, commands, pm, decisions_ref, workspace=None):
         shown = [x for x in dos if "test" in cmds or "test command above" not in x]
         lines += ["", "Do:"] + ["- " + x for x in shown + extra_do]
         lines += ["", "Don't:"] + ["- " + x for x in donts + extra_dont]
-        lines += ["", "Before a change, read the domain rules that match it: "
-                  + ", ".join("~/.ai-rules/rules/domains/%s.md" % d for d in domains) + ".",
+        # OpenCode skips the global rules file in a project that has its own AGENTS.md, so the
+        # block still names them.
+        lines += ["", "Read .harness/context.md before a task: it indexes recent decisions, pitfalls, area rules, "
+                  "domain rules and where the project memory is.",
                   "Base rules are the machine-wide rules your tool already loads. If it loaded none, read ~/.ai-rules/RULES.md."]
         if decisions_ref:
             lines.append("Decisions: check %s before contradicting one, and record a new one there (dated: decision, reason, what was rejected) when a choice will still matter later." % decisions_ref)
-        lines.append("Setup changes made by the engine are logged in .harness/CHANGELOG.md.")
         return "\n".join(lines)
 
     text = render()
@@ -522,37 +524,43 @@ def fieldbook_blocker(root):
     return None
 
 
-def _run_fieldbook(fb, root, trigger):
-    git = gitsafe.git_binary()
-    path = os.pathsep.join(([os.path.dirname(git)] if git else []) + ["/usr/bin", "/bin", "/usr/sbin", "/sbin"])
+def _run_fieldbook(fb, root, trigger, moving=False):
     try:
         r = subprocess.run([fb, "init", "--yes"], cwd=str(root), capture_output=True, text=True,
-                           timeout=FIELDBOOK_TIMEOUT[trigger], env=gitsafe.child_env(path), stdin=subprocess.DEVNULL)
+                           timeout=FIELDBOOK_TIMEOUT[trigger], env=memory.fieldbook_env(memory.run_path()),
+                           stdin=subprocess.DEVNULL)
     except subprocess.TimeoutExpired:
         return "fieldbook init timed out; retried later"
     except OSError as exc:
         return "fieldbook init failed to start: %s" % exc
     if r.returncode != 0:
         return "fieldbook init exited %d; retried later" % r.returncode
+    if moving:
+        return ("fieldbook moved project memory from .fieldbook/ to %s/" % memory.STORE if memory.store(root) == memory.STORE
+                else "fieldbook ran but left project memory in .fieldbook/; retried later")
     return "fieldbook memory and logs initialized"
 
 
 def _has_fieldbook(root):
-    return (safefs.is_regular(root, root / ".fieldbook" / "config.yml")
-            and safefs.is_regular(root, root / ".fieldbook" / "bank" / "04-decisions.md"))
+    return memory.store(root) is not None
 
 
 def _fieldbook_due(root, mode, trigger, state):
-    if mode != "full" or trigger not in FIELDBOOK_TIMEOUT or not os.path.lexists(root / ".git") \
-            or os.path.lexists(root / ".fieldbook" / "config.yml"):
+    """True when fieldbook should run now: to set memory up, or to move a store still at .fieldbook/,
+    which fieldbook does itself when it starts with FIELDBOOK_STORE."""
+    if mode != "full" or trigger not in FIELDBOOK_TIMEOUT or not os.path.lexists(root / ".git"):
         return False
-    return trigger == "manual" or time.time() - state.get("fb_attempt", 0) > FIELDBOOK_RETRY_SECONDS
+    rel = memory.store(root)
+    if rel == memory.STORE:
+        return False
+    since = state.get("fb_move_attempt" if rel else "fb_attempt", 0)
+    return trigger == "manual" or time.time() - since > FIELDBOOK_RETRY_SECONDS
 
 
 def _carry_decisions(root):
     """Move decisions recorded before fieldbook existed into its bank, text unchanged."""
     src = root / ".harness" / "decisions.md"
-    dst = root / ".fieldbook" / "bank" / "04-decisions.md"
+    dst = root / (memory.store(root) or memory.STORE) / "bank" / "04-decisions.md"
     text = safefs.read_text(root, src)
     bank = safefs.read_text(root, dst)
     if text is None or bank is None:
@@ -573,7 +581,8 @@ def _carry_decisions(root):
 # Every path setup, _prune_import and remove ask git about. One ls-files pass answers them all,
 # so a slow listing is paid once per run instead of once per name on the prompt hook.
 TRACKED_NAMES = (".harness", ".harness/AGENTS.md", ".harness/CHANGELOG.md", ".harness/decisions.md", ".harness/.born",
-                 "CLAUDE.local.md", ".harness-skip", "AGENTS.md", "CLAUDE.md")
+                 ".harness/context.md", ".harness/README.md", ".harness/.gitignore", ".harness/index", "CLAUDE.local.md",
+                 ".harness-skip", "AGENTS.md", "CLAUDE.md") + AREA_RULES
 _tracked_memo = None                     # {root: {rel: tracked}} while a run is active, else None
 
 
@@ -812,7 +821,7 @@ def _unhide(root, keep=()):
             if lines[i] == EXCLUDE_MARK:
                 i += 1
                 held = []
-                while i < len(lines) and lines[i] in LOCAL_EXCLUDES:
+                while i < len(lines) and (lines[i] in LOCAL_EXCLUDES or AREA_EXCLUDE.match(lines[i])):
                     if lines[i] in keep:
                         held.append(lines[i])
                     i += 1
@@ -848,6 +857,7 @@ def _withdraw_local(root):
                  and safefs.remove(root, root / ".harness" / "CHANGELOG.md"),
                  lambda: template_only(root / ".harness" / "decisions.md")
                  and safefs.remove(root, root / ".harness" / "decisions.md"),
+                 lambda: _drop_generated(root, keep_tracked=True),
                  lambda: safefs.rmdir(root, root / ".harness")):
         try:
             step()
@@ -855,6 +865,207 @@ def _withdraw_local(root):
             pass
     if not any(os.path.lexists(root / n) for n in (".harness", "CLAUDE.local.md", ".harness-skip")):
         _unhide(root)
+
+
+# --- context files ---------------------------------------------------------------
+
+GENERATED = ((".harness/context.md", context.CONTEXT_MARK), (".harness/README.md", context.README_MARK)) \
+    + tuple((rel, context.RULE_MARK) for rel in AREA_RULES)
+
+
+def _write_generated(root, rel, mark, text, state, notes):
+    """Write a generated file unless a file without the engine's marker is there: that one is yours,
+    or came with the folder, and is said once in the changelog."""
+    path = root / rel
+    old = safefs.read_text(root, path)
+    if (old is None and safefs.exists(root, path)) or (old is not None and mark not in old):
+        key = "kept_" + rel
+        if not state.get(key):
+            notes.append("%s is not the engine's (no generated marker), so it is left as it is" % rel)
+            state[key] = True
+        return False
+    state.pop("kept_" + rel, None)
+    if old != text:
+        try:
+            safefs.write_text(root, path, text)
+        except (safefs.Unsafe, OSError):
+            notes.append("could not write %s" % rel)
+            return False
+    return True
+
+
+REVIEWS_IGNORE = "# ai-dotfiles: a review stamp matches one staged diff; staging it would change that diff.\nreviews/\n"
+
+
+def _keep_reviews_untracked(root, state, notes):
+    """Make sure .harness/reviews/ can never be staged. The commit gate finds a stamp by the hash of
+    the whole staged diff, so a stamp that `git add -A` picked up would change the hash and never
+    match again. A .gitignore of yours is kept and only gains the line."""
+    rel = ".harness/.gitignore"
+    old = safefs.read_text(root, root / rel)
+    if old is None and safefs.exists(root, root / rel):
+        if not state.get("kept_" + rel):
+            notes.append("%s cannot be read, so review stamps in .harness/reviews/ may show in git status" % rel)
+            state["kept_" + rel] = True
+        return
+    state.pop("kept_" + rel, None)
+    if old is not None and re.search(r"(?m)^/?reviews/?\s*$", old):
+        return
+    text = REVIEWS_IGNORE if old is None else old + ("" if old.endswith("\n") or not old else "\n") + "reviews/\n"
+    try:
+        safefs.write_text(root, root / rel, text)
+    except (safefs.Unsafe, OSError):
+        notes.append("could not write %s" % rel)
+
+
+def _area_rules_hidden(root, rels):
+    """(True, None) when these area rules can be written in local mode without showing in git
+    status: listed in info/exclude, and git confirms its ignore rules hide them. Otherwise
+    (False or None, why); None when git could not say."""
+    repo = _repo(root)
+    prefix = list(root.relative_to(repo).parts) if repo is not None else []
+    if any(not context.PART.match(p) for p in prefix):
+        return False, "area rules not written: the project's path inside the repository cannot be written as an info/exclude line"
+    folders = [(root, ".claude"), (root / ".claude", "rules")]
+    if any(_aliased(f, (n,)) is not None for f, n in folders if safefs.is_dir(root, f)) or (
+            safefs.is_dir(root, root / ".claude" / "rules")
+            and _aliased(root / ".claude" / "rules", tuple(r.rsplit("/", 1)[1] for r in rels)) is not None):
+        return False, "area rules not written: .claude/rules holds another spelling of a rule file name (this file system folds letter case)"
+    if not _hide_locally(root, tuple("/" + "/".join(prefix + [r]) for r in rels)):
+        return False, "area rules not written: cannot list them in this checkout's info/exclude"
+    hidden = _ignored(root, list(rels))
+    if hidden is None:
+        return None, None
+    if not hidden:
+        return False, "area rules not written: this repository's ignore rules would show them in git status"
+    return True, None
+
+
+def _write_area_rules(root, mode, rules, state, notes):
+    """Bring .claude/rules/<area>.md in line with rules. A rule file without the engine's marker is
+    never touched; a generated one whose area has gone is deleted. Returns the areas whose rule is
+    the engine's and current."""
+    if mode == "local" and rules:
+        rules = {a: t for a, t in rules.items() if not _tracked_any(root, ".claude/rules/%s.md" % a)}
+        ok, why = _area_rules_hidden(root, [".claude/rules/%s.md" % a for a in rules]) if rules else (True, None)
+        if ok is None:
+            return set()                  # git could not say: change nothing this run
+        if not ok:
+            if state.get("area_note") != why:
+                notes.append(why)
+                state["area_note"] = why
+            rules = {}
+        else:
+            state.pop("area_note", None)
+    kept = set()
+    for area in context.AREAS:
+        rel = ".claude/rules/%s.md" % area
+        path = root / rel
+        old = safefs.read_text(root, path)
+        if (old is None and safefs.exists(root, path)) or (old is not None and context.RULE_MARK not in old):
+            continue
+        if mode == "local" and old is not None and _tracked_any(root, rel):
+            continue
+        try:
+            if area in rules:
+                if old != rules[area]:
+                    safefs.write_text(root, path, rules[area])
+                kept.add(area)
+            elif old is not None:
+                safefs.remove(root, path)
+        except (safefs.Unsafe, OSError):
+            notes.append("could not write %s" % rel)
+    for rel in (".claude/rules", ".claude"):
+        if not kept:
+            try:
+                safefs.rmdir(root, root / rel)          # only when empty: a folder of yours keeps its files
+            except (safefs.Unsafe, OSError):
+                pass
+    return kept
+
+
+def _drop_generated(root, keep_tracked):
+    """Delete the context index, the folder guide and the area rules the engine generated. A file
+    without the marker is yours; with keep_tracked, a file git tracks is left for its owners."""
+    for rel, mark in GENERATED:
+        text = safefs.read_text(root, root / rel)
+        if text is None or mark not in text or (keep_tracked and _repo(root) is not None and _tracked_any(root, rel)):
+            continue
+        try:
+            safefs.remove(root, root / rel)
+        except (safefs.Unsafe, OSError):
+            pass
+    if safefs.read_text(root, root / ".harness" / ".gitignore") == REVIEWS_IGNORE and not (
+            keep_tracked and _repo(root) is not None and _tracked_any(root, ".harness/.gitignore")):
+        try:
+            safefs.remove(root, root / ".harness" / ".gitignore")
+        except (safefs.Unsafe, OSError):
+            pass
+    for rel in (".claude/rules", ".claude"):
+        try:
+            safefs.rmdir(root, root / rel)
+        except (safefs.Unsafe, OSError):
+            pass
+
+
+def _drop_index(root, keep_tracked):
+    """Delete .harness/index/, the context mapper's rebuildable cache, so .harness/ can go. Only
+    its own files: a symlinked index is not followed, and a subfolder keeps it in place."""
+    if keep_tracked and _repo(root) is not None and _tracked_any(root, ".harness/index"):
+        return
+    index = root / ".harness" / "index"
+    for name, st in safefs.list_dir(root, index):
+        if not stat.S_ISDIR(st.st_mode):
+            try:
+                safefs.remove(root, index / name)
+            except (safefs.Unsafe, OSError):
+                pass
+    safefs.rmdir(root, index)
+
+
+def _context_ok(root, mode):
+    """True when .harness/context.md may be imported: the engine's own file (it starts with the
+    marker) with no "@" in it at all, and in local mode not tracked and not another spelling."""
+    text = safefs.read_text(root, root / ".harness" / "context.md")
+    if text is None or not text.startswith(context.CONTEXT_MARK) or "@" in text:
+        return False
+    return mode != "local" or (not _tracked_any(root, ".harness/context.md") and _aliased(root, (".harness",)) is None
+                               and _aliased(root / ".harness", ("context.md",)) is None)
+
+
+def owns_memory(root, state=None):
+    """True when the project's memory bank and profile are the user's own, by the rule setup uses:
+    a trusted repo or a folder born here, or in local mode a bank in .harness/memory/ that
+    appeared after the engine's first setup. fieldbook never runs in local mode, so a .fieldbook/
+    there is the repository's own."""
+    state = _load_state(Path(root)) if state is None else state
+    if _repo(root) is None:
+        return bool(state.get("seen_empty"))
+    if is_trusted(root):
+        return True
+    return state.get("mode") == "local" and bool(state.get("setup")) and not state.get("shipped_memory") \
+        and not _repo_bank(root)
+
+
+def _repo_bank(root):
+    """True when the bank the engine or the loader would read is .fieldbook/, which in local mode
+    can only have come with the repository."""
+    rel = memory.store(root)
+    return rel == memory.LEGACY_STORE or (rel is None and os.path.lexists(Path(root) / memory.LEGACY_STORE))
+
+
+def save_summary(root, snapshot):
+    """Remember what the last session summary was built from. Skipped when a setup holds the lock."""
+    root = Path(root)
+    with _locked(root) as got:
+        if not got:
+            return False
+        state = _load_state(root)
+        if not state.get("setup"):
+            return False
+        state["summary"] = snapshot
+        _save_state(_state_path(root), state)
+        return True
 
 
 # --- setup ---------------------------------------------------------------------
@@ -947,7 +1158,7 @@ def _write_import(root, mode, importer, state):
         # put text outside the block, and upsert_block keeps whatever is there.
         if state.get("shipped_local") or not _clean_outside_block(root, root / ".harness" / "AGENTS.md", LOCAL_HEADER):
             return "references"
-        lines = ["@.harness/AGENTS.md"]
+        lines = ["@.harness/AGENTS.md"] + (["@.harness/context.md"] if _context_ok(root, mode) else [])
         # A CLAUDE.local.md stops Claude Code reading the repo's own AGENTS.md, which it
         # would otherwise load when there is no CLAUDE.md. Import it to keep that behavior.
         if _no_references(root, root / "AGENTS.md") and not any(
@@ -961,18 +1172,27 @@ def _write_import(root, mode, importer, state):
         head, _, rest = text.partition(BEGIN)
         if "@" in head + rest.partition(END)[2]:
             return "references"
+    context_line = ["@.harness/context.md"] if _context_ok(root, mode) else []
     existing = safefs.read_text(root, importer)
     if existing is None:
         if safefs.exists(root, importer):
             return "unsafe"
-        return upsert_block(root, importer, IMPORT_BEGIN, IMPORT_END, "@AGENTS.md")
+        return upsert_block(root, importer, IMPORT_BEGIN, IMPORT_END, "\n".join(["@AGENTS.md"] + context_line))
+    head, _, rest = existing.partition(IMPORT_BEGIN)
+    # fieldbook writes its own @AGENTS.md into CLAUDE.md, often before the engine's first run; the
+    # engine's block then carries only the context import, so AGENTS.md is not loaded twice.
+    imports_agents = bool(IMPORT_LINE.search(head + rest.partition(IMPORT_END)[2]))
+    lines = ([] if imports_agents else ["@AGENTS.md"]) + context_line
     if IMPORT_BEGIN in existing or IMPORT_END in existing:
-        return upsert_block(root, importer, IMPORT_BEGIN, IMPORT_END, "@AGENTS.md")
-    if IMPORT_LINE.search(existing):
-        return "left"                     # it already imports AGENTS.md itself
+        if not lines:
+            remove_block(root, importer, IMPORT_BEGIN, IMPORT_END)
+            return "left"
+        return upsert_block(root, importer, IMPORT_BEGIN, IMPORT_END, "\n".join(lines))
     if importer.name in state.get("imports_added", []):
         return "left"                     # you removed the import the engine added to this file
-    return upsert_block(root, importer, IMPORT_BEGIN, IMPORT_END, "@AGENTS.md")
+    if not lines:
+        return "left"                     # it already imports AGENTS.md itself
+    return upsert_block(root, importer, IMPORT_BEGIN, IMPORT_END, "\n".join(lines))
 
 
 def _clean_outside_block(root, path, header=""):
@@ -1002,9 +1222,10 @@ def _prune_import(root, mode, importer, state):
         local_ok = not state.get("shipped_local") and not _tracked_any(root, ".harness/AGENTS.md") \
             and _aliased(root, (".harness",)) is None and _aliased(root / ".harness", ("AGENTS.md",)) is None \
             and _clean_outside_block(root, root / ".harness" / "AGENTS.md", LOCAL_HEADER)
-        allowed = {"@AGENTS.md": _no_references(root, agents), "@.harness/AGENTS.md": local_ok}
+        allowed = {"@AGENTS.md": _no_references(root, agents), "@.harness/AGENTS.md": local_ok,
+                   "@.harness/context.md": local_ok and _context_ok(root, mode)}
     elif _repo(root) is None and not state.get("seen_empty"):
-        allowed = {"@AGENTS.md": _clean_outside_block(root, agents)}
+        allowed = {"@AGENTS.md": _clean_outside_block(root, agents), "@.harness/context.md": _context_ok(root, mode)}
     else:
         return                            # your own folder: its AGENTS.md is imported as it is
     lines = text.split(IMPORT_BEGIN, 1)[1].split(IMPORT_END, 1)[0].split("\n")
@@ -1085,7 +1306,8 @@ def _setup(root, trigger, force):
         if mode == "local":
             alias = _aliased(root, (".harness", "CLAUDE.local.md"))
             if alias is None and safefs.is_dir(root, root / ".harness"):
-                alias = _aliased(root / ".harness", ("AGENTS.md", "CHANGELOG.md", "decisions.md", "config.json"))
+                alias = _aliased(root / ".harness", ("AGENTS.md", "CHANGELOG.md", "decisions.md", "config.json",
+                                                     "context.md", "README.md"))
             if alias is not None:
                 return stop("skipped", "%r may be another spelling of a file local setup writes (this file system folds "
                             "letter case), and git would not see it as that file; skipped so no tracked or visible file "
@@ -1106,7 +1328,7 @@ def _setup(root, trigger, force):
                 return stop("skipped", "cannot list local files in this checkout's info/exclude; skipped so nothing shows as a change",
                             blocked="skipped")
             ours = [".harness/AGENTS.md", ".harness/CHANGELOG.md", ".harness/decisions.md", ".harness/config.json",
-                    "CLAUDE.local.md", ".harness-skip"]
+                    ".harness/context.md", ".harness/README.md", "CLAUDE.local.md", ".harness-skip"]
             if state.get("shipped_claude_local"):
                 ours.remove("CLAUDE.local.md")
             hidden = _ignored(root, ours)
@@ -1160,11 +1382,23 @@ def _setup(root, trigger, force):
             _retire(root, state["mode"], notes)
 
         if _fieldbook_due(root, mode, trigger, state):
-            state["fb_attempt"] = int(time.time())
+            moving = memory.legacy_only(root)
+            state["fb_move_attempt" if moving else "fb_attempt"] = int(time.time())
             _save_state(state_path, dict(state))
             blocker = fieldbook_blocker(root)
             fb = None if blocker else find_fieldbook(manual=trigger == "manual")
-            if blocker or fb is None:
+            if moving:
+                # A fieldbook older than the store setting would only rebuild .fieldbook/ in place.
+                if fb and memory.doctor(fb, root, timeout=5)["state"] == "outdated":
+                    why = "fieldbook is outdated, rebuild it; project memory stays in .fieldbook/ until then"
+                    if state.get("fb_note") != why or trigger == "manual":
+                        notes.append(why)
+                    state["fb_note"] = why
+                elif fb:
+                    state.pop("fb_note", None)
+                    notes.append(_run_fieldbook(fb, root, trigger, moving=True))
+                    stamp0 = project.stamp(root)
+            elif blocker or fb is None:
                 why = "fieldbook not run: %s" % blocker if blocker else "fieldbook binary not found; no project memory created"
                 if state.get("fb_note") != why or trigger == "manual":
                     notes.append(why)
@@ -1172,6 +1406,7 @@ def _setup(root, trigger, force):
             else:
                 state.pop("fb_note", None)
                 notes.append(_run_fieldbook(fb, root, trigger))
+                state["fb_move_attempt"] = int(time.time())     # an older fieldbook made .fieldbook/: not again at once
                 stamp0 = project.stamp(root)
         # A folder that arrived with its files may ship its own bank: its rules are not yours to
         # present as decisions, and your decisions do not belong in it.
@@ -1179,7 +1414,7 @@ def _setup(root, trigger, force):
         if has_fieldbook:
             try:
                 if _carry_decisions(root):
-                    notes.append("earlier decisions moved into .fieldbook/bank/04-decisions.md")
+                    notes.append("earlier decisions moved into %s/bank/04-decisions.md" % memory.store(root))
             except (safefs.Unsafe, OSError):
                 notes.append("could not move .harness/decisions.md into the fieldbook bank")
 
@@ -1204,7 +1439,9 @@ def _setup(root, trigger, force):
                 or safefs.read_text(root, decisions_path) == DECISIONS_TEMPLATE
         state["decisions_own"] = own_decisions
         if has_fieldbook:
-            decisions_ref = ".fieldbook/bank/04-decisions.md"
+            decisions_ref = (".harness/memory/bank/04-decisions.md"
+                             if safefs.is_regular(root, root / ".harness/memory/bank/04-decisions.md")
+                             else ".fieldbook/bank/04-decisions.md")
         elif own_decisions or (mode == "full" and (git or state.get("seen_empty"))):
             decisions_ref = ".harness/decisions.md"
         else:
@@ -1215,6 +1452,30 @@ def _setup(root, trigger, force):
         action = upsert_block(root, target, BEGIN, END, block, header=LOCAL_HEADER if mode == "local" else HEADER)
         if action in ("damaged", "unsafe"):
             return stop(action, "could not write %s safely" % target.relative_to(root), blocked=action)
+
+        # The bank and profile are the user's own in a trusted repo or a folder born here, and in
+        # local mode when they appeared after the engine's first setup (one there before came with
+        # the folder, like a shipped .harness/AGENTS.md).
+        if mode == "local" and not (state.get("setup") and state.get("mode") == "local") \
+                and any(safefs.exists(root, root / ".harness" / n) for n in ("memory", "profile.md")):
+            state["shipped_memory"] = True
+        own = bool(git or state.get("seen_empty")) if mode == "full" else \
+            not state.get("shipped_memory") and not _repo_bank(root)
+        store_rel = memory.store(root) if own else None
+        areas = context.detect_areas(root, store_rel)
+        rules = _write_area_rules(root, mode, context.build_area_rules(root, store_rel, areas, commands), state, notes)
+        decisions_text = (safefs.read_text(root, decisions_path) or "") if decisions_ref == ".harness/decisions.md" else ""
+        facts = {"name": root.name, "tags": tags, "pm": project.package_manager(root), "commands": commands,
+                 "workspace": code.name if code != root else None, "store": store_rel, "decisions_ref": decisions_ref,
+                 "decisions_text": decisions_text, "profile": memory.profile(root)[:2] if own else None,
+                 "areas": areas, "rules": rules}
+        # A .harness that is not a plain folder (a symlink, say) is already reported once, by the
+        # changelog and decisions writes; three more failures would say nothing new.
+        if not os.path.lexists(root / ".harness") or safefs.is_dir(root, root / ".harness"):
+            _write_generated(root, ".harness/context.md", context.CONTEXT_MARK, context.build_context(root, facts), state, notes)
+            _write_generated(root, ".harness/README.md", context.README_MARK, context.build_readme(mode, rules), state, notes)
+            _keep_reviews_untracked(root, state, notes)
+        # Derived files that read the ones above (the context mapper's .harness/index/) are built here.
 
         import_state = _write_import(root, mode, importer, state)
         if import_state == "references":
@@ -1278,11 +1539,14 @@ def _setup(root, trigger, force):
         new = {"setup": True, "stamp0": stamp0, "engine": ENGINE_VERSION, "mode": mode, "root": str(root),
                "tags": tags, "commands": commands, "head": _head(root) if git else "",
                "reflog": _reflog(root)[1] if git else 0, "set_up_at": state.get("set_up_at") or int(time.time()),
-               "fb_attempt": state.get("fb_attempt", 0), "imports_added": sorted(imports),
+               "fb_attempt": state.get("fb_attempt", 0), "fb_move_attempt": state.get("fb_move_attempt", 0),
+               "imports_added": sorted(imports),
                "born_plain": bool(state.get("born_plain")) or bool(first and not git and born_token)}
         if born_token:
             new["born_token"] = born_token
-        for key in ("fb_note", "born_trust_done", "seen_empty", "shipped_local", "shipped_claude_local", "decisions_own"):
+        for key in ("fb_note", "born_trust_done", "seen_empty", "shipped_local", "shipped_claude_local", "decisions_own",
+                    "shipped_memory", "area_note", "summary", "kept_.harness/.gitignore") \
+                + tuple("kept_" + rel for rel, _ in GENERATED):
             if key in state:
                 new[key] = state[key]
         if state.get("skip_override") and os.path.lexists(root / ".harness-skip"):
@@ -1313,9 +1577,11 @@ def _retire_if_set_up(folder):
                 decisions = safefs.read_text(folder, folder / ".harness" / "decisions.md")
                 if decisions is not None and decisions.strip() == DECISIONS_TEMPLATE.strip():
                     safefs.remove(folder, folder / ".harness" / "decisions.md")
+                _drop_generated(folder, keep_tracked=True)
                 if safefs.is_dir(folder, folder / ".harness") and not safefs.rmdir(folder, folder / ".harness"):
                     _hide_locally(folder, _local_excludes(state))
             else:
+                _drop_generated(folder, keep_tracked=True)
                 _append(folder, folder / ".harness" / "CHANGELOG.md", CHANGELOG_TEMPLATE,
                         "- %s retired: this folder is no longer a single project%s"
                         % (time.strftime("%Y-%m-%d"), "".join("; " + n for n in notes)))
@@ -1440,10 +1706,12 @@ def _remove(root):
             safefs.remove(root, root / ".harness" / ".born")
         except (safefs.Unsafe, OSError):
             pass
+    _drop_generated(root, keep_tracked=local)
     decisions = safefs.read_text(root, root / ".harness" / "decisions.md")
     if decisions is not None and decisions.strip() == DECISIONS_TEMPLATE.strip():
         attempt(".harness/decisions.md (empty template)", lambda: safefs.remove(root, root / ".harness" / "decisions.md"),
                 ".harness/decisions.md")
+    _drop_index(root, keep_tracked=local)
     if safefs.is_dir(root, root / ".harness"):
         if safefs.rmdir(root, root / ".harness"):
             done.append(".harness/")

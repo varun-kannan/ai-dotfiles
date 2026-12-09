@@ -52,10 +52,10 @@ The engine edits tracked files only in a repository you have said is yours.
 |---|---|---|
 | Used for | a folder without git, or a git repo on your trust list | every other git repo |
 | Block goes to | `AGENTS.md` | `.harness/AGENTS.md` |
-| Claude Code loads it through | `@AGENTS.md` in `CLAUDE.md` | `@.harness/AGENTS.md` in `CLAUDE.local.md` (plus `@AGENTS.md` when the repo has an `AGENTS.md` but no `CLAUDE.md`, because a `CLAUDE.local.md` stops Claude Code reading `AGENTS.md` on its own) |
-| Hidden from git | no | yes: `.harness/`, `CLAUDE.local.md` and `.harness-skip` are listed in the repo's `info/exclude`, including for worktrees |
-| fieldbook | set up once git exists | never run |
-| Decisions recorded in | `.fieldbook/bank/04-decisions.md`, or `.harness/decisions.md` until fieldbook exists | `.harness/decisions.md` |
+| Claude Code loads it through | `@AGENTS.md` and `@.harness/context.md` in `CLAUDE.md` | `@.harness/AGENTS.md` and `@.harness/context.md` in `CLAUDE.local.md` (plus `@AGENTS.md` when the repo has an `AGENTS.md` but no `CLAUDE.md`, because a `CLAUDE.local.md` stops Claude Code reading `AGENTS.md` on its own) |
+| Hidden from git | no | yes: `.harness/`, `CLAUDE.local.md` and `.harness-skip` are listed in the repo's `info/exclude`, including for worktrees, and each generated `.claude/rules/<area>.md` by its own line |
+| fieldbook | set up once git exists, with its store in `.harness/memory/` | never run |
+| Decisions recorded in | `.harness/memory/bank/04-decisions.md`, or `.harness/decisions.md` until fieldbook exists | `.harness/decisions.md`, or the bank in `.harness/memory/` if you made one |
 
 ### Trust
 
@@ -91,15 +91,25 @@ If git already tracks `.harness/` or `CLAUDE.local.md` under any spelling the di
 
 | Path (full mode) | Content | Owner |
 |---|---|---|
-| `AGENTS.md`, between `<!-- BEGIN ai-dotfiles:harness -->` and `<!-- END ai-dotfiles:harness -->` | stack, the project's own commands, do's and don'ts for the stack, pointers to domain rules and to where decisions are recorded. Per-stack lines are dropped and the command list shortened to fit 600 tokens | engine |
-| `CLAUDE.md`, `@AGENTS.md` between `ai-dotfiles:import` markers | makes Claude Code load `AGENTS.md`. Not added when `CLAUDE.md` already has an `@AGENTS.md` line or is a symlink, and not re-added after you remove it | engine |
+| `AGENTS.md`, between `<!-- BEGIN ai-dotfiles:harness -->` and `<!-- END ai-dotfiles:harness -->` | stack, the project's own commands, do's and don'ts for the stack, a pointer to `.harness/context.md`, where decisions are recorded, and where the base rules are. Per-stack lines are dropped and the command list shortened to fit 600 tokens | engine |
+| `CLAUDE.md`, `@AGENTS.md` and `@.harness/context.md` between `ai-dotfiles:import` markers | makes Claude Code load both. When `CLAUDE.md` already has its own `@AGENTS.md` line (fieldbook writes one), the block holds only the context import. Not added when `CLAUDE.md` is a symlink, and not re-added after you remove it. The context import is left out while `.harness/context.md` is not the engine's file | engine |
+| `.harness/context.md` | the project index: what the project is, its stage from `.harness/profile.md`, commands, the five newest active decisions, the top pitfalls, and a "where to look" table (area rules, bank files, domain rules, the changelog). At most 900 tokens; the lowest-priority lines go first when it is too long | engine |
+| `.claude/rules/<area>.md` | for each of api, data, tests, ui, workers and infra that has a real folder and that the memory bank says something about: `paths:` globs for those folders, the routes, models or jobs summary, conventions and pitfalls that mention the area. At most 400 tokens each. Claude Code loads one only when it reads a file under its paths | engine |
+| `.harness/README.md` | what each file in `.harness/` is and who writes it | engine |
 | `.harness/CHANGELOG.md` | one line per setup, and one per update that changed something | engine, append only |
 | `.harness/decisions.md` | decisions recorded while fieldbook is not set up. In an untrusted repo or a download, the block names it only when the engine created it | you and agents |
 | `.harness/.born` | a random token, written only when the folder had no git at first setup; used once to trust the folder when git appears | engine |
-| `.fieldbook/` | bank, one log per task, decision records, pruning | fieldbook |
-| `.harness/config.json` (optional) | `tier`, `exclude`, `pin` for the loader | you |
+| `.harness/memory/` | fieldbook's store: bank, one log per task, decision records, pruning (it was `.fieldbook/`) | fieldbook |
+| `.harness/profile.md` (optional) | purpose and stage (`Purpose:` and `Stage:` lines) for the index, the architect's brief and the session summary | you |
+| `.harness/reviews/<fingerprint>.json` | security review stamps the commit gate reads | review agents |
+| `.harness/.gitignore` | `reviews/`, in both modes: a stamp matches one staged diff, and staging the stamp would change that diff. A `.gitignore` of yours only gains the line | engine |
+| `.harness/config.json` (optional) | `tier`, `exclude`, `pin` for the loader; `commit_gate` for the commit policy | you |
 
-Text outside the markers is never changed. Once fieldbook is set up, every line you added to `.harness/decisions.md` is moved into `.fieldbook/bank/04-decisions.md`. That bank counts only in a full-mode git repo or a folder the engine saw empty; one that came inside a download is ignored.
+Text outside the markers is never changed. Once fieldbook is set up, every line you added to `.harness/decisions.md` is moved into `.harness/memory/bank/04-decisions.md`. That bank counts only in a full-mode git repo or a folder the engine saw empty, or in local mode when you made it after the engine's first setup; one that came inside a download or a clone is ignored.
+
+The generated files (`context.md`, `README.md` and each area rule) start with an `ai-dotfiles` marker line. A file at one of those paths without the marker is yours: the engine never writes over it and says so once in the changelog. Delete the marker line from an area rule to keep your edits. A generated file is rewritten only when its content would change: the index and rules are rebuilt when a bank file, `.harness/profile.md`, `.harness/decisions.md` or the bank folder changes. An area rule whose folder is gone is deleted, and `harness remove` deletes all of them. Pitfalls come from every bank file whose name contains `error`, `pitfall` or `gotcha`; new pitfalls go to the first of those by name.
+
+In local mode an area rule is written only when its own `info/exclude` line hides it, checked with `git check-ignore`. When the repository's own ignore rules would show it, it is not written, and the changelog says "area rules not written".
 
 Commands are listed only when the project's files define them: `package.json` scripts (run with the package manager the lockfile or `packageManager` field names), Deno tasks, Composer scripts, Makefile targets, and the standard test and build commands for Python tools the project declares, Cargo, Go, Maven, Gradle, sbt, .NET, Swift, Dart, Flutter, Mix and RSpec.
 
@@ -113,7 +123,7 @@ Four subagents write into `.harness/`, and only there. The architect writes `.ha
 - In a trusted repo where the engine's files are committed on one branch only, switching to a branch without them makes the engine write them again, untracked. Git then refuses to switch back until you remove or commit them ("untracked working tree files would be overwritten"). Merge the engine's files into the other branch, or delete the untracked copies before switching.
 - A missing file, or a file that git replaced with a version lacking the block (a branch switch or a pull, including one that brings other people's commits to the file), is regenerated. A removal you committed yourself in this checkout is respected.
 - If a block's markers are damaged, or the file is not valid UTF-8, the file is left untouched until you repair it.
-- `harness remove` writes `.harness-skip` first, then deletes the engine's blocks and its changelog. It keeps your decisions, `.harness/config.json` and everything fieldbook owns. A file that held nothing but the engine's block is deleted, which in a trusted repo shows up in git as a deletion for you to commit; `.harness-skip` shows as a new file. In an untrusted repo `.harness-skip` is hidden by `info/exclude`; where the repo's own ignore rules would still show it, the file is not written and the opt-out is kept in the engine's state instead, which `harness init` clears. In an untrusted repo it touches only the local-mode files (`.harness/`, `CLAUDE.local.md`), never `AGENTS.md` or `CLAUDE.md`, and leaves any file git tracks as committed, listing it in its output. The tracked check folds letter case the way the disk does, so a committed `.HARNESS/CHANGELOG.md` or `claude.LOCAL.md` counts as the file it would change. A committed `.harness-skip`, under any spelling, is never written over: the opt-out goes into the engine's state.
+- `harness remove` writes `.harness-skip` first, then deletes the engine's blocks and its changelog. It also deletes the generated index, folder guide and area rules, the `.harness/.gitignore` it wrote, and the context mapper's `.harness/index/` cache. It keeps your decisions, `.harness/config.json` and everything fieldbook owns. A file that held nothing but the engine's block is deleted, which in a trusted repo shows up in git as a deletion for you to commit; `.harness-skip` shows as a new file. In an untrusted repo `.harness-skip` is hidden by `info/exclude`; where the repo's own ignore rules would still show it, the file is not written and the opt-out is kept in the engine's state instead, which `harness init` clears. In an untrusted repo it touches only the local-mode files (`.harness/`, `CLAUDE.local.md`), never `AGENTS.md` or `CLAUDE.md`, and leaves any file git tracks as committed, listing it in its output. The tracked check folds letter case the way the disk does, so a committed `.HARNESS/CHANGELOG.md` or `claude.LOCAL.md` counts as the file it would change. A committed `.harness-skip`, under any spelling, is never written over: the opt-out goes into the engine's state.
 
 ### fieldbook
 
@@ -126,6 +136,10 @@ fieldbook writes tracked files and git hooks and runs git itself, so the engine 
 
 It is started from `~/.fieldbook/bin/fieldbook` as recorded at install time, with a fixed PATH and the same git overrides the engine uses. `FIELDBOOK_CMD` is honoured for manual commands only. A failed run is retried after 6 hours. When fieldbook is missing or blocked, the engine still writes its own files and says why once, in the result and the changelog; a manual command says it every time.
 
+Each run sets `FIELDBOOK_STORE=.harness/memory` and `FIELDBOOK_TARGETS`: `agents` and `claude` always, plus `gemini`, `cursor`, `cline` or `copilot` when that tool is installed (Gemini CLI and Cursor use the same detection as `install.sh`; Cline and Copilot are found by their settings folders and editor extensions). A store still at `.fieldbook/` is moved by fieldbook itself on the engine's next run; the engine only starts it, at most once per 6 hours. Until then the engine reads `.fieldbook/` and names it in the block. A fieldbook too old to have `doctor --json` ignores the store setting: the project keeps `.fieldbook/`, the result says "fieldbook is outdated, rebuild it", and `harness doctor` says the same.
+
+`fieldbook doctor --json` (schema 1) gives the store, the bank files with token estimates, the stale and unfilled sections, and hook state. The session summary, `harness doctor` and `harness status` read it; the engine never parses fieldbook's text output.
+
 ## Hostile folders
 
 A downloaded or cloned folder controls every file name inside it and may carry its own git config.
@@ -136,11 +150,34 @@ A downloaded or cloned folder controls every file name inside it and may carry i
 - The triggers run with a fixed system PATH. The two Python hooks for Claude Code are registered with an absolute interpreter; the shell hooks and the git hooks start from `/bin/bash` and drop every empty or relative PATH entry before running anything, so a program planted in a repository is not picked up. The Claude Code shell hooks leave the project folder first and run their inline Python in isolated mode, so a `json.py` planted in a repository is not imported either. The `harness` command resolves the folder it was given, then leaves it before doing any work.
 - A folder whose path holds a control character (a line break, say) is never set up or trusted: such a name could forge lines in the files the engine keeps.
 - Deciding whether a folder holds several projects reads a bounded number of entries, so a very wide folder cannot make every trigger slow; one too wide to judge is left alone.
-- No text from a project reaches the generated block or Claude's context except stack names and command keys from fixed lists and a workspace folder name restricted to plain characters.
+- No text from a project reaches the generated block except stack names and command keys from fixed lists and a workspace folder name restricted to plain characters. `.harness/context.md`, the area rules, the session summary and subagent briefs also carry text from the memory bank and `.harness/profile.md`, and only from a bank the engine counts as yours (above): a bank that came with a download or a clone is never read. That text is normalised (NFKC), its control, format and unusual space characters become spaces, HTML comment markers are removed, every `@` becomes `(at)` so Claude Code cannot read it as an import, and each line is cut short.
 - An untrusted repo gets local mode only: no tracked file is written, no hook is installed, and fieldbook is not run. Its `AGENTS.md` is imported for Claude Code only when it is a regular file inside the project with no `@` character in it at all, not even in an e-mail address: Claude Code can load whatever follows an `@` as a file, and how its Markdown reader splits text (escapes, emphasis) is its own business, so the engine does not try to tell references from other uses. An `AGENTS.md` with an `@` is not imported, and Claude Code will not see it in that repo unless you add `@AGENTS.md` to `CLAUDE.local.md` yourself. A change to `AGENTS.md` is checked again at the next trigger. Some git commands fire no hook at all (`git reset --hard`, `git restore`, `git stash pop`), so an `AGENTS.md` they bring in stays imported, if it was before, until the next Claude Code session start, checkout, pull or `cd` into that folder. A session that is already open keeps what it loaded, and a `.harness/config.json` it ships is ignored when the engine skipped the project. A `.harness/AGENTS.md` that is already there at the engine's first local setup (a tarball that carries `.git`, say) is treated the same way: when it has an `@` outside the generated block, or does not start with the engine's header, `CLAUDE.local.md` never imports it, and the engine keeps refusing on later runs. Likewise a `CLAUDE.local.md` that is already there at the engine's first local setup came with the folder: the engine does not write its import into it and does not list it in `info/exclude`, so it still shows in `git status` as before, and the changelog says so. The block is then not loaded until you add `@.harness/AGENTS.md` to that file yourself; if you delete the file, the engine creates its own at the next run. The same check runs on every later run for a file the engine wrote: when a pull or an edit leaves an `@` outside the block or removes the header, the engine takes the import back out of `CLAUDE.local.md`.
-- A folder without git that arrived with its files (it was not empty when the engine first saw it) is in full mode, but what it ships is not yours. Its `AGENTS.md` is imported only while it has no `@` outside the generated block; when one appears later, or the file's block markers are damaged, or it is no longer a regular file, the engine takes its import back out of `CLAUDE.md`. A `.fieldbook/` bank it ships is not named in the block and your `.harness/decisions.md` is not moved into it; decisions stay in `.harness/decisions.md`. A `.harness/decisions.md` that was already there at the engine's first setup, here or in an untrusted repo, is not named in the block either (unless it is still the engine's empty template); the changelog says so, and the file is left as it is.
+- A folder without git that arrived with its files (it was not empty when the engine first saw it) is in full mode, but what it ships is not yours. Its `AGENTS.md` is imported only while it has no `@` outside the generated block; when one appears later, or the file's block markers are damaged, or it is no longer a regular file, the engine takes its import back out of `CLAUDE.md`. A bank it ships (`.harness/memory/` or `.fieldbook/`) is not named in the block or read into the index and your `.harness/decisions.md` is not moved into it; decisions stay in `.harness/decisions.md`. A `.harness/decisions.md` that was already there at the engine's first setup, here or in an untrusted repo, is not named in the block either (unless it is still the engine's empty template); the changelog says so, and the file is left as it is.
 
 Not covered: a process that swaps folders for symlinks while the engine is writing (there is a short window between the last check and the rename), a folder you trusted that later turns hostile, and whatever fieldbook itself does in a repository you trusted.
+
+## Session and memory hooks (Claude Code)
+
+| Event | What it adds |
+|---|---|
+| SessionStart | plain facts, at most 1,200 characters: branch, uncommitted file count (not in local mode, where the engine runs no `git status`), the last task log title, decisions recorded since the last session, new commits and new dependencies since then, stale or unfilled memory sections, and profile warnings. Nothing when none of it changed since the last summary; the last one is kept in the engine's per-project state |
+| PostToolUse (Write, Edit, NotebookEdit) | nothing shown: notes in the session state that a file changed, or that memory was written |
+| Stop | once, after a turn that changed files, when no task log or memory file was written in the last 30 minutes: asks Claude to record progress, decisions and pitfalls in the project's memory files, then finish. Never on a turn that only talked, never on the continuation it caused |
+| PreCompact | when the session changed files: asks the compaction summary to list what is not yet recorded as the first next step |
+| SubagentStart | a brief of at most 1,000 characters: stack, commands, the area being worked on (from the files changed in the session), and for `qc-analyst` and `tester` the pitfalls, for `architect` the profile and decision titles, for `security-reviewer` the security bank summary |
+
+None of them blocks, and they run no git status. An excluded project, `harness.off` or any error makes them print nothing.
+
+## Commit policy
+
+The git `pre-commit` hook blocks a commit for these only:
+
+- hygiene violations `bin/content-hygiene` reports as hard, as before;
+- secrets in the staged content (`bin/commit-gate`): private keys, cloud and provider tokens (AWS, GitHub, GitLab, Slack, Stripe live, Google, Anthropic, OpenAI, npm, PyPI), credentials in a URL to a host that is not local or an example, and env files (`.env`, `.env.*`, `*.env`, not the example or template ones) that give a secret-named key a real value. The kind and place are printed, never the value;
+- unresolved merge conflict markers;
+- open high or critical findings in the review stamp `.harness/reviews/<fingerprint>.json`, where the fingerprint is the sha256 of `git diff --cached --binary --no-color --no-ext-diff`. With no stamp the commit goes on, and one line says "security review not run". The check runs only in a project with a `.harness/` folder.
+
+Everything else warns. `.harness/config.json` may set `{"commit_gate": {"conflict": "warn", "security_review": "warn"}}`; secrets cannot be downgraded, and a config file git tracks in a repository you have not trusted is ignored. An excluded repository is not checked.
 
 ## Decision engine
 
@@ -214,9 +251,13 @@ All forms take `--cwd DIR`; the default is the current folder. Every form but `-
 
 - `session`: caps on what loads at every Claude Code session start: global rules 1,850, project rule files 1,500 (including `@` imports inside the project), skill, agent and command descriptions 2,000.
 - `project_block`: 600 for the generated block.
+- `context`: 900 for `.harness/context.md`, part of the project files above.
+- `area_rule`: 400 for each `.claude/rules/<area>.md`, which loads only with its files.
+- `session_summary_chars`: 1,200 characters for the session-start summary.
+- `subagent_brief_chars`: 1,000 characters for a subagent brief.
 - `tiers`: what `harness plan` may select per model tier.
 
-`harness doctor` reports each against its cap, in either mode. It exits 1 when a cap is exceeded, the installed copy differs from the repo, or a Claude Code hook is not registered or not executable. It also shows whether the git template hooks and the zsh trigger are in place (the hooks count only when git's init.templateDir points at `~/.git-templates` and no global core.hooksPath or GIT_TEMPLATE_DIR replaces them; a commented-out trigger line does not count), without failing on them. It also reads your Claude Code transcripts and shows the measured median first-turn context of the last 30 days next to the estimates. Most of that is Claude Code itself, tool and MCP schemas, and plugins, which the engine does not control. When the median of the last 7 days is more than 20% above the median of the 7 days before, doctor prints a WARN line; it does not fail on it.
+`harness doctor` reports each against its cap, in either mode. It exits 1 when a cap is exceeded, the installed copy differs from the repo, or a Claude Code hook is not registered or not executable. It also shows whether the git template hooks and the zsh trigger are in place (the hooks count only when git's init.templateDir points at `~/.git-templates` and no global core.hooksPath or GIT_TEMPLATE_DIR replaces them; a commented-out trigger line does not count), without failing on them. Under "Project memory" it shows the store, whether fieldbook is current ("fieldbook is outdated, rebuild it" when it is not), the stale and unfilled sections it reports, and its hook state; `harness status` shows the same lines. It also reads your Claude Code transcripts and shows the measured median first-turn context of the last 30 days next to the estimates. Most of that is Claude Code itself, tool and MCP schemas, and plugins, which the engine does not control. When the median of the last 7 days is more than 20% above the median of the 7 days before, doctor prints a WARN line; it does not fail on it.
 
 The global rules are a core of about 1,800 tokens that loads every session. `rules/detail/` (prose style, characters, comments, scaffolding, scope, tooling) loads only when the core points to it.
 
@@ -251,7 +292,7 @@ The code is `engine/token_usage.py`. It is not `engine/tokens.py` because `engin
 
 ## Self-updating
 
-- Projects regenerate when a manifest, lockfile, `Makefile`, CI or database folder, `AGENTS.md` or `CLAUDE.md` presence, fieldbook, git activity (commit, checkout, pull, config change) or the engine version changes.
+- Projects regenerate when a manifest, lockfile, `Makefile`, CI or database folder, `AGENTS.md` or `CLAUDE.md` presence, fieldbook, a bank file or `.harness/profile.md`, git activity (commit, checkout, pull, config change) or the engine version changes.
 - The install: at session start, at most once an hour, the engine re-runs `install.sh` in the background when all of these hold: the last install was made from a clean commit, the repo is on the same branch, its HEAD is a descendant of the installed commit, every commit since then was made in this checkout (read from the reflog), the tree is clean, and no other install is running. Another branch, an older commit, a rewritten history, and commits that arrived by pull, merge, cherry-pick or rebase are never installed automatically: after a pull, run `./install.sh` yourself. The engine never pulls. This is a check on how HEAD moved, not on where the content came from: a commit you make here is installed whatever is in it, including a squash merge or files checked out from another branch.
 - `harness doctor` shows drift between the installed copy and the repo, and says when automatic updates are off because the last install came from uncommitted changes.
 

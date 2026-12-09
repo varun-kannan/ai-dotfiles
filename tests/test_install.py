@@ -48,8 +48,9 @@ class Install(Installed):
         r = self.install()
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.settings(), first)
-        for event in ("PreToolUse", "PostToolUse", "UserPromptSubmit", "SessionStart"):
+        for event in ("PreToolUse", "UserPromptSubmit", "SessionStart", "PreCompact", "Stop", "SubagentStart"):
             self.assertEqual(len(first["hooks"][event]), 1, event)
+        self.assertEqual(len(first["hooks"]["PostToolUse"]), 2, "the write audit and the lifecycle hook")
         self.assertNotIn("matcher", first["hooks"]["UserPromptSubmit"][0])
         self.assertTrue(first["hooks"]["SessionStart"][0]["hooks"][0]["command"].split()[0].startswith("/"))
         zshrc = (self.home / ".zshrc").read_text()
@@ -80,7 +81,8 @@ class Install(Installed):
         commands = [h["command"] for g in cfg["hooks"]["SessionStart"] for h in g["hooks"]]
         self.assertIn("/me/my/session-start.py", commands)
         self.assertEqual(len(commands), 2)
-        self.assertEqual(cfg["hooks"]["Stop"], mine["hooks"]["Stop"])
+        self.assertEqual(cfg["hooks"]["Stop"][0], mine["hooks"]["Stop"][0])
+        self.assertEqual(len(cfg["hooks"]["Stop"]), 2, "the lifecycle hook is added beside yours")
 
     def test_broken_settings_file_is_left_alone(self):
         broken = '{"permissions":{"allow":["X"]},"model":"opus",}'

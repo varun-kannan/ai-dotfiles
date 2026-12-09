@@ -74,6 +74,7 @@ into it, so everything switches at once. The newest three releases are kept.
 |---|---|
 | `bin/content-hygiene` | Scanner: hidden text, characters, placeholders, scaffolding, acrostics |
 | `bin/check-deps` | Imports not declared in the project manifest (a language with no manifest at all is not checked) |
+| `bin/commit-gate` | The pre-commit checks beyond hygiene: secrets, merge conflict markers, open high or critical findings in a security review stamp |
 | `bin/harness`, `bin/context-manager.py`, `engine/` | The project engine (see `docs/ENGINE.md`) |
 | `RULES.md`, `rules/` | The rules, their detail files and the domain rules |
 | `harness-exclude`, `trusted`, `trusted-owners` | Yours to edit. `harness-exclude` is created once; `trusted` lists repos where the engine may write tracked files; `trusted-owners` opts fresh clones from listed host/account pairs into trust |
@@ -85,10 +86,11 @@ into it, so everything switches at once. The newest three releases are kept.
 | `CLAUDE.md` | Rules, generated from `rules/RULES.md`, loaded every session |
 | `hooks/pre-write-guard.sh` | PreToolUse on Write, Edit, NotebookEdit: blocks defective writes |
 | `hooks/post-write-audit.sh` | PostToolUse: reports unresolved imports |
-| `hooks/session-start.py`, `hooks/prompt-route.py` | Project setup, model and task notes |
-| `hooks/pre-commit-review.sh` | PreToolUse on Bash: holds back `git commit` until the staged changes have a review stamp, and while it lists open critical or high findings |
+| `hooks/session-start.py`, `hooks/prompt-route.py` | Project setup, the session-start summary, model and task notes |
+| `hooks/project-lifecycle.py` | PostToolUse, Stop, PreCompact and SubagentStart: asks once for progress, decisions and pitfalls to be recorded after a turn that changed files, and gives each subagent a short project brief; never blocks |
+| `hooks/pre-commit-review.sh` | PreToolUse on Bash: holds back `git commit` while the review stamp for the staged changes lists open critical or high findings; a missing review only gives a note |
 | `skills/`, `agents/`, `commands/` | All skills, the ten subagents, the 15 slash commands |
-| `settings.json` | The five hooks and `Read(~/.claude/skills/**)`; merged, your other keys and hooks kept, with numbers and non-ASCII text written as they were. A symlinked file is written through its link and the file's mode is kept (a new one is created private). A file the installer cannot safely rewrite is left untouched, the hooks are then not registered, and the installer says so and exits 1: one that is not valid JSON (comments and trailing commas are not JSON), is read-only, sits in a folder the installer cannot write (the new copy is made beside it), repeats a key within one object (only the last would survive a rewrite), or whose `hooks` or `permissions` have an unexpected shape |
+| `settings.json` | The hooks above and `Read(~/.claude/skills/**)`; merged, your other keys and hooks kept, with numbers and non-ASCII text written as they were. A symlinked file is written through its link and the file's mode is kept (a new one is created private). A file the installer cannot safely rewrite is left untouched, the hooks are then not registered, and the installer says so and exits 1: one that is not valid JSON (comments and trailing commas are not JSON), is read-only, sits in a folder the installer cannot write (the new copy is made beside it), repeats a key within one object (only the last would survive a rewrite), or whose `hooks` or `permissions` have an unexpected shape |
 
 **Codex** (`~/.codex/`) gets `AGENTS.md` and all skills. **Gemini CLI** (`~/.gemini/`)
 gets `GEMINI.md` and all skills. **OpenCode** (`~/.config/opencode/`) gets `AGENTS.md`;
@@ -106,7 +108,7 @@ keeps its link.
 | File | Role |
 |---|---|
 | `commit-msg` | Strips AI attribution trailers |
-| `pre-commit` | Blocks hygiene violations in the staged content |
+| `pre-commit` | Blocks hygiene violations, secrets, merge conflict markers and open high or critical review findings in the staged content |
 | `pre-applypatch`, `applypatch-msg` | During `git am`, hand each patch to our type-marked `pre-commit` and its message to our type-marked `commit-msg`; they do nothing when the hook beside them has the wrong type, is not ours, or is a symlink |
 | `post-checkout`, `post-merge` | Keep a project's setup current; never fail the git command |
 
@@ -388,12 +390,15 @@ only moved is not judged again, unless the move changes how it is judged (a new
 controls, lookalikes, hidden instructions) without blocking. Bypass with
 `AI_HYGIENE_SKIP=1 git commit` or `--no-verify`.
 
-The hook also reads the review stamp (`.harness/reviews/<fingerprint>.json`, written by
-`/precommit` or `harness review`) for the staged changes. A commit is blocked only by open
-high or critical security findings in that stamp, unresolved conflict markers and secrets,
-plus the hygiene blocks above. A missing, stale or malformed review only warns. The stamp
-check fails open: an install without `engine/review.py`, a missing `python3` or a crash
-lets the commit go on.
+It also runs `bin/commit-gate` on the same staged copies. That blocks on secrets
+(private keys, cloud and provider tokens, credentials in URLs, env files that give a
+secret-named key a value; the value is never printed, and no marker or config turns it
+off), on unresolved merge conflict markers, and on open high or critical findings in
+`.harness/reviews/<fingerprint>.json`, the security review stamp for exactly the staged
+diff. With no stamp it prints "security review not run" once and lets the commit through.
+`.harness/config.json` can turn the conflict and review checks into warnings
+(`{"commit_gate": {"conflict": "warn", "security_review": "warn"}}`). The policy is in
+`docs/ENGINE.md`; run `~/.ai-rules/bin/commit-gate --self-test` to check the patterns.
 
 **`pre-commit-review.sh`** acts on `git commit` run through Claude Code's Bash tool, in any
 of its forms: with -m, -am, env assignments, `git -C dir`, `git -c k=v`, after `cd` or `&&`,
@@ -506,14 +511,14 @@ What `install.sh` now installs beyond rules and skills:
 
 - Subagents (`agents/definitions/*.md`): copied to `~/.claude/agents/` by the claude-code setup. Ten agents: planner, architect, code-reviewer, tester, security-reviewer, performance-optimizer, documentation-guide, qc-analyst, clean-code, api-documenter.
 - Slash commands (`commands/*.md`): copied to `~/.claude/commands/`. 15 commands: `/plan`, `/architecture`, `/review`, `/test`, `/security`, `/optimize`, `/docs`, `/scope`, `/design`, `/explain-architecture`, `/qc`, `/clean`, `/api-docs`, `/precommit`, `/context`.
-- Shared copies under `~/.ai-rules/`: `rules/` (domain rules), `skills/`, `agents/definitions/`, `config/` (budgets, relevance, skill metadata), and `bin/` (only `check-deps`, `content-hygiene`, `context-manager.py` and `harness`; any other file in the repo's `bin/` is not installed).
+- Shared copies under `~/.ai-rules/`: `rules/` (domain rules), `skills/`, `agents/definitions/`, `config/` (budgets, relevance, skill metadata), and `bin/` (only `check-deps`, `commit-gate`, `content-hygiene`, `context-manager.py` and `harness`; any other file in the repo's `bin/` is not installed).
 - Vendors: Cursor (paste step for user rules; project rules are `.cursor/rules/*.mdc` per repo), Hermes (skills to `~/.hermes/skills/`), Devin (reads `AGENTS.md` per repo; no local install).
 
 Vendor coverage is limited to what each tool supports. Slash commands and subagents are installed for Claude Code only.
 
 ### Per project: automatic
 
-`install.sh` also installs the project engine, a SessionStart hook, a `cd` trigger block in `~/.zshrc`, and `post-checkout` and `post-merge` git template hooks. Projects are then set up and kept current without any command. A git repo is set up without touching any tracked file until you run `harness trust` in it. Exclusions go in `~/.ai-rules/harness-exclude`, trusted repos in `~/.ai-rules/trusted`. Everything the engine does, and how to switch it off: `docs/ENGINE.md`.
+`install.sh` also installs the project engine, the SessionStart and memory hooks, a `cd` trigger block in `~/.zshrc`, and `post-checkout` and `post-merge` git template hooks. Projects are then set up and kept current without any command. A git repo is set up without touching any tracked file until you run `harness trust` in it. Exclusions go in `~/.ai-rules/harness-exclude`, trusted repos in `~/.ai-rules/trusted`. Everything the engine does, and how to switch it off: `docs/ENGINE.md`.
 
 ```bash
 ~/.ai-rules/bin/harness status
@@ -527,6 +532,7 @@ The prompt hook's model note and task note go through the decision engine. Turn 
 
 ```bash
 python3 ~/.ai-rules/bin/context-manager.py --self-test
+~/.ai-rules/bin/commit-gate --self-test
 test -x ~/.claude/hooks/prompt-route.py && python3 ~/.claude/hooks/prompt-route.py --self-test
 python3 -m unittest discover -s tests
 ```

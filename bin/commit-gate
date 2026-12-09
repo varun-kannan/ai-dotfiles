@@ -1,0 +1,355 @@
+#!/usr/bin/env python3
+"""commit-gate - the pre-commit checks that block on more than hygiene.
+
+Usage:
+    commit-gate [--root DIR] -- FILE [FILE ...]   scan files for secrets and merge conflict markers
+    commit-gate --review [--root DIR]             read the security review stamp for the staged changes
+    commit-gate --self-test                       run built-in tests
+
+Blocking policy (what blocks a commit; everything else warns):
+  secrets          private keys, cloud and provider tokens, credentials in URLs, and env files
+                   that give a secret-named key a value. Never downgraded, never opted out of
+                   per file. The value is never printed, only its kind and place.
+  conflict         unresolved merge conflict markers (<<<<<<<, =======, >>>>>>> in order).
+                   A file with  hygiene:ignore-file  in its first 30 lines is not checked.
+  security-review  a stamp at .harness/reviews/<fingerprint>.json that lists open findings of
+                   high or critical severity. The fingerprint is the sha256 of
+                   `git diff --cached --binary --no-color --no-ext-diff`. With no stamp the
+                   commit goes on and one line says the review was not run.
+
+.harness/config.json at DIR (the repository's top folder by default) may set
+{"commit_gate": {"conflict": "warn", "security_review": "warn"}}. A "secrets" entry is
+ignored. A config.json that git tracks in a repository not on your trust list is ignored too:
+someone else's repository does not get to switch your checks off.
+
+Output: one line per finding, "HARD  path:line:col  rule  message" or "warn  ...", the
+format content-hygiene prints. Exit: 0 nothing blocks, 1 something blocks, 2 usage error.
+"""
+import os
+import sys
+
+# Run isolated (python3 -I): not the current folder on the module path, which may be a
+# repository with a file named like a standard module.
+if not sys.flags.isolated and __name__ == "__main__":
+    os.execv(sys.executable, [sys.executable, "-I", os.path.abspath(__file__)] + sys.argv[1:])
+import hashlib
+import json
+import re
+import subprocess
+import tempfile
+from pathlib import Path
+
+MAX_BYTES = 2_000_000
+MARKER = "hygiene:ignore-file"
+SECRETS = (
+    ("private key", re.compile(r"-----BEGIN (?:RSA |DSA |EC |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----")),
+    ("AWS access key", re.compile(r"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b")),
+    ("GitHub token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{60,255})\b")),
+    ("GitLab token", re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}")),
+    ("Slack token", re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}")),
+    ("Slack webhook", re.compile(r"https://hooks\.slack\.com/services/T[A-Za-z0-9]+/B[A-Za-z0-9]+/[A-Za-z0-9]{20,}")),
+    ("Stripe live key", re.compile(r"\b(?:sk|rk)_live_[A-Za-z0-9]{20,}")),
+    ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])")),
+    ("Anthropic API key", re.compile(r"\bsk-ant-[a-z]+\d{2}-[A-Za-z0-9_-]{80,}")),
+    ("OpenAI API key", re.compile(r"\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{8,}T3BlbkFJ[A-Za-z0-9_-]{8,}")),
+    ("npm token", re.compile(r"\bnpm_[A-Za-z0-9]{36}\b")),
+    ("PyPI token", re.compile(r"\bpypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{50,}")),
+)
+# Text that marks a sample rather than a live credential.
+SAMPLE = re.compile(r"(?i)example|x{6,}|0{10,}|your[_-]|dummy|redacted|placeholder")
+URL_CREDS = re.compile(r"\b[a-z][a-z0-9+.-]{1,20}://([^\s:/@'\"`<>]+):([^\s/@'\"`<>]+)@([^\s/'\"`<>?#]+)")
+PLACEHOLDER_PASSWORDS = {"password", "passwd", "pass", "pwd", "secret", "changeme", "user", "username", "test",
+                         "example", "dummy", "fake", "redacted", "token", "xxx", "admin"}
+LOCAL_HOSTS = re.compile(r"(?i)^(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|[^:]*\.(?:example|test|local|invalid)"
+                         r"|example\.(?:com|org|net))(?::\d+)?$")
+ENV_NAME = re.compile(r"(?:^|/)(?:\.env(?:\.[A-Za-z0-9_-]+)?|[A-Za-z0-9_.-]+\.env)$")
+ENV_SAMPLE = re.compile(r"(?i)\.(?:example|sample|template|dist|defaults?|schema|tpl)$|\.env\.(?:example|sample|template|dist)")
+ENV_LINE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$")
+SECRET_KEY = re.compile(r"(?i)(?:secret|token|passw|pwd|private|credential|api_?key|access_?key|auth|dsn|database_url|"
+                        r"signing|client_secret|webhook)")
+
+
+def _placeholder(value):
+    v = value.strip().strip("'\"")
+    return (not v or v[0] in "$<{%*" or v.lower() in PLACEHOLDER_PASSWORDS or bool(SAMPLE.search(v))
+            or len(set(v)) <= 2 or v.lower().startswith(("change", "todo", "replace")))
+
+
+def scan_text(name, text, ignore_marker):
+    """[(level, line, col, rule, message)] for one file's text."""
+    out = []
+    lines = text.split("\n")
+    for n, line in enumerate(lines, 1):
+        if len(line) > 20000:
+            line = line[:20000]
+        for kind, pattern in SECRETS:
+            for m in pattern.finditer(line):
+                if not SAMPLE.search(m.group(0)):
+                    out.append(("HARD", n, m.start() + 1, "secret", "%s; the value is not shown" % kind))
+        for m in URL_CREDS.finditer(line):
+            if not _placeholder(m.group(2)) and not LOCAL_HOSTS.match(m.group(3)):
+                out.append(("HARD", n, m.start() + 1, "secret", "credentials in a URL; the value is not shown"))
+    if ENV_NAME.search(name) and not ENV_SAMPLE.search(name):
+        for n, line in enumerate(lines, 1):
+            m = ENV_LINE.match(line)
+            if m and not line.lstrip().startswith("#") and SECRET_KEY.search(m.group(1)) and not _placeholder(m.group(2)):
+                out.append(("HARD", n, 1, "secret", "env file gives %s a value; the value is not shown" % m.group(1)))
+    if not ignore_marker:
+        start = None
+        middle = False
+        for n, line in enumerate(lines, 1):
+            if re.match(r"<{7}(?: |$)", line):
+                start, middle = n, False
+            elif start and re.match(r"={7}$", line.rstrip("\r")):
+                middle = True
+            elif start and middle and re.match(r">{7}(?: |$)", line):
+                out.append(("HARD", start, 1, "conflict", "unresolved merge conflict markers (lines %d-%d)" % (start, n)))
+                start, middle = None, False
+    seen, unique = set(), []
+    for item in out:
+        if item[:4] not in seen:
+            seen.add(item[:4])
+            unique.append(item)
+    return unique
+
+
+def scan_file(path):
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read(MAX_BYTES)
+    except OSError:
+        return []
+    if b"\0" in data[:8192]:
+        return []
+    text = data.decode("utf-8", "replace")
+    head = "\n".join(text.split("\n", 30)[:30])
+    return scan_text(path, text, MARKER in head)
+
+
+# --- configuration ---------------------------------------------------------------------
+
+def _git(root, *args, binary=False):
+    try:
+        r = subprocess.run(["git", "-C", str(root)] + list(args), capture_output=True, timeout=30,
+                           stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    return r.stdout if binary else r.stdout.decode("utf-8", "replace")
+
+
+def _stamp_verdict():
+    """engine.review.stamp_verdict when the installed engine has it, else None."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    try:
+        from engine import review as shared
+    except Exception:
+        return None
+    return getattr(shared, "stamp_verdict", None)
+
+
+def _trusted(root):
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    try:
+        from engine import generate
+        return generate.is_trusted(Path(root))
+    except Exception:
+        return False
+
+
+def load_config(root):
+    """{rule: "block" | "warn"} for the rules a project may downgrade."""
+    levels = {"conflict": "block", "security_review": "block"}
+    path = Path(root) / ".harness" / "config.json"
+    try:
+        if not path.is_file() or path.is_symlink():
+            return levels
+        cfg = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return levels
+    gate = cfg.get("commit_gate") if isinstance(cfg, dict) else None
+    if not isinstance(gate, dict):
+        return levels
+    tracked = _git(root, "ls-files", "--", ".harness/config.json")
+    if tracked and tracked.strip() and not _trusted(root):
+        return levels
+    for rule in levels:
+        if gate.get(rule) in ("block", "warn"):
+            levels[rule] = gate[rule]
+    return levels
+
+
+def _level(rule, levels):
+    return "HARD" if rule == "secret" or levels.get(rule, "block") == "block" else "warn"
+
+
+# --- review stamp ------------------------------------------------------------------------
+
+def fingerprint(root):
+    diff = _git(root, "diff", "--cached", "--binary", "--no-color", "--no-ext-diff", binary=True)
+    return hashlib.sha256(diff).hexdigest() if diff is not None else None
+
+
+def _plain(text, limit=160):
+    text = "".join(c if c.isprintable() else " " for c in str(text))
+    return " ".join(text.split())[:limit]
+
+
+def review(root, levels, use_shared=True):
+    """[(level, path, line, rule, message)] from the stamp for the staged changes.
+
+    The stamp format is the shared one ({"version", "fingerprint", "qc": {...}, "security":
+    {"status", "report", "findings": [...]}}). Open critical or high findings in any part block;
+    a part whose status is skipped may have no findings at all. When the engine ships
+    engine/review.py, its stamp_verdict(root) -> (block, messages) is the reader instead, so
+    the gate and the review agents can never disagree on what a stamp says."""
+    if not (Path(root) / ".harness").is_dir():
+        return []                         # no engine setup here, so no review tooling either
+    shared = _stamp_verdict() if use_shared else None
+    if shared is not None:
+        try:
+            block, messages = shared(Path(root))
+        except Exception:
+            block, messages = False, ["review stamp could not be read, so the security review counts as not run"]
+        level = _level("security_review", levels) if block else "warn"
+        return [(level, ".harness/reviews", 0, "security-review", _plain(m)) for m in messages or []]
+    fp = fingerprint(root)
+    if fp is None:
+        return []
+    path = Path(root) / ".harness" / "reviews" / (fp + ".json")
+    if not path.is_file():
+        return [("warn", ".harness/reviews", 0, "security-review", "security review not run for these changes")]
+    try:
+        stamp = json.loads(path.read_text(encoding="utf-8"))
+        if stamp.get("fingerprint") != fp:
+            raise ValueError
+        findings = []
+        for part in ("qc", "security"):
+            body = stamp.get(part)
+            if body is None or (isinstance(body, dict) and body.get("status") == "skipped"):
+                continue
+            if not isinstance(body.get("findings", []), list):
+                raise ValueError
+            findings += body.get("findings", [])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return [("warn", str(path.relative_to(root)), 0, "security-review",
+                 "review stamp is not valid, so the security review counts as not run")]
+    out = []
+    for f in findings:
+        if not isinstance(f, dict) or f.get("status") != "open" or f.get("severity") not in ("critical", "high"):
+            continue
+        line = f.get("line") if isinstance(f.get("line"), int) and f.get("line") > 0 else 1
+        out.append((_level("security_review", levels), _plain(f.get("file") or "?", 200), line, "security-review",
+                    "%s finding %s open: %s" % (f["severity"], _plain(f.get("id", ""), 40), _plain(f.get("title", "")))))
+    return out
+
+
+# --- self test ---------------------------------------------------------------------------
+
+def self_test():
+    results = []
+
+    def check(label, ok):
+        results.append(ok)
+        print("%-60s %s" % (label, "ok" if ok else "FAIL"))
+
+    def rules(name, text, marker=False):
+        return [r[3] for r in scan_text(name, text, marker)]
+
+    # Samples are put together here, so this file holds no credential-shaped string itself.
+    key = "-----BEGIN " + "RSA PRIVATE KEY-----\nMIIE\n-----END RSA PRIVATE KEY-----\n"
+    check("private key blocks", rules("id_rsa", key) == ["secret"])
+    check("AWS key blocks", rules("a.py", "k = '" + "AKIA" + "Q3EGRIZ7XQJ4LMNB" + "'\n") == ["secret"])
+    check("AWS documentation key does not", rules("a.py", "k = 'AKIA" + "IOSFODNN7" + "EXAMPLE'\n") == [])
+    check("GitHub token blocks", rules("a.sh", "T=gh" + "p_" + "a1B2" * 9 + "\n") == ["secret"])
+    check("Stripe live key blocks", rules("a.js", "s='sk_" + "live_" + "4eC39HqLyjWDarjtT1zdp7dc'\n") == ["secret"])
+    check("Stripe test key does not", rules("a.js", "s='sk_" + "test_" + "4eC39HqLyjWDarjtT1zdp7dc'\n") == [])
+    check("Slack token blocks", rules("a.txt", "xox" + "b-1234567890-abcdefghij\n") == ["secret"])
+    check("Google key blocks", rules("a.js", "AI" + "za" + "SyD" + "a" * 32 + "\n") == ["secret"])
+    url = "postgres://app:" + "s3cr3tPw9@db.prod.internal:5432/app"
+    check("credentials in a URL block", rules("a.yml", "url: " + url + "\n") == ["secret"])
+    check("placeholder password does not", rules("a.md", "postgres://app:${PASSWORD}@db/app\n") == [])
+    check("localhost URL does not", rules("a.md", "postgres://app:hunter2x@localhost:5432/app\n") == [])
+    check("ssh remote does not", rules("a.md", "git@github.com:me/repo.git\n") == [])
+    env = "PORT=3000\nAPI_KEY=" + "q8Fj2kLm9Zx\n# SECRET=old\nDB_PASSWORD=\n"
+    found = scan_text(".env", env, False)
+    check("env file secret blocks, by key name only", [r[1] for r in found] == [2] and "API_KEY" in found[0][4]
+          and "q8F" not in found[0][4])
+    check("env example does not", rules(".env.example", env) == [])
+    check("env placeholder does not", rules(".env", "API_KEY=changeme\nTOKEN=<your token>\n") == [])
+    conflict = "a\n" + "<" * 7 + " HEAD\nx\n" + "=" * 7 + "\ny\n" + ">" * 7 + " branch\n"
+    check("conflict markers block", rules("a.py", conflict) == ["conflict"])
+    check("conflict markers opt out with the marker", rules("a.py", conflict, marker=True) == [])
+    check("a heading underline alone does not", rules("a.rst", "Title\n" + "=" * 7 + "\n") == [])
+    check("no secret value is printed", all("s3cr3t" not in r[4] for r in scan_text("a", url, False)))
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / ".harness").mkdir()
+        (root / ".harness" / "config.json").write_text(json.dumps({"commit_gate": {"conflict": "warn", "secrets": "warn"}}))
+        levels = load_config(root)
+        check("config downgrades conflict markers", _level("conflict", levels) == "warn")
+        check("config cannot downgrade secrets", _level("secret", levels) == "HARD")
+        subprocess.run(["git", "init", "-q", str(root)], capture_output=True)
+        (root / "f.txt").write_text("x\n")
+        subprocess.run(["git", "-C", str(root), "add", "f.txt"], capture_output=True)
+        check("no stamp warns and does not block", [r[0] for r in review(root, levels, use_shared=False)] == ["warn"])
+        fp = fingerprint(root)
+        (root / ".harness" / "reviews").mkdir()
+        stamp = {"version": 1, "fingerprint": fp, "security": {"status": "done", "findings": [
+            {"id": "S1", "severity": "high", "title": "SQL built from input", "file": "f.txt", "line": 3, "status": "open"},
+            {"id": "S2", "severity": "critical", "title": "fixed one", "file": "f.txt", "line": 1, "status": "fixed"},
+            {"id": "S3", "severity": "medium", "title": "minor", "file": "f.txt", "line": 1, "status": "open"}]}}
+        (root / ".harness" / "reviews" / (fp + ".json")).write_text(json.dumps(stamp))
+        got = review(root, {"security_review": "block"}, use_shared=False)
+        check("open high finding blocks; fixed and medium do not", [(r[0], r[1], r[2]) for r in got] == [("HARD", "f.txt", 3)])
+        check("downgraded review finding warns", [r[0] for r in review(root, {"security_review": "warn"}, use_shared=False)] == ["warn"])
+        (root / ".harness" / "reviews" / (fp + ".json")).write_text("{not json")
+        check("a malformed stamp warns", [r[0] for r in review(root, levels, use_shared=False)] == ["warn"])
+    print("\n%d/%d passed" % (sum(results), len(results)))
+    return 0 if all(results) else 1
+
+
+def main(argv):
+    if argv[:1] == ["--self-test"]:
+        return self_test()
+    if argv[:1] in (["-h"], ["--help"]):
+        print(__doc__.strip())
+        return 0
+    root, review_mode, files = None, False, []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--root" and i + 1 < len(argv):
+            root = argv[i + 1]
+            i += 2
+            continue
+        if a == "--review":
+            review_mode = True
+        elif a == "--":
+            files = argv[i + 1:]
+            break
+        elif a.startswith("-"):
+            print("commit-gate: unknown option %s" % a, file=sys.stderr)
+            return 2
+        else:
+            files.append(a)
+        i += 1
+    if root is None:
+        top = _git(os.getcwd(), "rev-parse", "--show-toplevel")
+        root = top.strip() if top else os.getcwd()
+    levels = load_config(root)
+    found = []
+    if review_mode:
+        found = [(level, path, line, 1, rule, message) for level, path, line, rule, message in review(root, levels)]
+    for path in files:
+        for _, line, col, rule, message in scan_file(path):
+            found.append((_level(rule, levels), path, line, col, rule, message))
+    for level, path, line, col, rule, message in found:
+        where = "%s:%d:%d" % (path, line, col) if line else path
+        print("%s  %s  %s  %s" % (level, where, rule, message))
+    return 1 if any(f[0] == "HARD" for f in found) else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

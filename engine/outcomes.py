@@ -124,7 +124,7 @@ def _uses(turn):
 
 def pointer_hit(turn, names):
     rules = {"/rules/domains/%s.md" % n for n in names.get("rules", [])}
-    memory = {"/.fieldbook/bank/%s" % n for n in names.get("memory", [])}
+    memory = {"%s/bank/%s" % (store, n) for n in names.get("memory", []) for store in ("/.harness/memory", "/.fieldbook")}
     skills, agents = set(names.get("skills", [])), set(names.get("agents", []))
     for tool, inp in _uses(turn):
         if tool == "Read":
