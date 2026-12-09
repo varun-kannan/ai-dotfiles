@@ -29,15 +29,28 @@
     "model_suggestion_useful": {
       "type": "flag",
       "threshold": 0.5,
-      "bias": -1.5,
+      "bias": -2.0,
       "weights": {
-        "gap": 3.0,
-        "down_late": -3.0,
+        "gap": 2.5,
+        "steps": 1.5,
+        "first_prompt": 1.0,
         "down_long": -3.0
       },
-      "signals": "gap: score gap between the recommended tier and the runner-up, divided by 4, capped at 1. down_late: a cheaper model suggested after the third prompt (switching then discards the prompt cache). down_long: a cheaper model suggested for a prompt over 1,500 characters.",
+      "signals": "Asked at most until one note is shown per conversation, on the first prompt or on a later one of the first three when the tier the task needs moved. gap: lead of the prompt's task type over the runner-up, 0, 0.5 or 1. steps: tiers between the current and the suggested model, divided by 2. first_prompt: 0 or 1. down_long: a cheaper model suggested for a prompt over 1,500 characters. A cheaper model is never suggested after the third prompt.",
       "explore": 0.2,
       "learn": true
+    },
+    "subagent_model_useful": {
+      "type": "flag",
+      "threshold": 0.5,
+      "bias": -1.5,
+      "weights": {
+        "gap": 2.0,
+        "steps": 1.5,
+        "down_long": -3.0
+      },
+      "signals": "Asked when a prompt hands work to a subagent and its task needs another tier than the current model. Signals as for model_suggestion_useful. Not learned: no outcome reads which model the subagent ran on.",
+      "learn": false
     }
   }
 }
