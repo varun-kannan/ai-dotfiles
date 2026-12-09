@@ -177,6 +177,23 @@ def log_line(record):
         fh.write(json.dumps(record) + "\n")
 
 
+def context_map(generate, result, prompt, sid, transcript):
+    """The context mapper's note for this prompt, or None. It logs what it would send either way
+    and returns text only in live mode (engine/mapper.py). Same gate as the memory pointer:
+    .harness/ in a repo nobody trusted, or in a folder that arrived with its files, is not ours."""
+    root = Path(result["root"]) if result.get("root") else None
+    if root is None or result.get("action") not in ("current", "setup", "updated"):
+        return None
+    if generate._repo(root) is not None:
+        ours = generate.is_trusted(root)
+    else:
+        ours = bool(generate._load_state(root).get("seen_empty"))
+    if not ours:
+        return None
+    from engine import mapper
+    return mapper.auto(root, prompt, sid, transcript)
+
+
 def _setup(engine_generate, cwd):
     try:
         return engine_generate.auto(cwd, "prompt")
@@ -265,6 +282,12 @@ def run(data):
                     context.append(pointer_text(fresh))
                     state["shown"] = sorted(shown | {n for v in fresh.values() for n in v})
                     pointed = True
+    try:
+        mapped = context_map(generate, result, prompt, sid, transcript)
+    except Exception:
+        mapped = None
+    if mapped:
+        context.append(mapped)
     record.update(suggested=bool(message), pointer=pointed)
     return _output(message, context), record
 
