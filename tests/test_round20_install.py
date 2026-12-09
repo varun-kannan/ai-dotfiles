@@ -17,10 +17,10 @@ class UserHookWithArguments(Installed):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         commands = [h["command"] for g in self.settings()["hooks"]["PreToolUse"] for h in g["hooks"]]
         self.assertIn(mine, commands)
-        self.assertEqual(len(commands), 2, commands)
+        self.assertEqual(len(commands), 3, commands)   # ours: write guard and commit review hook
         self.assertEqual(self.install().returncode, 0)
         commands = [h["command"] for g in self.settings()["hooks"]["PreToolUse"] for h in g["hooks"]]
-        self.assertEqual(len(commands), 2, commands)
+        self.assertEqual(len(commands), 3, commands)   # ours: write guard and commit review hook
 
 
 class GitTemplates(Installed):
