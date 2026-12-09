@@ -1,6 +1,6 @@
 ---
 name: docker-patterns
-description: Dockerfile and container practices covering multi-stage builds, base image pinning, layer caching, non-root users, secrets handling, healthchecks, and image size. Use when writing or reviewing a Dockerfile, docker-compose file, or container build in CI.
+description: Multi-stage builds, pinned base images, layer caching, non-root users, secrets, healthchecks and image size. Use when writing or reviewing a Dockerfile or compose file.
 ---
 
 # Docker Patterns

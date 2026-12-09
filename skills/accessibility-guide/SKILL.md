@@ -1,6 +1,6 @@
 ---
 name: accessibility-guide
-description: Web and app accessibility to WCAG 2.2 AA, covering semantic HTML, keyboard operation, focus management, names and labels, color contrast, motion, forms, and automated plus manual testing. Use when building or reviewing UI components, forms, dialogs, or navigation.
+description: WCAG 2.2 AA: semantic HTML, keyboard and focus, labels, contrast, motion, forms and testing. Use when building or reviewing UI components, forms or dialogs.
 ---
 
 # Accessibility Guide

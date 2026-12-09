@@ -60,7 +60,7 @@ DEFAULT_KIND_WEIGHTS = {"decision": 1.2, "errors": 1.2, "feature": 1.1, "api": 1
                         "bank": 1.0, "area": 0.9, "profile": 0.8}
 WEIGHTS_KEY = "context_mapper"
 KIND_ALIASES = {"decision": "decision", "decisions": "decision", "adr": "decision", "adrs": "decision",
-                "error": "errors", "errors": "errors", "pitfalls": "errors", "feature": "feature",
+                "error": "errors", "errors": "errors", "pitfalls": "errors", "gotchas": "errors", "feature": "feature",
                 "features": "feature", "api": "api", "endpoints": "api", "architecture": "architecture",
                 "bank": "bank", "memory": "bank", "area": "area", "areas": "area", "rules": "area",
                 "profile": "profile"}
@@ -225,7 +225,7 @@ def kind_of(rel):
     if bank:
         if "decision" in name:
             return "decision"
-        if "error" in name or "pitfall" in name:
+        if "error" in name or "pitfall" in name or "gotcha" in name:
             return "errors"
         return "bank"
     if parts[:2] == [".claude", "rules"] and len(parts) == 3:

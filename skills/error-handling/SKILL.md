@@ -1,6 +1,6 @@
 ---
 name: error-handling
-description: Error handling patterns across languages, including when to catch, how to wrap and propagate errors with their cause, retry with backoff, timeouts, and user-facing vs internal messages. Use when adding error paths, fixing swallowed exceptions, or designing retries.
+description: When to catch, wrapping errors with their cause, retry with backoff, timeouts, user vs internal messages. Use when adding error paths or fixing swallowed exceptions.
 ---
 
 # Error Handling

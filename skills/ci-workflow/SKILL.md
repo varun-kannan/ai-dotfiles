@@ -1,6 +1,6 @@
 ---
 name: ci-workflow
-description: Continuous integration design for GitHub Actions, covering reproducible installs, job structure, caching, required checks, secrets scope, least-privilege tokens, and pinning actions. Use when creating or editing CI workflows or diagnosing a failing pipeline.
+description: GitHub Actions design: reproducible installs, jobs, caching, required checks, secrets scope, token permissions, pinned actions. Use when editing CI or fixing a failing pipeline.
 ---
 
 # CI Workflow

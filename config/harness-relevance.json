@@ -56,7 +56,9 @@
         "design",
         "adr",
         "scale",
-        "service"
+        "service",
+        "profile",
+        "scope"
       ],
       "weight": 0.8,
       "priority": "medium"
@@ -83,6 +85,41 @@
       ],
       "weight": 0.6,
       "priority": "low"
+    },
+    "qc-analyst": {
+      "tags": [
+        "qc",
+        "test",
+        "case",
+        "regression",
+        "edge"
+      ],
+      "weight": 0.8,
+      "priority": "medium"
+    },
+    "clean-code": {
+      "tags": [
+        "cleanup",
+        "dead",
+        "unused",
+        "duplication",
+        "lint",
+        "tidy"
+      ],
+      "weight": 0.7,
+      "priority": "medium"
+    },
+    "api-documenter": {
+      "tags": [
+        "api",
+        "openapi",
+        "swagger",
+        "endpoint",
+        "route",
+        "schema"
+      ],
+      "weight": 0.7,
+      "priority": "medium"
     }
   },
   "skills": {
@@ -311,6 +348,19 @@
       ],
       "weight": 0.5,
       "priority": "low"
+    },
+    "rare-case-catalogue": {
+      "tags": [
+        "qc",
+        "edge",
+        "network",
+        "payment",
+        "offline",
+        "retry",
+        "race"
+      ],
+      "weight": 0.7,
+      "priority": "medium"
     }
   },
   "rules": {

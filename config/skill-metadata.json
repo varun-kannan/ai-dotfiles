@@ -110,6 +110,11 @@
       "tier": "infra",
       "cost": "low",
       "relevance": "frontend-ui"
+    },
+    "rare-case-catalogue": {
+      "tier": "universal",
+      "cost": "low",
+      "relevance": "code-changes"
     }
   }
 }
