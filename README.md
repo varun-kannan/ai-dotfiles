@@ -131,7 +131,8 @@ reads a file there. `.harness/README.md` explains the folder. In every other git
 nothing tracked is touched: the block goes into `.harness/AGENTS.md`, loaded through
 `CLAUDE.local.md`, both hidden from git. The engine
 does not guess whose a repo is, because commit authors can be forged. Home, container
-folders, `~/.ai-rules/harness-exclude` and `.harness-skip` are left alone. `harness
+folders, `~/.ai-rules/harness-exclude` (with the worktrees and submodules of a listed
+repo) and `.harness-skip` are left alone. `harness
 status`, `harness status --all`, `harness init --all`, `harness doctor` and `harness remove`
 are for looking and overriding. Git hooks run a kept `<hook>.local` first, then do nothing
 in an excluded repository. Details:

@@ -5,14 +5,16 @@
                                          changed, and when the memory itself was written
   Stop          when this turn changed files and nothing was written to memory or a task log
                 in the last 30 minutes, asks Claude to record progress, decisions and pitfalls
-  PreCompact    when the session changed files, asks the compaction summary to carry what is
-                not yet recorded, as the first next step
+  PreCompact    takes lines out of the engine's import block whose file no longer passes its
+                check (compaction reads the memory files again), and when the session changed
+                files, asks the compaction summary to carry what is not yet recorded, as the
+                first next step
   SubagentStart a short brief for the subagent: stack, commands, the area being worked on and
                 the memory that fits its job
 
 It never blocks: Stop and PreCompact add text only, and nothing fires on a turn that only
-talked. It runs no git command. ~/.ai-rules/harness.off, an excluded project and any failure
-make it exit 0 silently.
+talked. Only the PreCompact import check runs git (ls-files, to see what is tracked).
+~/.ai-rules/harness.off, an excluded project and any failure make it exit 0 silently.
 """
 import os
 import sys
@@ -96,6 +98,8 @@ def main():
         return
 
     if event == "PreCompact":
+        from engine import generate
+        generate.prune_imports(data.get("cwd") if isinstance(data.get("cwd"), str) else os.getcwd())
         state = session.load(sid)
         if not state.get("session_wrote"):
             return

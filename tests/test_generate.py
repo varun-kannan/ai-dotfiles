@@ -390,7 +390,7 @@ class Full(Sandbox):
 
     def test_workspace_that_becomes_a_folder_of_projects_is_retired(self):
         ws = make(self.docs / "Work")
-        one = git_init(ws / "one", files={"package.json": "{}"})
+        one = trusted_repo(ws / "one", files={"package.json": "{}"})    # a wrapped repo lends the workspace its trust
         self.assertEqual(generate.auto(ws, "cd")["action"], "setup")
         (ws / "CLAUDE.md").write_text((ws / "CLAUDE.md").read_text() + "\nMy own note.\n")
         self.assertIn(generate.BEGIN, (ws / "AGENTS.md").read_text())
@@ -402,11 +402,11 @@ class Full(Sandbox):
         self.assertIn("retired", (ws / ".harness" / "CHANGELOG.md").read_text())
         self.assertFalse(generate._state_path(ws).exists())
         self.assertEqual(generate.auto(ws, "cd"), {"action": "skip", "why": "container"})
-        self.assertEqual(generate.auto(one, "cd").get("mode"), "local")
+        self.assertEqual(generate.auto(one, "cd").get("mode"), "full")
 
     def test_container_entered_directly_is_retired_too_and_a_real_parent_project_is_left_alone(self):
         ws = make(self.docs / "Work3")
-        git_init(ws / "one", files={"package.json": "{}"})
+        trusted_repo(ws / "one", files={"package.json": "{}"})
         generate.auto(ws, "cd")
         git_init(ws / "two", files={"package.json": "{}"})
         self.assertEqual(generate.auto(ws, "cd"), {"action": "retired", "why": "container"})

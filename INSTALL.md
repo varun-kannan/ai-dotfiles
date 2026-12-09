@@ -114,7 +114,8 @@ keeps its link.
 
 Every installed hook runs an executable `<hook>.local` first. It then exits successfully
 without scanning, rewriting, or starting the engine when the repository is covered by
-`harness-exclude` or has `.harness-skip`. `pre-commit` is stricter about `.harness-skip`: it
+`harness-exclude` (a worktree or submodule of a listed repository is covered too) or has
+`.harness-skip`. `pre-commit` is stricter about `.harness-skip`: it
 counts only when it is yours (untracked, or in a repository you trust), and even then the
 secret scan still runs; only `harness-exclude` turns every check off. A `.harness-skip`
 committed in someone else's repository turns nothing off. If the exclusion check cannot run

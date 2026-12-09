@@ -229,9 +229,11 @@ def main(argv):
         if cmd == "excluded":
             cwd = os.path.abspath(options.get("--cwd", os.getcwd()))
             root, _ = project.locate(cwd)
-            if root is None:
-                return 1
             patterns = project.load_excludes(engine.SHARED / "harness-exclude")
+            if root is None:
+                # No project here (a worktree under a hidden folder, say), but the checkout can
+                # still belong to an excluded repository, and the git hooks ask this question.
+                return 0 if project.is_excluded(cwd, patterns, skip_file=False) else 1
             if options.get("--gate"):
                 # For the git pre-commit hook: 0 listed in harness-exclude (skip everything), 4 a
                 # .harness-skip that is yours (skip the engine's part, keep the secret scan), 1 neither.
@@ -331,6 +333,7 @@ def main(argv):
         if repo is None:
             print("%s is not in a git repository, so there is nothing to trust: a folder without git is always in full mode" % root)
             return 0
+        repo = project.trust_target(root, repo)
         changed = generate.trust(repo) if cmd == "trust" else generate.untrust(repo)
         word = "trusted" if cmd == "trust" else "not trusted"
         print(("%s: %s" % ("trusted" if cmd == "trust" else "no longer trusted", repo)) if changed else "already %s: %s" % (word, repo))

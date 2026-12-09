@@ -3,7 +3,9 @@
 
 On each session start it:
   - remembers the session's model for the prompt hook, and after /clear or
-    compaction forgets which items the session was already told about,
+    compaction forgets which items the session was already told about; after
+    compaction it also re-checks the engine's import block, since the memory
+    files are read again,
   - sets up the project in the working directory, or refreshes it when its stack
     changed, and hands a new or changed block to this session as context,
   - adds a short summary of the project's state (branch, uncommitted files, last task
@@ -111,6 +113,7 @@ def main():
             state["model"] = data["model"]
             state["model_at"] = int(time.time())
     if data.get("source") == "compact":
+        generate.prune_imports(data.get("cwd") if isinstance(data.get("cwd"), str) else os.getcwd())
         return
 
     try:

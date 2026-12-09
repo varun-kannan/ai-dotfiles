@@ -16,6 +16,7 @@ import fnmatch
 import json
 import os
 import re
+import unicodedata
 from pathlib import Path
 
 from . import safefs
@@ -272,11 +273,18 @@ def _canonical_glob(pattern):
     return str(base.joinpath(*parts[fixed:]))
 
 
+def _nfc(text):
+    """One Unicode spelling: a folder name can be stored decomposed (e accent as two code points)
+    while the exclude line was typed composed, and the disk treats both as one name."""
+    return unicodedata.normalize("NFC", text)
+
+
 def _glob_match(path, pattern):
-    """fnmatch, ignoring letter case where the disk does."""
-    if fnmatch.fnmatchcase(path, pattern):
+    """fnmatch, ignoring letter case where the disk does, and Unicode normalization always."""
+    folded, pattern = _nfc(path), _nfc(pattern)
+    if fnmatch.fnmatchcase(folded, pattern):
         return True
-    return getattr(fcntl, "F_GETPATH", None) is not None and fnmatch.fnmatchcase(path.lower(), pattern.lower()) \
+    return getattr(fcntl, "F_GETPATH", None) is not None and fnmatch.fnmatchcase(folded.lower(), pattern.lower()) \
         and _same_ignoring_case(path)
 
 
@@ -290,12 +298,38 @@ def _same_ignoring_case(path):
 
 
 def is_excluded(root, patterns, skip_file=True):
-    s = str(canonical(root))
-    for pat in patterns:
-        pat = pat.rstrip("/")
-        if s == pat or s.startswith(pat + "/") or _glob_match(s, pat):
-            return True
+    """True when root, a folder above it, or the repository its checkout belongs to (a worktree's
+    main repository, a submodule's superproject) is listed. Excluded wins over everything, so the
+    owners are read leniently: a .git file naming an excluded repository only keeps the engine out."""
+    paths = [str(canonical(root))] + [str(canonical(p)) for p in _git_owners(Path(root))]
+    for path in paths:
+        s = _nfc(path)
+        folders = [path] + [str(p) for p in Path(path).parents]
+        for pat in patterns:
+            pat = _nfc(pat.rstrip("/"))
+            if s == pat or s.startswith(pat + "/") or any(_glob_match(f, pat) for f in folders):
+                return True
     return skip_file and os.path.lexists(os.path.join(root, ".harness-skip"))
+
+
+def _git_owners(root):
+    """The git folders that .git files at or above root name, and the common dir each names in
+    turn. A worktree's is <repo>/.git/worktrees/<name>, a submodule's <superproject>/.git/modules/<name>."""
+    out = []
+    for folder in [root] + list(root.parents):
+        dot = folder / ".git"
+        raw = safefs.read_small(dot, 4096) if os.path.isfile(dot) else None
+        if not raw or not raw.startswith(b"gitdir:"):
+            continue
+        named = raw[len(b"gitdir:"):].decode("utf-8", "replace").strip()
+        if not named:
+            continue
+        gitdir = os.path.realpath(os.path.join(str(folder), named))
+        out.append(gitdir)
+        common = safefs.read_small(os.path.join(gitdir, "commondir"), 4096)
+        if common and common.strip():
+            out.append(os.path.realpath(os.path.join(gitdir, common.decode("utf-8", "replace").strip())))
+    return out
 
 
 def code_root(root):
@@ -554,12 +588,28 @@ def discover(folder, max_depth=4):
 def is_trusted(root, trusted):
     """True when the repository holding root, or the repository a worktree belongs to, is on the list."""
     repo = enclosing_repo(root) or Path(root)
+    if trust_target(root, repo) != repo:
+        return _listed(root, trusted)
     if _listed(repo, trusted):
         return True
     layout = git_layout(repo)
     if layout and layout[0] != layout[1] and layout[1].name == ".git":      # a worktree of a trusted repo
         return _listed(layout[1].parent, trusted)
     return False
+
+
+def trust_target(root, repo):
+    """The folder whose trust decides for root: its repository, except for a folder below a
+    repository that holds several checkouts (a folder of projects) whose files that repository
+    does not track. Anything can be dropped into such a folder, so the container's trust says
+    nothing about what lands there; the folder can be trusted on its own."""
+    from . import gitsafe
+
+    root = Path(root)
+    if repo is None or Path(repo) == root or not is_container(repo):
+        return repo
+    tracked = gitsafe.scan(repo, ["ls-files", "-z", "--", ":(literal)" + os.path.relpath(root, repo)], lambda r: True)
+    return repo if tracked is True else root
 
 
 def _same(a, b):

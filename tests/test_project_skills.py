@@ -226,12 +226,14 @@ class ProjectSkills(Base):
 
     def test_project_text_cannot_add_imports_or_odd_paths(self):
         root = self.repo({"package.json": json.dumps({"scripts": {"test": "jest"}}),
-                          "src/routes/a.js": "router.get('/x@evil.md', h);\nrouter.get('/y" + chr(0x202E) + "', h);\n",
+                          "src/routes/a.js": "router.get('/x@evil.md', h);\nrouter.get('/y" + chr(0x202E) + "', h);\n"
+                                         "router.get('/ok', h);\n",
                           "src/routes/b c.js": "router.get('/hidden', h);\n"})
         generate.setup(root, "session")
         text = skill(root, "project-add-endpoint")
         self.assertNotIn("@", text)
-        self.assertIn("/x(at)evil.md", text)
+        self.assertIn("GET /ok", text)
+        self.assertNotIn("/x", text, "a route that is not one plain token is left out, not rewritten")
         self.assertNotIn("b c.js", text, "a file name with odd characters is not named")
         self.assertNotIn(chr(0x202E), text)
         text.encode("ascii")

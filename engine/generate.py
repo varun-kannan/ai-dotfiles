@@ -62,6 +62,7 @@ FIELDBOOK_FILES = ("AGENTS.md", "CLAUDE.md", "GEMINI.md", ".gitignore", ".windsu
 FIELDBOOK_DIRS = (".harness", ".fieldbook", ".cursor", ".github", ".junie", ".clinerules", ".claude", ".gemini", ".git/hooks")
 FIELDBOOK_WALK_LIMIT = 3000
 UNDECIDED_RETRY_SECONDS = 3600
+ARRIVED_ENTRIES = 40      # files and folders a folder seen empty may gain before its first setup and still be yours
 MAX_COMMANDS_WHEN_OVER = 4
 FIELDBOOK_OVERRIDE = None         # tests point this at a stand-in binary
 
@@ -338,6 +339,32 @@ def _fresh_init(root):
         if os.path.islink(dot / "hooks" / name) or mine is None or mine != safefs.read_small(dot / "hooks" / name, 200000):
             return False
     return True
+
+
+def _arrived(root):
+    """True when a folder the engine saw empty now holds what an unpacked archive or a template
+    brings and a person starting a project does not write first: a memory store (no .harness/ is
+    the engine's before its first setup), an AGENTS.md with an "@", a .claude/ folder with more
+    than Claude Code's own settings.local.json, or many files at once."""
+    root = Path(root)
+    if any(os.path.lexists(root / n) for n in (".harness", ".fieldbook")):
+        return True
+    if safefs.exists(root, root / "AGENTS.md") and "@" in (safefs.read_text(root, root / "AGENTS.md") or "@"):
+        return True
+    try:
+        with os.scandir(root / ".claude") as entries:
+            if any(e.name != "settings.local.json" for e in entries):
+                return True
+    except OSError:
+        if os.path.lexists(root / ".claude"):
+            return True
+    seen = 0
+    for _, dirs, files in os.walk(root, followlinks=False):
+        dirs[:] = [d for d in dirs if d.lower() not in project.SKIP_PARTS and d != ".git"]
+        seen += len(dirs) + len(files)
+        if seen > ARRIVED_ENTRIES:
+            return True
+    return False
 
 
 def _born_here(root, state):
@@ -1333,6 +1360,25 @@ def _prune_import(root, mode, importer, state):
         pass
 
 
+def prune_imports(cwd):
+    """The import check alone, for compaction: Claude Code reads the memory files again then, and
+    no setup runs first, so a pull or reset since the last trigger could still be imported. Never raises."""
+    try:
+        if harness_off():
+            return
+        root, _ = project.locate(cwd)
+        if root is None or project.is_excluded(root, project.load_excludes(SHARED / "harness-exclude"), skip_file=False) \
+                or skip_file_holds(root):
+            return
+        with _one_scan(), _locked(root) as got:
+            state = _load_state(root) if got else {}
+            if state.get("setup") and not state.get("removed"):
+                mode = state.get("mode", "full")
+                _prune_import(root, mode, _paths(root, mode)[1], state)
+    except Exception:  # a hook must never break compaction
+        pass
+
+
 def setup(root, trigger="manual", force=False):
     """Generate or refresh one project. Returns a result dict; never raises on a hostile tree."""
     with _one_scan():
@@ -1377,6 +1423,12 @@ def _setup(root, trigger, force):
             else:
                 notes.append("this folder now has a git repository that was not just made by `git init` here, "
                              "so it is not trusted automatically; run `harness trust` if it is yours")
+        # A folder seen empty is the user's own only while nothing arrived in it in one piece.
+        if not state.get("setup") and not git and state.get("seen_empty") and _arrived(root):
+            state.pop("seen_empty")
+            notes.append("this folder was empty when the engine first saw it, but files it did not make arrived before "
+                         "its first setup (a .harness/ or .fieldbook/ store, an AGENTS.md with an \"@\", a .claude/ "
+                         "folder or many files at once), so it is treated as a download, not as your own work")
         mode = "local" if git and not is_trusted(root) else "full"
         target, importer = _paths(root, mode)
 
@@ -1395,6 +1447,14 @@ def _setup(root, trigger, force):
 
         if state.get("removed") and not force:
             return stop("removed-by-user")
+
+        # A plain folder around one repository is set up from that repository's files, and what
+        # it writes loads in sessions inside the repository too: the repository's trust decides.
+        inner = project.code_root(root)[0]
+        if not git and inner != root and os.path.lexists(inner / ".git") and not is_trusted(inner):
+            return stop("skipped", "this folder wraps one git repository (%s) that is not on your trust list, so it "
+                        "is not set up from that repository's files; run `harness trust` inside it if it is yours"
+                        % inner.name)
 
         if mode == "local":
             alias = _aliased(root, (".harness", "CLAUDE.local.md"))
@@ -1666,7 +1726,8 @@ def _retire_if_set_up(folder):
     folder = Path(folder)
     state_path = _state_path(folder)
     state = _load_state(folder)
-    if not state.get("setup") or project.locate(folder)[0] == folder:
+    if not state.get("setup") or project.locate(folder)[0] == folder \
+            or project.is_excluded(folder, project.load_excludes(SHARED / "harness-exclude"), skip_file=False):
         return False
     with _locked(folder) as got:
         if not got:

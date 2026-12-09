@@ -44,8 +44,20 @@ ROUTES = (
                          r"\(\s*[\"'](/[^\"'`\s]{0,100})")),
     ({".java", ".kt"}, re.compile(r"@(Get|Post|Put|Patch|Delete|Request)Mapping\(\s*(?:(?:value|path)\s*=\s*)?[\"'](/[^\"'`\s]{0,100})")),
     ({".go"}, re.compile(r"\.(GET|POST|PUT|PATCH|DELETE|HandleFunc|Handle)\(\s*\"(/[^\"'`\s]{0,100})\"")),
+    # chi and fiber spell methods in title case, as HTTP clients do; only router-like names count.
+    ({".go"}, re.compile(r"\b(?:r|router|mux|app|api|e|g|group|v\d|sub|srv|server)\.(Get|Post|Put|Patch|Delete)"
+                         r"\(\s*\"(/[^\"'`\s]{0,100})\"")),
 )
+# A Spring mapping with no path of its own (@GetMapping on a method): the class mapping's path.
+BARE_MAPPING = re.compile(r"@(Get|Post|Put|Patch|Delete)Mapping(?:\(\s*\))?(?![\w(])")
+JVM_ROOTS = ("src/main/java/", "src/main/kotlin/")
+JVM_DEPTH = 12            # a package path (com/acme/api/controller) sits below the source root
 NEXT_ROUTE = re.compile(r"(?:^|/)app/((?:[A-Za-z0-9_][A-Za-z0-9._-]*/)*)route\.[jt]s$")
+NEXT_METHOD = re.compile(r"(?m)^[ \t]*export[ \t]+(?:async[ \t]+)?(?:function[ \t]*\*?[ \t]*|const[ \t]+|let[ \t]+)"
+                         r"(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\b")
+# What a route may be: one token of URL path characters and the parameter syntax frameworks use.
+# Anything else (a format character between words, a look-alike slash) is not a route.
+ROUTE_TOKEN = re.compile(r"^/[A-Za-z0-9._~:/{}<>*$?+\[\]()-]*$")
 VALIDATORS = ("zod", "joi", "yup", "express-validator", "celebrate", "ajv", "class-validator", "valibot",
               "pydantic", "marshmallow")
 MOUNT = re.compile(r"\.use\(|include_router\(|register_blueprint\(|\.register\(")
@@ -111,7 +123,8 @@ class _Tree:
                 if name.startswith(".") or not context.PART.match(name):
                     continue
                 if is_dir:
-                    if name.lower() not in SKIP and len(parts) + 1 < WALK_DEPTH:
+                    deep = any(r in "/".join(parts + (name, "")) for r in JVM_ROOTS)
+                    if name.lower() not in SKIP and len(parts) + 1 < (JVM_DEPTH if deep else WALK_DEPTH):
                         queue.append((folder / name, parts + (name,)))
                         self.dirs.append("/".join(parts + (name,)))
                 elif is_file and os.path.splitext(name)[1] in CODE_EXT:
@@ -222,13 +235,13 @@ def _plain(path):
     return bool(path) and all(context.PART.match(p) for p in path.split("/"))
 
 
-def routes(root, tree, store):
-    """{route file: [route]} from the source and, when the bank is the user's, its HTTP routes section."""
+def routes(root, tree, store, mounts=None):
+    """{route file: [route]} from the source and, when the bank is the user's, its HTTP routes section.
+    mounts, when given, gets {route file: file that registers it} from the bank's "X mounts Y" sources."""
     found = {}
 
     def add(path, method, route):
-        route = memory.clean(route, 80)
-        if route and "`" not in route:
+        if ROUTE_TOKEN.match(route) and len(route) <= 80 and memory.clean(route, 80) == route:
             items = found.setdefault(path, [])
             entry = "%s %s" % (method.upper(), route)
             if entry not in items:
@@ -239,13 +252,18 @@ def routes(root, tree, store):
     for f in order:
         m = NEXT_ROUTE.search(f)
         if m:
-            add(f, "ANY", "/" + m.group(1).rstrip("/"))
+            for method in dict.fromkeys(NEXT_METHOD.findall(tree.text(f))) or ["ANY"]:
+                add(f, method, "/" + m.group(1).rstrip("/"))
             continue
         ext = os.path.splitext(f)[1]
         for exts, pattern in ROUTES:
             if ext in exts:
                 for method, route in pattern.findall(tree.text(f)):
                     add(f, "ANY" if method.lower() in ("route", "request", "handlefunc", "handle") else method, route)
+        if ext in (".java", ".kt"):
+            for method in BARE_MAPPING.findall(tree.text(f)):
+                add(f, method, "/")
+    scanned = set(found)
     if store:
         text = memory.read(root, store, "08-system-patterns.md")
         m = re.search(r"(?mi)^##[ \t]+HTTP routes[ \t]*$", text)
@@ -253,15 +271,24 @@ def routes(root, tree, store):
             rest = text[m.end():]
             nxt = re.search(r"(?m)^##[ \t]", rest)
             for line in memory.bullets(rest[:nxt.start()] if nxt else rest):
-                src = re.search(r"source:\s*`([^`\s]+)", line)
-                fact = re.match(r"(GET|POST|PUT|PATCH|DELETE|ANY)\s+(/\S*)", memory.clean(line, 160))
-                if src and fact and _plain(src.group(1)) and safefs.is_regular(root, Path(root) / src.group(1)):
-                    add(src.group(1), fact.group(1), fact.group(2))
+                src = re.search(r"source:\s*`([^`]+)`", line)
+                fact = re.match(r"(GET|POST|PUT|PATCH|DELETE|ANY)[ \t]+(/\S*)", line)
+                # fieldbook writes a mounted router's source as "app.js mounts routes/users.js": the
+                # last file holds the routes, the one before it registers that file.
+                files = src.group(1).split(" mounts ") if src else []
+                if not fact or not files or not all(_plain(f) and safefs.is_regular(root, Path(root) / f) for f in files):
+                    continue
+                if files[-1] in scanned:
+                    continue                  # the scan read that file: its routes are listed as written there
+                add(files[-1], fact.group(1), fact.group(2))
+                if len(files) > 1 and mounts is not None:
+                    mounts.setdefault(files[-1], files[-2])
     return found
 
 
 def _endpoint(root, tree, store, cmds, deps):
-    found = routes(root, tree, store)
+    bank_mounts = {}
+    found = routes(root, tree, store, bank_mounts)
     if not found:
         return None, []
     files = sorted(found, key=lambda f: (-len(found[f]), f))
@@ -282,6 +309,8 @@ def _endpoint(root, tree, store, cmds, deps):
                       and _stem(f) != stem and MOUNT.search(tree.text(f)) and imports.search(tree.text(f))), None)
         if mount:
             break
+    if not mount:
+        mount = next((bank_mounts[f] for f in files if f in bank_mounts and bank_mounts[f] not in found), None)
     lib, lib_file = next((v for v in VALIDATORS if v in deps), None), None
     if lib:
         word = re.compile(r"(?<![\w-])%s(?![\w-])" % re.escape(lib))
@@ -319,7 +348,7 @@ def _endpoint(root, tree, store, cmds, deps):
     elif test_cmd:
         steps.append("%d. Run %s." % (len(steps) + 1, _code(test_cmd)))
     more = ["Every detected route: %s." % _code(bank)] if bank else []
-    body = head + listing[:1] + [("opt", l) for l in listing[1:]] + [""] + facts + ["", "Steps:"] + steps \
+    body = head + listing[:1] + [("opt", l) for l in listing[1:]] + ([""] + facts if facts else []) + ["", "Steps:"] + steps \
         + ([""] + [("opt", l) for l in more] if more else [])
     desc = ("Add or change an HTTP endpoint in this project the way its existing routes, handlers and tests "
             "are written. Use when adding a route or API test.")
