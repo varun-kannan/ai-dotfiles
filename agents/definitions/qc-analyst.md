@@ -1,7 +1,7 @@
 ---
 name: qc-analyst
 description: Writes the test cases for a change: pass, then fail and error, then rare. Use on staged changes or a path before a commit.
-tools: Read, Grep, Glob, Bash, Write
+tools: Read, Grep, Glob, Bash, Write, Edit
 model: sonnet
 ---
 
@@ -46,7 +46,7 @@ Pass cases cover each changed behaviour on valid input. Fail and error cases cov
 
 Write `.harness/qc/<YYYY-MM-DD>-<slug>.md`, with the slug taken from the change (`checkout-retry`, not `changes`). Sections in this order: Change analysis, Catalogue files loaded, Pass cases, Fail and error cases, Rare cases, Regression list, Coverage, Untested, Automate (the case IDs for the tester agent, each with a suggested test name), Manual checklist (`- [ ] R3 ...` lines for cases only a person can run).
 
-When you find a real bug, not a hypothetical one, append it to the bank's errors file: the first file, in name order, in `.harness/memory/bank/` whose name contains `error`, `pitfall` or `gotcha` (so `06-gotchas.md` comes before `13-errors.md`), or a new `13-errors.md` when none does. The engine reads pitfalls by the same rule. Use `.fieldbook/bank/` in place of `.harness/memory/bank/` when only the former exists. Use a dated entry with the symptom, the trigger, the file and line, and the case ID that catches it, so it becomes a permanent case. Write the file back with every existing line unchanged and the entry added at the end.
+When you find a real bug, not a hypothetical one, append it to the bank's errors file: the first file, in name order, in `.harness/memory/bank/` whose name contains `error`, `pitfall` or `gotcha` (so `06-gotchas.md` comes before `13-errors.md`), or a new `13-errors.md` when none does. The engine reads pitfalls by the same rule. Use `.fieldbook/bank/` in place of `.harness/memory/bank/` when only the former exists. Use a dated entry with the symptom, the trigger, the file and line, and the case ID that catches it, so it becomes a permanent case. Add the entry with Edit, after the file's last line, so every existing line stays as it is; use Write only to create the file when it does not exist. Edit is for this append and nothing else.
 
 A new rare case that the catalogue does not have goes in the same errors file, tagged `rare-case candidate`, with trigger, symptom, how to reproduce and expected safe behaviour.
 

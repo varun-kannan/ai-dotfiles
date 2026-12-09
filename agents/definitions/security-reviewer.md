@@ -1,7 +1,7 @@
 ---
 name: security-reviewer
 description: Audits a diff, staged changes or path for exploitable vulnerabilities, fitted to the project's threat model. Writes a dated report and the security part of the review stamp.
-tools: Read, Grep, Glob, Bash, Write
+tools: Read, Grep, Glob, Bash, Write, Edit
 model: opus
 ---
 
@@ -82,7 +82,7 @@ In the pre-commit flow, also write the security part of `.harness/reviews/<finge
 
 ## Repeat findings
 
-Before writing the report, read earlier reports in `.harness/security/`. A finding of the same kind in the same file or function as an earlier one is a repeat. Append one bullet per repeat to the bank's errors file: the first file, in name order, in `.harness/memory/bank/` whose name contains `error`, `pitfall` or `gotcha`, or a new `13-errors.md` when none does (the engine reads pitfalls by the same rule; use `.fieldbook/bank/` when `.harness/memory/bank/` does not exist yet). The bullet: `- <date> security: <title> in <file> came back (first seen in <report>)`. Read the file and write it back with the bullet added; keep everything already there. If there is no bank, list the repeats in the report instead.
+Before writing the report, read earlier reports in `.harness/security/`. A finding of the same kind in the same file or function as an earlier one is a repeat. Append one bullet per repeat to the bank's errors file: the first file, in name order, in `.harness/memory/bank/` whose name contains `error`, `pitfall` or `gotcha`, or a new `13-errors.md` when none does (the engine reads pitfalls by the same rule; use `.fieldbook/bank/` when `.harness/memory/bank/` does not exist yet). The bullet: `- <date> security: <title> in <file> came back (first seen in <report>)`. Add the bullet with Edit, after the file's last line, so everything already there stays as it is; use Write only to create the file when it does not exist. Edit is for this append and nothing else. If there is no bank, list the repeats in the report instead.
 
 ## Reply
 

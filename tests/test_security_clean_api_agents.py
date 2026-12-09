@@ -13,7 +13,7 @@ AGENTS = ROOT / "agents" / "definitions"
 COMMANDS = ROOT / "commands"
 KNOWN_TOOLS = {"Read", "Grep", "Glob", "Bash", "Edit", "Write"}
 OWN_AGENTS = {
-    "security-reviewer": {"Read", "Grep", "Glob", "Bash", "Write"},
+    "security-reviewer": {"Read", "Grep", "Glob", "Bash", "Write", "Edit"},
     "clean-code": {"Read", "Grep", "Glob", "Bash", "Edit"},
     "api-documenter": {"Read", "Grep", "Glob", "Write"},
 }

@@ -546,9 +546,20 @@ git_hooks() {
     return 1
   fi
   mkdir -p "$want/hooks" 2>/dev/null || { echo "  fail  could not create $want/hooks" >&2; return 1; }
+  # Template hooks that change mean an upgrade, and repos hooked by the earlier release keep
+  # their old copies: only new inits and clones get the template.
+  local h upgraded=""
+  for h in "$SRC"/hooks/git/*; do
+    if [ -f "$want/hooks/$(basename "$h")" ] && is_ours "$want/hooks/$(basename "$h")" \
+      && ! cmp -s "$h" "$want/hooks/$(basename "$h")"; then upgraded=1; fi
+  done
   if ! put_hooks "$want/hooks"; then
     echo "  fail  could not write $FAILED_HOOK in $want/hooks" >&2
     return 1
+  fi
+  if [ -n "$upgraded" ] && [ "${WANT_REPOS:-0}" != 1 ]; then
+    echo "  note  the git hooks changed; repos hooked before keep the old ones until you run"
+    echo "        $SRC/install.sh --existing-repos DIR (harness doctor in a repo says when it needs this)"
   fi
   if [ -z "$current" ]; then
     if ! command -v git >/dev/null 2>&1; then
@@ -630,7 +641,7 @@ main() {
         if [ $# -lt 2 ] || [ -z "$2" ]; then
           echo "--existing-repos needs a folder" >&2; usage >&2; exit 2
         fi
-        want_repos=1; repos="$2"; shift 2 ;;
+        want_repos=1; WANT_REPOS=1; repos="$2"; shift 2 ;;
       *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
     esac
   done

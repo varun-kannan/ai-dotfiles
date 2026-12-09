@@ -11,7 +11,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from . import BASE, SHARED, context, generate, harness_off, memory, project, safefs, skills, token_usage, tokens
+from . import BASE, SHARED, context, generate, gitsafe, harness_off, memory, project, safefs, skills, token_usage, tokens
 
 # What install.sh copies, as (path in the repo, path in an installed release).
 SYNCED = (("bin", "bin"), ("engine", "engine"), ("rules", "rules"), ("config", "config"), ("skills", "skills"),
@@ -26,6 +26,10 @@ REGISTRATIONS = (("PreToolUse", "pre-write-guard.sh"), ("PreToolUse", "pre-commi
                  ("PreCompact", "project-lifecycle.py"), ("Stop", "project-lifecycle.py"),
                  ("SubagentStart", "project-lifecycle.py"))
 IMPORT_RE = re.compile(r"(?m)^@(\S+)\s*$")
+GIT_HOOKS = ("pre-commit", "commit-msg", "pre-applypatch", "applypatch-msg", "post-checkout", "post-merge")
+# The header lines install.sh's is_ours() recognises, this release's and older ones.
+OUR_HOOK = re.compile(r"(?m)^# (?:ai-dotfiles hook: |ai-dotfiles-hook:|strip-ai-attribution - git commit-msg hook"
+                      r"|pre-commit - universal output-hygiene gate|Keeps the project harness current)")
 
 
 def _read_home(path, limit=2_000_000):
@@ -43,6 +47,33 @@ def _descriptions(pattern):
         m = re.search(r"^description:\s*(.+)$", _read_home(path, 50_000), re.M)
         total += tokens(m.group(1)) if m else 0
     return total
+
+
+def _names(folder, suffix=""):
+    try:
+        return {n[:len(n) - len(suffix)] if suffix else n for n in os.listdir(folder) if n.endswith(suffix)}
+    except OSError:
+        return set()
+
+
+def description_shares():
+    """(the engine's, yours): description tokens of the skills, agents and commands in ~/.claude.
+    One named like a skill, agent or command this release installs counts as the engine's."""
+    src = source_repo()
+    commands = BASE / "commands" if (BASE / "commands").is_dir() else src / "commands" if src is not None else None
+    ours = {"skills": _names(BASE / "skills"), "agents": _names(BASE / "agents" / "definitions", ".md"),
+            "commands": _names(commands, ".md") if commands is not None else set()}
+    engine = mine = 0
+    for kind, pattern, name in (("skills", "~/.claude/skills/*/SKILL.md", lambda p: Path(p).parent.name),
+                                ("agents", "~/.claude/agents/*.md", lambda p: Path(p).stem),
+                                ("commands", "~/.claude/commands/*.md", lambda p: Path(p).stem)):
+        for path in glob.glob(os.path.expanduser(pattern)):
+            count = _descriptions(glob.escape(path))
+            if name(path) in ours[kind]:
+                engine += count
+            else:
+                mine += count
+    return engine, mine
 
 
 def project_tokens(root):
@@ -127,6 +158,67 @@ def _template_dir_set(folder):
     if r is None or r.returncode != 0 or not r.stdout.strip():
         return False
     return os.path.realpath(r.stdout.strip()) == os.path.realpath(str(folder))
+
+
+def _our_hook(data):
+    return data is not None and bool(OUR_HOOK.search(b"\n".join(data.split(b"\n")[:6]).decode("utf-8", "replace")))
+
+
+def release_hooks():
+    """{name: bytes} of this release's git hooks: the template copy install.sh wrote, else the
+    hooks folder next to this engine, else the source repo's; {} when none is whole."""
+    folders = []
+    template = Path.home() / ".git-templates" / "hooks"
+    if _template_dir_set(template.parent):
+        folders.append(template)
+    folders.append(BASE / "hooks" / "git")
+    src = source_repo()
+    if src is not None:
+        folders.append(src / "hooks" / "git")
+    for folder in folders:
+        found = {n: safefs.read_small(folder / n, 1_000_000) for n in GIT_HOOKS}
+        if all(_our_hook(v) for v in found.values()):
+            return found
+    return {}
+
+
+def repo_hooks_dir(repo):
+    """The hooks folder git runs for repo (the common one, for a worktree), or None when a
+    core.hooksPath hands the hooks to something else or git cannot say."""
+    # config --get only reads config files; hardening would replace the value asked about.
+    r = gitsafe.run(repo, "config", "--get", "core.hooksPath", harden=False)
+    if r is None or (r.returncode == 0 and r.stdout.strip()):
+        return None
+    r = gitsafe.run(repo, "rev-parse", "--path-format=absolute", "--git-common-dir")
+    if r is None or r.returncode != 0 or not r.stdout.strip():
+        return None
+    return Path(r.stdout.strip()) / "hooks"
+
+
+def repo_hooks(repo, want=None):
+    """(state, names) for the engine's git hooks in repo: "current"; "stale" with the hooks that
+    differ from this release's or are missing next to the others; "none" when the repo has none
+    of them; "other" when git runs another hooks folder or there is nothing to compare with."""
+    want = release_hooks() if want is None else want
+    folder = repo_hooks_dir(repo)
+    if not want or folder is None:
+        return "other", []
+    have = {n: safefs.read_small(folder / n, 1_000_000) for n in GIT_HOOKS}
+    ours = [n for n in GIT_HOOKS if _our_hook(have[n])]
+    if not ours:
+        return "none", []
+    # A hook that is someone else's, or a symlink, was left alone by install.sh on purpose, and so
+    # was an am hook whose partner it left alone; neither is stale.
+    partner = {"pre-applypatch": "pre-commit", "applypatch-msg": "commit-msg"}
+    missing = [n for n in GIT_HOOKS if not os.path.lexists(folder / n) and (n not in partner or partner[n] in ours)]
+    stale = [n for n in GIT_HOOKS if (n in ours and have[n] != want[n]) or n in missing]
+    return ("stale", stale) if stale else ("current", [])
+
+
+def update_hooks_command(repo):
+    src = source_repo()
+    script = str(src / "install.sh") if src is not None else "./install.sh"
+    return "%s --existing-repos %s" % (shlex.quote(script), shlex.quote(str(repo)))
 
 
 def source_head(src):
@@ -274,8 +366,12 @@ def run(cwd):
     lines.append("Loaded at every session start (estimated tokens)")
     global_rules = tokens(_read_home(Path.home() / ".claude" / "CLAUDE.md"))
     row("global rules (~/.claude/CLAUDE.md)", global_rules, session.get("global_rules"))
-    desc = _descriptions("~/.claude/skills/*/SKILL.md") + _descriptions("~/.claude/agents/*.md") + _descriptions("~/.claude/commands/*.md")
+    # The cap is for what the engine installs; skills, agents and commands of your own are shown beside it.
+    desc, own_desc = description_shares()
     row("skill, agent, command descriptions", desc, session.get("descriptions"))
+    if own_desc:
+        lines.append("  %-4s %-36s %6d  not counted against the cap" % ("--", "your own skills, agents, commands", own_desc))
+    desc += own_desc
 
     root, why = project.locate(cwd)
     for folder in [project.canonical(cwd)] + list(project.canonical(cwd).parents):
@@ -291,7 +387,8 @@ def run(cwd):
         harness_total += ptok
         row("project files (%s)" % root.name, ptok, session.get("project_files"))
         state = generate._load(generate._state_path(root), {})
-        mode = state.get("mode", "full")
+        # A repo you do not trust is in local mode even when setup was skipped and recorded no mode.
+        mode = state.get("mode", "full") if project.enclosing_repo(root) is None or generate.is_trusted(root) else "local"
         target = generate._paths(root, mode)[0]
         text = safefs.read_text(root, target) or ""
         if generate.block_state(text, generate.BEGIN, generate.END) == "ok":
@@ -384,6 +481,17 @@ def run(cwd):
     if hooks_path is not None and hooks_path.returncode == 0 and hooks_path.stdout.strip():
         note = " (git core.hooksPath is %s, so git runs the hooks there and not the ones in each repo)" % hooks_path.stdout.strip()
     lines.append("  %-4s git template hooks%s" % ("ok" if not note else "--", note))
+    repo = project.enclosing_repo(root) if root is not None else None
+    if repo is not None and not project.is_excluded(repo, project.load_excludes(SHARED / "harness-exclude"), skip_file=False):
+        # Reported, not failed on: install.sh writes only the template, so a repo hooked by an
+        # earlier release keeps its old hooks until you update them; nothing changes them for you.
+        state, names = repo_hooks(repo)
+        if state == "stale":
+            lines.append("  WARN git hooks in %s are from an older release (%s); update them with:" % (repo, ", ".join(names)))
+            lines.append("       " + update_hooks_command(repo))
+        elif state == "none":
+            lines.append("  --   %s has none of the engine's git hooks (it predates the install); to add them:" % repo)
+            lines.append("       " + update_hooks_command(repo))
     zshrc = Path(os.environ.get("ZDOTDIR") or Path.home()) / ".zshrc"
     has_trigger = any("shell/harness.zsh" in line.split("#", 1)[0] for line in _read_home(zshrc).splitlines())
     lines.append("  %-4s zsh cd trigger%s" % ("ok" if has_trigger else "--", "" if has_trigger else " (not in %s; only Claude Code and git trigger setup)" % zshrc))

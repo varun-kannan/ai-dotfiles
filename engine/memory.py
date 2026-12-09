@@ -11,19 +11,24 @@ and no "@", which Claude Code would read as a file to import.
 from __future__ import annotations
 
 import glob
+import hashlib
 import json
 import os
 import re
 import stat
 import subprocess
+import time
 import unicodedata
 from pathlib import Path
 
-from . import BASE, gitsafe, safefs
+from . import BASE, DATA, gitsafe, safefs
 
 STORE = ".harness/memory"
 LEGACY_STORE = ".fieldbook"
 DOCTOR_TIMEOUT = 8
+# fieldbook doctor walks the whole project: seconds in a large one. Its result is reused while the
+# binary, HEAD and the store's files are unchanged, for at most this long.
+DOCTOR_CACHE_SECONDS = 3600
 # Optional rules targets, written only for tools installed on this machine. install.sh decides
 # from DETECT in agents/<agent>/agent.env; where that is empty (Gemini's file is installed
 # unconditionally) or the tool has no agent folder here, files the tool itself creates are
@@ -150,6 +155,47 @@ def doctor(binary, root, timeout=DOCTOR_TIMEOUT):
     return out
 
 
+def _doctor_key(binary, root):
+    """What a cached doctor result depends on, as a digest, or None when it cannot be read."""
+    rel = store(root)
+    head = gitsafe.run(root, "rev-parse", "-q", "--verify", "HEAD")
+    try:
+        st = os.stat(binary)
+    except OSError:
+        return None
+    files = sorted([sub, name, s.st_size, s.st_mtime_ns] for sub in ("", "bank", "logs/hot")
+                   for name, s in safefs.list_dir(root, root / rel / sub)) if rel else []
+    parts = [binary, st.st_size, st.st_mtime_ns, rel, head.stdout.strip() if head is not None else None, files]
+    return hashlib.sha256(json.dumps(parts).encode("utf-8")).hexdigest()
+
+
+def doctor_cached(binary, root, timeout=DOCTOR_TIMEOUT):
+    """doctor(), reused from the last run while nothing it depends on changed, for the session-start
+    summary. Results that say fieldbook could not answer are not kept."""
+    root = Path(root)
+    key = _doctor_key(binary, root) if binary else None
+    path = Path(DATA) / "fieldbook-doctor" / (hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:32] + ".json")
+    if key:
+        try:
+            cached = json.loads(path.read_text(encoding="utf-8"))
+            if cached.get("key") == key and 0 <= time.time() - cached.get("at", 0) < DOCTOR_CACHE_SECONDS:
+                result = cached["result"]
+                result["bank"] = [tuple(x) for x in result["bank"]]
+                return result
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+    result = doctor(binary, root, timeout)
+    if key and result["state"] in ("ok", "uninitialized"):
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".tmp%d" % os.getpid())
+            tmp.write_text(json.dumps({"key": key, "at": time.time(), "result": result}), encoding="utf-8")
+            os.replace(str(tmp), str(path))
+        except OSError:
+            pass
+    return result
+
+
 # --- reading the bank ---------------------------------------------------------------
 
 def clean(text, limit=200):
@@ -188,20 +234,48 @@ def section(text, heading):
     return [b for b in (clean(x, 160) for x in bullets(rest[:nxt.start()] if nxt else rest)) if b]
 
 
+DECISION_MARK = re.compile(r"(?i)\bADR-?\d+|\d{4}-\d{2}-\d{2}")
+RETIRED = re.compile(r"(?i)status:?\**[ \t]*(?:superseded|no longer fits)")
+
+
 def decisions(text, limit=5):
-    """Titles of the newest decisions, newest first. ADR headings ("### ADR-007: ...") when there are
-    any, skipping superseded ones; else dated bullet lines, as in .harness/decisions.md."""
-    text = _unblocked(text)
-    heads = list(re.finditer(r"(?m)^###[ \t]+(\S.*)$", text))
-    titles = []
-    for i, m in enumerate(heads):
-        body = text[m.end():heads[i + 1].start() if i + 1 < len(heads) else len(text)]
-        if re.search(r"(?i)status:?\**[ \t]*superseded", body[:400]):
-            continue
-        titles.append(m.group(1))
-    if not titles:
-        titles = [b for b in bullets(text) if re.match(r"\d{4}-\d{2}-\d{2}", b)]
+    """Titles of the newest decisions, newest first. Three forms are read: fieldbook's ADR records
+    ("### ADR-007: ..."), the architect's entries ("## 2026-12-01: ..." with a Status line), and the
+    dated lines of .harness/decisions.md, with or without a bullet. Records whose status says
+    superseded or "no longer fits" are skipped. A plain "###" heading counts too, unless it sits
+    inside a dated "##" entry, where it is part of that entry."""
+    titles, entry = [], None
+
+    def close():
+        if entry and not RETIRED.search("\n".join(entry[1])[:400]):
+            titles.append(entry[0])
+
+    for line in _unblocked(text).splitlines():
+        m = re.match(r"(#{1,3})[ \t]+(\S.*)$", line)
+        if m:
+            level, marked = len(m.group(1)), bool(DECISION_MARK.search(m.group(2)))
+            if level == 3 and not marked and entry and entry[2] == 2:
+                entry[1].append(line)
+                continue
+            close()
+            entry = [m.group(2), [], level] if marked or level == 3 else None
+        elif entry is not None:
+            entry[1].append(line)
+        else:
+            dated = re.match(r"[ \t]*(?:[-*][ \t]+)?(\d{4}-\d{2}-\d{2}\b.*)$", line)
+            if dated:
+                titles.append(dated.group(1))
+    close()
     return [t for t in (clean(x, 120) for x in reversed(titles)) if t][:limit]
+
+
+def decision_record(root, rel):
+    """Text of the decisions file: the bank's 04-decisions.md, or .harness/decisions.md before
+    there is a bank."""
+    root = Path(root)
+    if rel:
+        return read(root, rel, "04-decisions.md")
+    return safefs.read_text(root, root / ".harness" / "decisions.md") or ""
 
 
 PITFALL_FILE = re.compile(r"(?i)error|pitfall|gotcha")

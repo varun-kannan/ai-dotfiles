@@ -131,20 +131,18 @@ def status(root, why):
         print("engine    switched off (~/.ai-rules/harness.off or AI_HARNESS_OFF=1)")
 
 
-def _hooks(root):
-    repo = project.enclosing_repo(root)
-    names = ("pre-commit", "commit-msg", "pre-applypatch", "applypatch-msg", "post-checkout", "post-merge")
-    return bool(repo) and all(os.access(repo / ".git" / "hooks" / name, os.X_OK) for name in names)
-
-
-def _all_line(root):
+def _all_line(root, want):
+    """Print one status --all line; True when the repo's git hooks are from an older release."""
     excluded = project.is_excluded(root, project.load_excludes(engine.SHARED / "harness-exclude"))
     state = generate._load_state(root)
     repo = project.enclosing_repo(root)
     mode = "full" if repo is None or generate.is_trusted(root) else "local"
     label = "removed" if state.get("removed") else "set-up" if state.get("setup") else "not-set-up"
+    hooks = doctor.repo_hooks(repo, want)[0] if repo is not None else "none"
     print("%s\tmode=%s\tstate=%s\texcluded=%s\thooks=%s" %
-          (root, mode, label, "yes" if excluded else "no", "yes" if _hooks(root) else "no"))
+          (root, mode, label, "yes" if excluded else "no",
+           {"current": "yes", "none": "no"}.get(hooks, hooks)))
+    return hooks == "stale" and not excluded
 
 
 def _report(r, root):
@@ -289,8 +287,17 @@ def main(argv):
             if scan_root.is_dir():
                 roots.extend(root for root in project.discover(scan_root) if root not in roots)
         if cmd == "status":
-            for found in roots:
-                _all_line(found)
+            if not roots:
+                print("no projects found under %s; name a folder: harness status --all DIR"
+                      % ", ".join(str(t) for t in targets))
+                return 0
+            want = doctor.release_hooks()
+            stale = [found for found in sorted(roots) if _all_line(found, want)]
+            for scan_root in targets:
+                top = project.canonical(scan_root) if scan_root.is_dir() else scan_root
+                if any(top == found or top in found.parents for found in stale):
+                    print("hooks=stale: git hooks from an older release; update them with: %s"
+                          % doctor.update_hooks_command(scan_root))
             return 0
         failed = False
         patterns = project.load_excludes(engine.SHARED / "harness-exclude")
@@ -337,7 +344,10 @@ def main(argv):
         if _blocked(root):
             print("  not set up now: %s" % _blocked(root))
             return 0
-        return _report(generate.setup(root, "manual"), root)
+        # The change is recorded; a setup that is skipped or busy now is said, not a failure.
+        result = generate.setup(root, "manual")
+        _report(result, root)
+        return 1 if result["action"] in ("unsafe", "damaged", "error") else 0
 
     # init
     why_not = _blocked(root, init=True)

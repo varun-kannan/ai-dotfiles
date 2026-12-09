@@ -489,6 +489,12 @@ sibling folders are checked. A path containing `..` gets no exemption.
   init or clone from now on; `--existing-repos DIR` adds them to repos up to four
   levels below DIR, skipping any that set `core.hooksPath` (husky and similar) or
   whose hooks folder is a symlink.
+- **An upgrade does not touch repos you already hooked.** Re-running `./install.sh`
+  replaces only the template, so a repo hooked by an earlier release keeps that
+  release's hooks, and with them that release's pre-commit checks. The installer says
+  so when the hooks changed; `harness doctor` in such a repo prints a WARN line with the
+  command, and `harness status --all DIR` shows `hooks=stale`. Update them with
+  `./install.sh --existing-repos DIR`. Nothing updates them for you.
 - The review gate does not follow `--pathspec-from-file`, a commit started from a script file,
   or an alias that runs commit through another alias. Each git call it makes has a 10 second
   limit; past that it lets the commit run unless open critical or high findings are on record.
@@ -519,6 +525,38 @@ artifacts, which are a different thing.
 - Re-run `./install.sh` after any edit, and after installing a new agent.
 - Re-verify volatile claims. Watermark coverage is per model version and goes
   stale on its own.
+
+## Uninstall
+
+There is no uninstall script. Undo the install in this order:
+
+1. In each project the engine set up, run `~/.ai-rules/bin/harness remove`. It deletes
+   the engine's blocks in `AGENTS.md` or `.harness/AGENTS.md`, its import block in
+   `CLAUDE.md` or `CLAUDE.local.md`, `.harness/context.md`, `.harness/README.md`, the
+   changelog, the generated area rules in `.claude/rules/`, the `project-*` skills in
+   `.claude/skills/`, the `.harness/.gitignore` it wrote, the `.harness/index/` cache and
+   the area rule and skill lines in `info/exclude`, and lists each one. It keeps your decisions,
+   `.harness/config.json` and the fieldbook store, and writes `.harness-skip`, which you
+   can delete once the engine is gone.
+2. Git: in each repo, delete the hooks in `.git/hooks/` whose second line is
+   `# ai-dotfiles hook: <name>`, and rename any `<hook>.local` back to `<hook>`. Then
+   `git config --global --unset init.templateDir` if it points at `~/.git-templates`,
+   and delete `~/.git-templates`.
+3. zsh: delete the lines from `# BEGIN ai-dotfiles:harness` to `# END ai-dotfiles:harness`
+   in `~/.zshrc` (or `$ZDOTDIR/.zshrc`).
+4. Claude Code: in `~/.claude/settings.json`, delete the hook entries whose command runs
+   a script in `~/.claude/hooks/` named in the table above, and the
+   `Read(~/.claude/skills/**)` permission. Delete those six scripts, the ten subagents
+   in `~/.claude/agents/`, the 15 commands in `~/.claude/commands/` and the skills this
+   repo ships (the folder names under `skills/`) from `~/.claude/skills/`.
+   `~/.claude/CLAUDE.md` is generated; a `CLAUDE.md.bak-<time>` beside it is the copy
+   of yours it replaced.
+5. Other tools: `~/.codex/AGENTS.md` and `~/.codex/skills/`, `~/.gemini/GEMINI.md` and
+   `~/.gemini/skills/`, `~/.config/opencode/AGENTS.md`, `~/.chatgpt/` and the shipped
+   skills in `~/.hermes/skills/`. Each rules file has a `.bak-<time>` copy when it
+   replaced one you had edited.
+6. Delete `~/.ai-rules` last (or `$AI_RULES_HOME`). Copy out `harness-exclude`,
+   `trusted` and `trusted-owners` first if you want to keep them.
 
 ## Harness layer: agents, commands, config, bootstrap
 

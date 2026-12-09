@@ -257,7 +257,8 @@ def build_readme(mode, rules):
              "| `CHANGELOG.md` | what the engine set up or changed, one line each | the engine |",
              "| `decisions.md` | decisions recorded before fieldbook was set up | you and agents |",
              "| `config.json` | per-project overrides, when present | you |",
-             "| `reviews/` | security review stamps for one staged diff each; kept out of git by `.gitignore` | review agents |"]
+             "| `reviews/` | security review stamps for one staged diff each; kept out of git by `.gitignore` | review agents |",
+             "| `qc/`, `security/` | the QC and security reports behind a stamp; kept out of git by `.gitignore` | review agents |"]
     if mode == "local":
         lines.append("| `AGENTS.md` | the generated rules block, loaded through `CLAUDE.local.md` | the engine |")
         lines += ["", "This repository is not on your trust list, so everything here is untracked and listed in "
@@ -320,13 +321,17 @@ def session_summary(root, own, git_trusted, previous, fb):
     repo = project.enclosing_repo(root)
     snap = {}
     if repo is not None:
-        branch = _git(root, "rev-parse", "--abbrev-ref", "HEAD") or ""
-        snap["branch"] = branch if SAFE_BRANCH.match(branch) else "(a branch with an unusual name)"
+        # symbolic-ref names a branch with no commit yet too; it fails only on a detached HEAD.
+        branch = _git(root, "symbolic-ref", "-q", "--short", "HEAD")
         snap["head"] = _git(root, "rev-parse", "-q", "--verify", "HEAD") or ""
+        if branch is None:
+            snap["branch"] = None
+        else:
+            snap["branch"] = branch if SAFE_BRANCH.match(branch) else "(a branch with an unusual name)"
         if git_trusted:
             snap["dirty"] = _dirty(root)
     snap["task"] = memory.last_task_title(root, rel)
-    snap["decisions"] = memory.decisions(memory.read(root, rel, "04-decisions.md"), limit=50) if rel else []
+    snap["decisions"] = memory.decisions(memory.decision_record(root, rel), limit=50) if own else []
     snap["deps"] = dependencies(root)
     if fb and fb.get("state") == "ok":
         snap["stale"], snap["unfilled"] = fb["stale"], fb["unfilled"]
@@ -336,7 +341,10 @@ def session_summary(root, own, git_trusted, previous, fb):
     previous = previous if isinstance(previous, dict) else {}
     lines = []
     if repo is not None:
-        state = "Branch %s" % snap["branch"]
+        if snap["branch"] is None:
+            state = "Detached HEAD at %s" % (snap["head"][:7] or "an unknown commit")
+        else:
+            state = "Branch %s%s" % (snap["branch"], "" if snap["head"] else " (no commits yet)")
         if snap.get("dirty") is not None:
             state += ", %d uncommitted file%s" % (snap["dirty"], "" if snap["dirty"] == 1 else "s")
         lines.append(state + ".")
@@ -411,7 +419,7 @@ def subagent_brief(root, agent, own, recent):
         stage, purpose, _ = memory.profile(root)
         if stage or purpose:
             parts.append("Profile: %s." % "; ".join(x for x in ("stage " + stage if stage else "", purpose) if x))
-        titles = memory.decisions(memory.read(root, rel, "04-decisions.md")) if rel else []
+        titles = memory.decisions(memory.decision_record(root, rel))
         if titles:
             parts.append("Recent decisions: %s." % "; ".join(titles))
     elif rel and name == "security-reviewer":
