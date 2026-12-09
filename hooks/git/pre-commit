@@ -10,7 +10,17 @@ IFS="$_ifs"; PATH="${_p:-/usr/bin:/bin}"; export PATH
 # neither does this when pre-applypatch calls it.
 if [ -x "$0.local" ] && [ "${AI_HYGIENE_AM:-0}" != "1" ]; then "$0.local" "$@" || exit $?; fi
 H="${AI_RULES_HOME:-$HOME/.ai-rules}/bin/harness"
-[ -x "$H" ] && "$H" excluded --cwd "$PWD" >/dev/null 2>&1 && exit 0
+# A repo in ~/.ai-rules/harness-exclude gets nothing at all (exit 0). A .harness-skip that is
+# yours (untracked, or in a repo you trust) turns the engine's part off, and the secret scan still
+# runs (exit 4). A .harness-skip that came with someone else's repository changes nothing.
+engine_skip=0
+if [ -x "$H" ]; then
+  "$H" excluded --gate --cwd "$PWD" >/dev/null 2>&1
+  case $? in
+    0) exit 0 ;;
+    4) engine_skip=1 ;;
+  esac
+fi
 # pre-commit - universal output-hygiene gate.
 #
 # This is the only layer that catches every AI tool. Claude Code, Codex, Cursor,
@@ -19,7 +29,8 @@ H="${AI_RULES_HOME:-$HOME/.ai-rules}/bin/harness"
 #
 # Blocks the commit on hard hygiene violations, secrets and unresolved conflict markers in
 # the staged content, and on open high or critical findings in the security review stamp
-# for these changes (bin/commit-gate). Reports imports that no manifest declares.
+# for these changes, or in the newest stamp on files still staged (bin/commit-gate). Reports
+# imports that no manifest declares. With your own .harness-skip only the secret scan runs.
 #
 # Bypass:  AI_HYGIENE_SKIP=1 git commit ...   or   git commit --no-verify
 
@@ -92,12 +103,11 @@ if [ ${#moved[@]} -gt 0 ]; then
   done < <(printf '%s\0' "${moved[@]}" | "$HYGIENE" --classify-moves 2>/dev/null)
 fi
 
-[ ${#staged[@]} -eq 0 ] && exit 0
-
-# The security review stamp for exactly these staged changes. Read once; reported at the end.
+# The security review stamp for these staged changes. Read once, before anything can end the
+# hook early: a commit that only deletes or moves files is judged like any other.
 top="$(git rev-parse --show-toplevel 2>/dev/null)" || top="$PWD"
 review_out=""
-[ -x "$GATE" ] && review_out="$("$GATE" --review --root "$top" 2>/dev/null)"
+[ -x "$GATE" ] && [ "$engine_skip" = 0 ] && review_out="$("$GATE" --review --root "$top" 2>/dev/null)"
 review_hard="$(printf '%s\n' "$review_out" | grep '^HARD ' || true)"
 review_warn="$(printf '%s\n' "$review_out" | grep '^warn ' || true)"
 review_gate() {  # say what the review stamp holds; with "exit", block on an open high or critical finding
@@ -117,6 +127,12 @@ review_gate() {  # say what the review stamp holds; with "exit", block on an ope
   return 0
 }
 
+# Nothing left to scan (deletions and plain moves only): the review still decides.
+if [ ${#staged[@]} -eq 0 ]; then
+  review_gate exit
+  exit 0
+fi
+
 # Scan what is being committed, not what is on disk: each staged blob is copied byte for byte
 # into a temporary folder and scanned there. Nothing is converted on the way (no
 # working-tree-encoding, no filters), so the bytes scanned are the bytes committed.
@@ -125,9 +141,11 @@ review_gate() {  # say what the review stamp holds; with "exit", block on an ope
 scan_failed() {
   if [ "${AI_HYGIENE_STRICT:-0}" = "1" ]; then
     echo "pre-commit: $1, and AI_HYGIENE_STRICT=1: commit blocked" >&2
+    review_gate
     exit 1
   fi
   echo "pre-commit: $1; hygiene check skipped" >&2
+  review_gate exit
   exit 0
 }
 command -v python3 >/dev/null 2>&1 || scan_failed "python3 was not found"
@@ -229,14 +247,20 @@ fi
 # A deadline for each batch of 200 files: a file not finished by then is reported as not
 # checked, which blocks, rather than holding the commit for minutes. The temporary folder
 # names (0/, 1/, ...) are taken out of what is shown.
+# With your own .harness-skip the hygiene scan is off; the secret scan below is not.
 all=""
-[ ${#scan[@]} -gt 0 ] && all="$(cd "$tmp" && printf '%s\0' "${scan[@]}" | xargs -0 -n 200 "$HYGIENE" --security --deadline 60 -- 2>/dev/null \
-  | sed -E 's#^(HARD|warn)( +)[0-9]+/#\1\2#')"
-status=$?          # pipefail is on: the scanner's exit, not sed's
+status=0
+if [ "$engine_skip" = 0 ] && [ ${#scan[@]} -gt 0 ]; then
+  all="$(cd "$tmp" && printf '%s\0' "${scan[@]}" | xargs -0 -n 200 "$HYGIENE" --security --deadline 60 -- 2>/dev/null \
+    | sed -E 's#^(HARD|warn)( +)[0-9]+/#\1\2#')"
+  status=$?          # pipefail is on: the scanner's exit, not sed's
+fi
 # Secrets and conflict markers, in the same copies. Secrets always block; a project may turn
 # conflict markers into a warning in .harness/config.json.
+gate_args=(--root "$top")
+[ "$engine_skip" = 1 ] && gate_args+=(--secrets-only)
 gate=""
-[ -x "$GATE" ] && [ ${#scan[@]} -gt 0 ] && gate="$(cd "$tmp" && printf '%s\0' "${scan[@]}" | xargs -0 -n 200 "$GATE" --root "$top" -- 2>/dev/null \
+[ -x "$GATE" ] && [ ${#scan[@]} -gt 0 ] && gate="$(cd "$tmp" && printf '%s\0' "${scan[@]}" | xargs -0 -n 200 "$GATE" "${gate_args[@]}" -- 2>/dev/null \
   | sed -E 's#^(HARD|warn)( +)[0-9]+/#\1\2#')"
 report="$(printf '%s%s\n' "$notchecked" "$all" | grep '^HARD ' || true)"
 warnings="$(printf '%s\n' "$all" | grep '^warn ' | head -n 20 || true)"
@@ -284,7 +308,7 @@ if [ -n "$gate_report" ]; then
     echo
     echo "  secret     remove it from the file and the index; rotate it if it was ever pushed or shared."
     echo "             Secrets cannot be opted out per file or in .harness/config.json."
-    echo "  conflict   finish the merge: keep the right side and delete the marker lines."
+    echo "  conflict   resolve the conflict (choose or combine the two sides) and delete the marker lines."
     echo
   } >&2
 fi
@@ -324,6 +348,7 @@ review_gate exit
 # Advisory: unresolved imports. Never blocks. It reads the working tree, where the
 # manifests are, so it can differ slightly from what is staged.
 worktree=()
+[ "$engine_skip" = 1 ] && exit 0
 for f in "${staged[@]}"; do
   [ -f "$f" ] && [ ! -L "$f" ] && worktree+=("$f")
 done

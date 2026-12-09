@@ -894,13 +894,18 @@ def _write_generated(root, rel, mark, text, state, notes):
     return True
 
 
-REVIEWS_IGNORE = "# ai-dotfiles: a review stamp matches one staged diff; staging it would change that diff.\nreviews/\n"
+IGNORED_FOLDERS = ("reviews", "qc", "security")
+REVIEWS_IGNORE = ("# ai-dotfiles: review stamps and reports match one staged diff; staging them would change that diff.\n"
+                  + "".join(f + "/\n" for f in IGNORED_FOLDERS))
+# What earlier versions wrote; brought up to date, and removed like the current text.
+OLD_REVIEWS_IGNORE = ("# ai-dotfiles: a review stamp matches one staged diff; staging it would change that diff.\nreviews/\n",)
 
 
 def _keep_reviews_untracked(root, state, notes):
-    """Make sure .harness/reviews/ can never be staged. The commit gate finds a stamp by the hash of
-    the whole staged diff, so a stamp that `git add -A` picked up would change the hash and never
-    match again. A .gitignore of yours is kept and only gains the line."""
+    """Make sure .harness/reviews/, qc/ and security/ can never be staged. The commit gate finds a
+    stamp by the hash of the whole staged diff, so a stamp or a review report that `git add -A`
+    picked up would change the hash and the stamp would never match again. A .gitignore of yours
+    is kept and only gains the missing lines."""
     rel = ".harness/.gitignore"
     old = safefs.read_text(root, root / rel)
     if old is None and safefs.exists(root, root / rel):
@@ -909,9 +914,15 @@ def _keep_reviews_untracked(root, state, notes):
             state["kept_" + rel] = True
         return
     state.pop("kept_" + rel, None)
-    if old is not None and re.search(r"(?m)^/?reviews/?\s*$", old):
+    if old is None or old in OLD_REVIEWS_IGNORE:
+        text = REVIEWS_IGNORE
+    else:
+        missing = [f for f in IGNORED_FOLDERS if not re.search(r"(?m)^/?%s/?\s*$" % f, old)]
+        if not missing:
+            return
+        text = old + ("" if old.endswith("\n") or not old else "\n") + "".join(f + "/\n" for f in missing)
+    if text == old:
         return
-    text = REVIEWS_IGNORE if old is None else old + ("" if old.endswith("\n") or not old else "\n") + "reviews/\n"
     try:
         safefs.write_text(root, root / rel, text)
     except (safefs.Unsafe, OSError):
@@ -995,7 +1006,7 @@ def _drop_generated(root, keep_tracked):
             safefs.remove(root, root / rel)
         except (safefs.Unsafe, OSError):
             pass
-    if safefs.read_text(root, root / ".harness" / ".gitignore") == REVIEWS_IGNORE and not (
+    if safefs.read_text(root, root / ".harness" / ".gitignore") in (REVIEWS_IGNORE,) + OLD_REVIEWS_IGNORE and not (
             keep_tracked and _repo(root) is not None and _tracked_any(root, ".harness/.gitignore")):
         try:
             safefs.remove(root, root / ".harness" / ".gitignore")
@@ -1036,15 +1047,20 @@ def _context_ok(root, mode):
 def owns_memory(root, state=None):
     """True when the project's memory bank and profile are the user's own, by the rule setup uses:
     a trusted repo or a folder born here, or in local mode a bank in .harness/memory/ that
-    appeared after the engine's first setup. fieldbook never runs in local mode, so a .fieldbook/
-    there is the repository's own."""
+    appeared after the engine's first setup and that git does not track. fieldbook never runs in
+    local mode, so a .fieldbook/ there is the repository's own, and so is a bank or profile that
+    git tracks: it arrived with a pull, not from this machine."""
     state = _load_state(Path(root)) if state is None else state
     if _repo(root) is None:
         return bool(state.get("seen_empty"))
     if is_trusted(root):
         return True
     return state.get("mode") == "local" and bool(state.get("setup")) and not state.get("shipped_memory") \
-        and not _repo_bank(root)
+        and not _repo_bank(root) and not _tracked_memory(root)
+
+
+def _tracked_memory(root):
+    return _tracked_any(root, ".harness/memory") or _tracked_any(root, ".harness/profile.md")
 
 
 def _repo_bank(root):
@@ -1460,7 +1476,7 @@ def _setup(root, trigger, force):
                 and any(safefs.exists(root, root / ".harness" / n) for n in ("memory", "profile.md")):
             state["shipped_memory"] = True
         own = bool(git or state.get("seen_empty")) if mode == "full" else \
-            not state.get("shipped_memory") and not _repo_bank(root)
+            not state.get("shipped_memory") and not _repo_bank(root) and not _tracked_memory(root)
         store_rel = memory.store(root) if own else None
         areas = context.detect_areas(root, store_rel)
         rules = _write_area_rules(root, mode, context.build_area_rules(root, store_rel, areas, commands), state, notes)

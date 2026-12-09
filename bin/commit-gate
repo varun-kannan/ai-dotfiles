@@ -2,25 +2,32 @@
 """commit-gate - the pre-commit checks that block on more than hygiene.
 
 Usage:
-    commit-gate [--root DIR] -- FILE [FILE ...]   scan files for secrets and merge conflict markers
+    commit-gate [--root DIR] [--secrets-only] -- FILE [FILE ...]
+                                                  scan files for secrets and merge conflict markers
+                                                  (--secrets-only: secrets alone)
     commit-gate --review [--root DIR]             read the security review stamp for the staged changes
     commit-gate --self-test                       run built-in tests
 
 Blocking policy (what blocks a commit; everything else warns):
   secrets          private keys, cloud and provider tokens, credentials in URLs, and env files
                    that give a secret-named key a value. Never downgraded, never opted out of
-                   per file. The value is never printed, only its kind and place.
+                   per file. The value is never printed, only its kind and place. Every byte of a
+                   file up to 20 MB is scanned, binary or not; a bigger file gets a warning.
   conflict         unresolved merge conflict markers (<<<<<<<, =======, >>>>>>> in order).
                    A file with  hygiene:ignore-file  in its first 30 lines is not checked.
   security-review  a stamp at .harness/reviews/<fingerprint>.json that lists open findings of
                    high or critical severity. The fingerprint is the sha256 of
-                   `git diff --cached --binary --no-color --no-ext-diff`. With no stamp the
+                   `git diff --cached --binary --no-color --no-ext-diff --no-textconv`. Without a
+                   valid stamp for exactly these changes, the newest stamp's open high or critical
+                   findings still block while their files are staged. With no stamp at all the
                    commit goes on and one line says the review was not run.
 
 .harness/config.json at DIR (the repository's top folder by default) may set
 {"commit_gate": {"conflict": "warn", "security_review": "warn"}}. A "secrets" entry is
-ignored. A config.json that git tracks in a repository not on your trust list is ignored too:
-someone else's repository does not get to switch your checks off.
+ignored. Someone else's repository does not get to switch your checks off: a config.json that
+git tracks in a repository not on your trust list is ignored, "security_review": "warn" counts
+only in a repository you trust, and a .harness that is a symlink or a submodule (gitlink) is
+not read at all.
 
 Output: one line per finding, "HARD  path:line:col  rule  message" or "warn  ...", the
 format content-hygiene prints. Exit: 0 nothing blocks, 1 something blocks, 2 usage error.
@@ -32,6 +39,7 @@ import sys
 # repository with a file named like a standard module.
 if not sys.flags.isolated and __name__ == "__main__":
     os.execv(sys.executable, [sys.executable, "-I", os.path.abspath(__file__)] + sys.argv[1:])
+import bisect
 import hashlib
 import json
 import re
@@ -39,7 +47,13 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-MAX_BYTES = 2_000_000
+MAX_BYTES = 20_000_000
+# Secret patterns run over overlapping windows, never a whole long line at once: a pattern's
+# cost grows with the run of text it is tried against, and minified or generated files can be
+# one line of megabytes. The overlap is longer than any match, so a secret across a window
+# edge is whole in the next window.
+WINDOW = 20_000
+OVERLAP = 2_000
 MARKER = "hygiene:ignore-file"
 SECRETS = (
     ("private key", re.compile(r"-----BEGIN (?:RSA |DSA |EC |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----")),
@@ -75,26 +89,44 @@ def _placeholder(value):
             or len(set(v)) <= 2 or v.lower().startswith(("change", "todo", "replace")))
 
 
-def scan_text(name, text, ignore_marker):
+def _secret_hits(text):
+    """[(offset, kind)] for the secrets in text, each found once."""
+    seen, out = set(), []
+    step = WINDOW - OVERLAP
+    for start in range(0, max(len(text), 1), step):
+        window = text[start:start + WINDOW]
+        for kind, pattern in SECRETS:
+            for m in pattern.finditer(window):
+                if not SAMPLE.search(m.group(0)) and (start + m.start(), kind) not in seen:
+                    seen.add((start + m.start(), kind))
+                    out.append((start + m.start(), kind))
+        for m in URL_CREDS.finditer(window):
+            if not _placeholder(m.group(2)) and not LOCAL_HOSTS.match(m.group(3)):
+                key = (start + m.start(), "credentials in a URL")
+                if key not in seen:
+                    seen.add(key)
+                    out.append(key)
+        if start + WINDOW >= len(text):
+            break
+    return sorted(out)
+
+
+def scan_text(name, text, ignore_marker, secrets_only=False):
     """[(level, line, col, rule, message)] for one file's text."""
     out = []
     lines = text.split("\n")
-    for n, line in enumerate(lines, 1):
-        if len(line) > 20000:
-            line = line[:20000]
-        for kind, pattern in SECRETS:
-            for m in pattern.finditer(line):
-                if not SAMPLE.search(m.group(0)):
-                    out.append(("HARD", n, m.start() + 1, "secret", "%s; the value is not shown" % kind))
-        for m in URL_CREDS.finditer(line):
-            if not _placeholder(m.group(2)) and not LOCAL_HOSTS.match(m.group(3)):
-                out.append(("HARD", n, m.start() + 1, "secret", "credentials in a URL; the value is not shown"))
+    starts = [0]
+    for line in lines[:-1]:
+        starts.append(starts[-1] + len(line) + 1)
+    for offset, kind in _secret_hits(text):
+        n = bisect.bisect_right(starts, offset)
+        out.append(("HARD", n, offset - starts[n - 1] + 1, "secret", "%s; the value is not shown" % kind))
     if ENV_NAME.search(name) and not ENV_SAMPLE.search(name):
         for n, line in enumerate(lines, 1):
-            m = ENV_LINE.match(line)
+            m = ENV_LINE.match(line[:WINDOW])
             if m and not line.lstrip().startswith("#") and SECRET_KEY.search(m.group(1)) and not _placeholder(m.group(2)):
                 out.append(("HARD", n, 1, "secret", "env file gives %s a value; the value is not shown" % m.group(1)))
-    if not ignore_marker:
+    if not ignore_marker and not secrets_only:
         start = None
         middle = False
         for n, line in enumerate(lines, 1):
@@ -113,17 +145,19 @@ def scan_text(name, text, ignore_marker):
     return unique
 
 
-def scan_file(path):
+def scan_file(path, secrets_only=False):
+    """scan_text for a file. Binary files are scanned too: a key pasted into one is still a key."""
     try:
         with open(path, "rb") as fh:
-            data = fh.read(MAX_BYTES)
+            data = fh.read(MAX_BYTES + 1)
     except OSError:
         return []
-    if b"\0" in data[:8192]:
-        return []
-    text = data.decode("utf-8", "replace")
+    text = data[:MAX_BYTES].decode("utf-8", "replace")
     head = "\n".join(text.split("\n", 30)[:30])
-    return scan_text(path, text, MARKER in head)
+    found = scan_text(path, text, MARKER in head, secrets_only)
+    if len(data) > MAX_BYTES:
+        found.append(("warn", 1, 1, "scan-limit", "only the first %d MB were scanned for secrets" % (MAX_BYTES // 1_000_000)))
+    return found
 
 
 # --- configuration ---------------------------------------------------------------------
@@ -139,43 +173,60 @@ def _git(root, *args, binary=False):
     return r.stdout if binary else r.stdout.decode("utf-8", "replace")
 
 
-def _stamp_verdict():
-    """engine.review.stamp_verdict when the installed engine has it, else None."""
+def _engine(name):
+    """An engine module from the install this script belongs to, or None."""
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
     try:
-        from engine import review as shared
+        return __import__("engine." + name, fromlist=[name])
     except Exception:
         return None
-    return getattr(shared, "stamp_verdict", None)
 
 
 def _trusted(root):
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+    generate = _engine("generate")
     try:
-        from engine import generate
-        return generate.is_trusted(Path(root))
+        return bool(generate) and generate.is_trusted(Path(root))
     except Exception:
         return False
+
+
+def _read_config(root):
+    """Text of .harness/config.json, or None when it is missing, unsafe or someone else's folder:
+    a symlink anywhere on the way (through safefs) or a .harness that git records as a submodule."""
+    path = Path(root) / ".harness" / "config.json"
+    listed = _git(root, "ls-files", "-s", "--", ".harness")
+    if listed and any(l.startswith("160000 ") and l.endswith("\t.harness") for l in listed.splitlines()):
+        return None
+    safefs = _engine("safefs")
+    if safefs is not None:
+        return safefs.read_text(Path(root), path)
+    try:
+        if Path(root, ".harness").is_symlink() or path.is_symlink() or not path.is_file():
+            return None
+        return path.read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return None
 
 
 def load_config(root):
     """{rule: "block" | "warn"} for the rules a project may downgrade."""
     levels = {"conflict": "block", "security_review": "block"}
-    path = Path(root) / ".harness" / "config.json"
+    text = _read_config(root)
+    if text is None:
+        return levels
     try:
-        if not path.is_file() or path.is_symlink():
-            return levels
-        cfg = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        cfg = json.loads(text)
+    except (ValueError, RecursionError):
         return levels
     gate = cfg.get("commit_gate") if isinstance(cfg, dict) else None
     if not isinstance(gate, dict):
         return levels
+    trusted = _trusted(root)
     tracked = _git(root, "ls-files", "--", ".harness/config.json")
-    if tracked and tracked.strip() and not _trusted(root):
+    if tracked and tracked.strip() and not trusted:
         return levels
     for rule in levels:
-        if gate.get(rule) in ("block", "warn"):
+        if gate.get(rule) in ("block", "warn") and (rule != "security_review" or trusted):
             levels[rule] = gate[rule]
     return levels
 
@@ -187,7 +238,7 @@ def _level(rule, levels):
 # --- review stamp ------------------------------------------------------------------------
 
 def fingerprint(root):
-    diff = _git(root, "diff", "--cached", "--binary", "--no-color", "--no-ext-diff", binary=True)
+    diff = _git(root, "diff", "--cached", "--binary", "--no-color", "--no-ext-diff", "--no-textconv", binary=True)
     return hashlib.sha256(diff).hexdigest() if diff is not None else None
 
 
@@ -202,14 +253,23 @@ def review(root, levels, use_shared=True):
     The stamp format is the shared one ({"version", "fingerprint", "qc": {...}, "security":
     {"status", "report", "findings": [...]}}). Open critical or high findings in any part block;
     a part whose status is skipped may have no findings at all. When the engine ships
-    engine/review.py, its stamp_verdict(root) -> (block, messages) is the reader instead, so
-    the gate and the review agents can never disagree on what a stamp says."""
+    engine/review.py, it is the reader instead (stamp_lines, or stamp_verdict in an older
+    engine), so the gate and the review agents can never disagree on what a stamp says. Only the
+    lines that explain a block are HARD; lower-severity findings and QC notes stay warnings."""
     if not (Path(root) / ".harness").is_dir():
         return []                         # no engine setup here, so no review tooling either
-    shared = _stamp_verdict() if use_shared else None
-    if shared is not None:
+    shared = _engine("review") if use_shared else None
+    if shared is not None and hasattr(shared, "stamp_lines"):
         try:
-            block, messages = shared(Path(root))
+            block, lines = shared.stamp_lines(Path(root))
+        except Exception:
+            block, lines = False, [(False, "review stamp could not be read, so the security review counts as not run")]
+        hard = _level("security_review", levels)
+        return [(hard if block and blocks else "warn", ".harness/reviews", 0, "security-review", _plain(m))
+                for blocks, m in lines or []]
+    if shared is not None and hasattr(shared, "stamp_verdict"):
+        try:
+            block, messages = shared.stamp_verdict(Path(root))
         except Exception:
             block, messages = False, ["review stamp could not be read, so the security review counts as not run"]
         level = _level("security_review", levels) if block else "warn"
@@ -316,7 +376,7 @@ def main(argv):
     if argv[:1] in (["-h"], ["--help"]):
         print(__doc__.strip())
         return 0
-    root, review_mode, files = None, False, []
+    root, review_mode, secrets_only, files = None, False, False, []
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -326,6 +386,8 @@ def main(argv):
             continue
         if a == "--review":
             review_mode = True
+        elif a == "--secrets-only":
+            secrets_only = True
         elif a == "--":
             files = argv[i + 1:]
             break
@@ -343,8 +405,8 @@ def main(argv):
     if review_mode:
         found = [(level, path, line, 1, rule, message) for level, path, line, rule, message in review(root, levels)]
     for path in files:
-        for _, line, col, rule, message in scan_file(path):
-            found.append((_level(rule, levels), path, line, col, rule, message))
+        for level, line, col, rule, message in scan_file(path, secrets_only):
+            found.append((level if level == "warn" else _level(rule, levels), path, line, col, rule, message))
     for level, path, line, col, rule, message in found:
         where = "%s:%d:%d" % (path, line, col) if line else path
         print("%s  %s  %s  %s" % (level, where, rule, message))

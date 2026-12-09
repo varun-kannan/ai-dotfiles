@@ -205,6 +205,9 @@ def decisions(text, limit=5):
 
 
 PITFALL_FILE = re.compile(r"(?i)error|pitfall|gotcha")
+# Bank file names reach context.md and the Stop and PreCompact notes as they are, so only plain
+# ones count: anything else could carry a line break or an instruction into Claude's context.
+PLAIN_FILE = re.compile(r"\A[A-Za-z0-9._-]{1,77}\.md\Z")
 
 
 def pitfall_files(root, rel):
@@ -215,7 +218,7 @@ def pitfall_files(root, rel):
         return []
     root = Path(root)
     return sorted(n for n, st in safefs.list_dir(root, root / rel / "bank")
-                  if n.endswith(".md") and PITFALL_FILE.search(n) and stat.S_ISREG(st.st_mode))
+                  if PLAIN_FILE.match(n) and PITFALL_FILE.search(n) and stat.S_ISREG(st.st_mode))
 
 
 def pitfall_file(root, rel):

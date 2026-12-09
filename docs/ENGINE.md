@@ -173,11 +173,11 @@ None of them blocks, and they run no git status. An excluded project, `harness.o
 The git `pre-commit` hook blocks a commit for these only:
 
 - hygiene violations `bin/content-hygiene` reports as hard, as before;
-- secrets in the staged content (`bin/commit-gate`): private keys, cloud and provider tokens (AWS, GitHub, GitLab, Slack, Stripe live, Google, Anthropic, OpenAI, npm, PyPI), credentials in a URL to a host that is not local or an example, and env files (`.env`, `.env.*`, `*.env`, not the example or template ones) that give a secret-named key a real value. The kind and place are printed, never the value;
+- secrets in the staged content (`bin/commit-gate`): private keys, cloud and provider tokens (AWS, GitHub, GitLab, Slack, Stripe live, Google, Anthropic, OpenAI, npm, PyPI), credentials in a URL to a host that is not local or an example, and env files (`.env`, `.env.*`, `*.env`, not the example or template ones) that give a secret-named key a real value. The kind and place are printed, never the value. Every byte of a file up to 20 MB is scanned, binary files and long lines included; a bigger file gets a warning that only its first 20 MB were scanned;
 - unresolved merge conflict markers;
-- open high or critical findings in the review stamp `.harness/reviews/<fingerprint>.json`, where the fingerprint is the sha256 of `git diff --cached --binary --no-color --no-ext-diff`. With no stamp the commit goes on, and one line says "security review not run". The check runs only in a project with a `.harness/` folder.
+- open high or critical findings in the review stamp `.harness/reviews/<fingerprint>.json`, where the fingerprint is the sha256 of `git diff --cached --binary --no-color --no-ext-diff --no-textconv`, or, with no valid stamp for exactly the staged changes, in the newest stamp on files that are still staged (see Pre-commit review). With no stamp at all the commit goes on, and one line says "security review not run". The check runs only in a project with a `.harness/` folder, and it runs for commits that only delete or move files too.
 
-Everything else warns. `.harness/config.json` may set `{"commit_gate": {"conflict": "warn", "security_review": "warn"}}`; secrets cannot be downgraded, and a config file git tracks in a repository you have not trusted is ignored. An excluded repository is not checked.
+Everything else warns, the lower-severity findings and QC notes of a blocking stamp included. `.harness/config.json` may set `{"commit_gate": {"conflict": "warn", "security_review": "warn"}}`; secrets cannot be downgraded, a config file git tracks in a repository you have not trusted is ignored, `"security_review": "warn"` counts only in a repository you trust, and a `.harness` that is a symlink or a submodule is not read. A repository in `~/.ai-rules/harness-exclude` is not checked at all. A `.harness-skip` that is yours (untracked, or in a repository you trust) turns off the hygiene scan and the review check, and the secret scan still runs; a `.harness-skip` committed in someone else's repository turns nothing off.
 
 ## Decision engine
 
@@ -298,7 +298,7 @@ The code is `engine/token_usage.py`. It is not `engine/tokens.py` because `engin
 
 ## Pre-commit review
 
-A review stamp records that the staged changes were checked by the qc-analyst and security-reviewer agents. It lives at `.harness/reviews/<fingerprint>.json`, where the fingerprint is the sha256 of `git diff --cached --binary --no-color --no-ext-diff`:
+A review stamp records that the staged changes were checked by the qc-analyst and security-reviewer agents. It lives at `.harness/reviews/<fingerprint>.json`, where the fingerprint is the sha256 of `git diff --cached --binary --no-color --no-ext-diff --no-textconv` (no textconv program from the repository's config runs):
 
 ```json
 {"version": 1, "fingerprint": "<sha256>", "created": "2026-01-31T14:05:00Z",
@@ -311,23 +311,26 @@ A review stamp records that the staged changes were checked by the qc-analyst an
 
 What blocks a commit:
 
-- The git pre-commit hook blocks only on open critical or high security findings in a valid stamp for exactly the staged changes, on unresolved conflict markers and secrets, and on its existing hygiene checks. A missing, stale or malformed review only warns.
-- The Claude Code hook `pre-commit-review.sh` applies the same rule before Claude's own `git commit` runs: it holds the commit back only while a valid stamp lists an open critical or high finding, including when the same command stages more first. A missing, stale or malformed stamp gives a `systemMessage` note suggesting `/precommit`, and the commit runs.
+- The git pre-commit hook blocks on open critical or high security findings in a valid stamp for exactly the staged changes, on unresolved conflict markers and secrets, and on its existing hygiene checks.
+- Without a valid stamp for exactly the staged changes, the newest valid stamp still counts (newest by `created`, then file time; a stamp dated more than a day ahead is ignored). Its open critical or high findings block while their `file` is among the staged paths, with a note to review the new changes with `/precommit`. So changing the staged diff after a review, in the same command or a separate one, does not turn a block into a warning, and neither does a diff too slow to hash. A newer clean review, or marking the finding fixed or accepted, lifts it.
+- Anything else (no stamp at all, or a stale or malformed one with nothing open on staged files) only warns.
+- The Claude Code hook `pre-commit-review.sh` applies the same rules before Claude's own `git commit` runs, including when the same command stages more first, and also for an alias of commit (`git -c alias.ci=commit ci`, `--config-env`, or an alias in the repository's config). While findings are open it also holds back `git commit --no-verify` (or `-n`), and a commit whose contents it cannot work out: it will not replay `git add` when the repository's own config names a filter program (one in your global or system config, such as git-lfs, is fine). A missing, stale or malformed stamp gives a `systemMessage` note suggesting `/precommit`, and the commit runs.
+- Stamps, staged-diff copies and rejected stamps older than 30 days are deleted from `.harness/reviews/` whenever a stamp is checked or written; the newest valid stamp always stays.
 
 How the stamp is written:
 
 - `/precommit` in Claude Code runs both agents and writes the stamp.
-- `harness review [DIR]` does the same from a terminal or IDE through `claude -p <prompt> --permission-prompts none --allowedTools <list>`: reads, `git diff`, `git log`, `git show`, `git ls-files`, `git status` and `shasum`, subagents, and edits under `.harness/` only, so the review cannot change the code it checks. Afterwards it checks that the staged changes did not move and validates the stamp; a malformed stamp is renamed `<fingerprint>.json.rejected`. Exit 0 ok, 1 blocked or no valid stamp, 2 Claude Code missing or without those flags, 3 not a git repository. In an excluded repo, or with nothing staged, it does nothing.
+- `harness review [DIR]` does the same from a terminal or IDE. `claude -p` never shows Claude Code's workspace trust dialog, so it runs only in a repository on your trust list (`harness trust`) whose `.harness` and `.harness/reviews` are plain folders, not symlinks; anywhere else it exits 2. It writes the staged diff, byte for byte, to `.harness/reviews/<fingerprint>.diff` and runs `claude -p <prompt> --setting-sources user --strict-mcp-config --agents <json> --permission-prompts none --disallowedTools Bash --allowedTools "Read(./**),Agent,Edit(.harness/**)"`. The repository's `.claude/settings.json`, `.claude/settings.local.json` and `.mcp.json` are not loaded (hooks, permissions and MCP servers included), the qc-analyst and security-reviewer definitions come from `~/.ai-rules/agents/definitions` and take precedence over any of the same name in the repository's `.claude/agents/`, Bash is unavailable (the agents read the diff file), reads stay inside the repository and writes stay under `.harness/`. Afterwards it checks that the staged changes did not move and validates the stamp; a malformed stamp is renamed `<fingerprint>.json.rejected`. Exit 0 ok, 1 blocked or no valid stamp, 2 Claude Code missing or without those flags, the agent definitions missing or out of date (run `install.sh`), or a repository it may not run in, 3 not a git repository. In an excluded repo, or with nothing staged, it does nothing.
 - `harness review --status [DIR]` prints the fingerprint, the stamp path and the verdict, and runs nothing (exit 1 when the stamp blocks).
 
-The fingerprint covers everything staged, `.harness/` included. If `.harness/reviews/` can be staged (a trusted repo that commits `.harness/`), a `git add -A` after a review puts the stamp into the diff it describes and the fingerprint never matches. Keep `.harness/reviews/` out of git, for example with a `.harness/.gitignore` holding `reviews/`.
+The fingerprint covers everything staged, `.harness/` included. If `.harness/reviews/`, `.harness/qc/` or `.harness/security/` can be staged (a trusted repo that commits `.harness/`), a `git add -A` after a review puts the stamp or the reports into the diff they describe and the fingerprint never matches. The engine writes a `.harness/.gitignore` holding `reviews/`, `qc/` and `security/` in both modes; a `.harness/.gitignore` of yours only gains the missing lines.
 
 ## Switches
 
 - `touch ~/.ai-rules/harness.off` or `AI_HARNESS_OFF=1`: no setup, no notes, no background learning or updating. `harness init` and `harness trust` set nothing up either and say why. The write guard and the git hygiene hooks are separate and keep working.
 - `touch ~/.ai-rules/router.off` or `AI_ROUTER_OFF=1`: no model notes or task notes in Claude Code. Project setup still runs.
 - `touch ~/.ai-rules/mapper.live`: the context mapper adds its sections to prompts in every project instead of only logging. A project's `"mapper": "shadow"` in `.harness/config.json` opts out.
-- `.harness-skip` in a project, or a line in `~/.ai-rules/harness-exclude`: leave that project alone.
+- `.harness-skip` in a project, or a line in `~/.ai-rules/harness-exclude`: leave that project alone. For the commit gates a `.harness-skip` counts only when it is yours (untracked, or in a repository you trust), and the git pre-commit hook still scans for secrets; only `harness-exclude` turns every check off.
 
 ## Files under ~/.ai-rules
 

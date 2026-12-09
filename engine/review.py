@@ -1,19 +1,23 @@
 """Pre-commit review stamps: one per staged diff, read by the git hook and the Claude Code hook.
 
 A stamp is .harness/reviews/<fingerprint>.json, where the fingerprint is the sha256 of
-`git diff --cached --binary --no-color --no-ext-diff`. /precommit (in a session) or
-`harness review` (from a terminal) runs the qc-analyst and security-reviewer agents on the
-staged changes and writes it. A commit is blocked only by a stamp for exactly the staged
-changes that lists an open critical or high security finding; a missing, stale or malformed
-stamp is a warning for the git hook. The Claude Code hook is stricter, since Claude can run
-/precommit itself: it holds back a commit until a valid stamp exists.
+`git diff --cached --binary --no-color --no-ext-diff --no-textconv`. /precommit (in a session)
+or `harness review` (from a terminal) runs the qc-analyst and security-reviewer agents on the
+staged changes and writes it. A commit is blocked by a stamp for exactly the staged changes that
+lists an open critical or high security finding. Without a valid stamp for exactly these changes
+the newest valid stamp still counts: its open critical or high findings block while their files
+are staged, so changing the diff, or a diff too slow to hash, does not turn a block into a
+warning. Anything else (no stamp at all, a stale or malformed one) is a warning, in the git hook
+and the Claude Code hook alike.
 
 Every git call here reads objects and the index, never the working tree, except the
 temporary index the Claude Code hook builds for a commit that stages as it goes (a `git add`
-earlier in the same command, `-a`, or paths). There it runs what git itself would run.
+earlier in the same command, `-a`, or paths). There it runs what git itself would run, and only
+when the repository's own config names no filter program.
 """
 from __future__ import annotations
 
+import calendar
 import datetime
 import hashlib
 import json
@@ -21,6 +25,7 @@ import os
 import re
 import shlex
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -32,7 +37,7 @@ from pathlib import Path
 from . import SHARED, gitsafe, harness_off, project, safefs
 
 VERSION = 1
-DIFF_ARGS = ("diff", "--cached", "--binary", "--no-color", "--no-ext-diff")
+DIFF_ARGS = ("diff", "--cached", "--binary", "--no-color", "--no-ext-diff", "--no-textconv")
 EMPTY = hashlib.sha256(b"").hexdigest()
 SEVERITIES = ("critical", "high", "medium", "low", "info")
 BLOCKING = ("critical", "high")
@@ -40,18 +45,25 @@ FINDING_STATUSES = ("open", "fixed", "accepted")
 SECTION_STATUSES = ("done", "skipped")
 NOT_RUN = "security and QC review not run for these changes"
 FIX = "run /precommit in Claude Code, or `harness review` in a terminal"
+AGAIN = "review the new changes with /precommit"
 HOOK_GIT_TIMEOUT = 10
 CLI_GIT_TIMEOUT = 120
 LOG_LIMIT = 1_000_000
-CLAUDE_FLAGS = ("--print", "--permission-prompts", "--allowedTools")
-# What the headless review may do without asking. Writes are confined to .harness/, so the
-# agents can leave reports and the stamp but cannot change the code under review.
-ALLOWED_TOOLS = ",".join([
-    "Read", "Grep", "Glob", "Agent",
-    "Bash(git diff:*)", "Bash(git log:*)", "Bash(git show:*)", "Bash(git ls-files:*)",
-    "Bash(git status:*)", "Bash(shasum:*)",
-    "Edit(.harness/**)", "Write(.harness/**)",
-])
+MAX_DIFF = 50_000_000
+PRUNE_AGE = 30 * 86400
+FUTURE_SLACK = 86400
+# Every flag the headless review passes; checked against `claude --help` before the run.
+CLAUDE_FLAGS = ("--print", "--permission-prompts", "--allowedTools", "--disallowedTools", "--setting-sources",
+                "--strict-mcp-config", "--agents")
+REVIEW_AGENTS = ("qc-analyst", "security-reviewer")
+# What the headless review may do without asking; anything else would prompt and is denied.
+# Bash is taken away altogether (--disallowedTools): `git diff --output=` and friends write
+# anywhere, so the agents read the staged diff from a file instead. Reads stay in the repo
+# (a bare Read would reach any file), and writes go only to .harness/, so the agents can leave
+# reports and the stamp but cannot change the code under review. Claude Code checks Write calls
+# against Edit rules, so one Edit rule covers both.
+ALLOWED_TOOLS = ",".join(["Read(./**)", "Agent", "Edit(.harness/**)"])
+REVIEW_FILE = re.compile(r"^[0-9a-f]{64}\.(?:json|diff|json\.rejected)$")
 FINGERPRINT = re.compile(r"^[0-9a-f]{64}$")
 CREATED = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|\+00:00)$")
 
@@ -68,14 +80,14 @@ def _env(index=None):
     return env
 
 
-def _git(cwd, *args, index=None, timeout=HOOK_GIT_TIMEOUT):
+def _git(cwd, *args, index=None, timeout=HOOK_GIT_TIMEOUT, raw=False):
     git = gitsafe.git_binary()
     if not git:
         return None
     try:
         return subprocess.run([git] + gitsafe.HARDEN + ["-C", str(cwd)] + list(args), capture_output=True,
-                              text=True, timeout=timeout, env=_env(index), cwd="/", stdin=subprocess.DEVNULL)
-    except (OSError, subprocess.TimeoutExpired):
+                              text=not raw, timeout=timeout, env=_env(index), cwd="/", stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError):
         return None
 
 
@@ -113,18 +125,46 @@ def fingerprint(root, index=None, timeout=HOOK_GIT_TIMEOUT):
     return None if late or code != 0 else digest.hexdigest()
 
 
-def commit_fingerprint(top, cwd, options=None, adds=(), timeout=HOOK_GIT_TIMEOUT):
+def staged_paths(top, index=None, timeout=HOOK_GIT_TIMEOUT):
+    """The paths the staged changes touch (both sides of a rename), or None when git cannot say."""
+    r = _git(top, "diff", "--cached", "--name-only", "--no-textconv", "--no-renames", "-z", index=index,
+             timeout=timeout, raw=True)
+    if r is None or r.returncode != 0:
+        return None
+    return {p.decode("utf-8", "surrogateescape") for p in r.stdout.split(b"\0") if p}
+
+
+def repo_filters(top, timeout=HOOK_GIT_TIMEOUT):
+    """True when the repository's own config (or a file it includes) names a filter program, or
+    git cannot say. `git add` would run it on the working tree. A filter in your global or system
+    config, such as git-lfs, is a program you installed and is left alone."""
+    r = _git(top, "config", "--show-scope", "--get-regexp", r"^filter\.", timeout=timeout)
+    if r is None or r.returncode not in (0, 1):
+        return True
+    return any(line.split("\t", 1)[0] not in ("global", "system") for line in r.stdout.splitlines() if line)
+
+
+def commit_fingerprint(top, cwd, options=None, adds=(), timeout=HOOK_GIT_TIMEOUT, current=None):
     """Fingerprint of what a commit would record. The hook runs before the whole shell command,
     so a `git add` earlier in it, `git commit -a` and `git commit <paths>` take changes that are
     not staged yet. Their diff is read from a copy of the index with those changes added, the
-    way git builds it. adds is [(folder, git add arguments)] in the order they run."""
+    way git builds it. adds is [(folder, git add arguments)] in the order they run. current is
+    the fingerprint of the index as it is, when the caller has it already."""
+    return _commit_state(top, cwd, options, adds, timeout, current)[0]
+
+
+def _commit_state(top, cwd, options=None, adds=(), timeout=HOOK_GIT_TIMEOUT, current=None):
+    """(fingerprint, staged paths) of what a commit would record; either is None when unknown.
+    Paths are None for a commit of the index as it is: the caller reads those itself."""
     options = options or {}
     take_all, paths = options.get("all"), options.get("paths") or []
     if not take_all and not paths and not adds:
-        return fingerprint(top, timeout=timeout)
+        return (current if current is not None else fingerprint(top, timeout=timeout)), None
+    if repo_filters(top, timeout=timeout):
+        return None, None
     r = _git(top, "rev-parse", "--git-path", "index", timeout=timeout)
     if r is None or r.returncode != 0:
-        return None
+        return None, None
     real = Path(r.stdout.strip())
     real = real if real.is_absolute() else Path(top) / real
     with tempfile.TemporaryDirectory(prefix="review-index-") as tmp:
@@ -145,8 +185,24 @@ def commit_fingerprint(top, cwd, options=None, adds=(), timeout=HOOK_GIT_TIMEOUT
         for folder, args in steps:
             r = _git(folder, *args, index=index, timeout=timeout)
             if r is None or r.returncode != 0:
-                return None
-        return fingerprint(top, index=index, timeout=timeout)
+                return None, None
+        return fingerprint(top, index=index, timeout=timeout), staged_paths(top, index=index, timeout=timeout)
+
+
+def staged_diff(top, timeout=CLI_GIT_TIMEOUT):
+    """The staged diff's bytes, exactly what fingerprint() hashes, or None when git fails or the
+    diff is over MAX_DIFF."""
+    git = gitsafe.git_binary()
+    if not git:
+        return None
+    try:
+        r = subprocess.run([git] + gitsafe.HARDEN + ["-C", str(top)] + list(DIFF_ARGS), capture_output=True,
+                           timeout=timeout, env=_env(), cwd="/", stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0 or len(r.stdout) > MAX_DIFF:
+        return None
+    return r.stdout
 
 
 # --- stamps ----------------------------------------------------------------------------
@@ -253,68 +309,172 @@ def blocking(data):
     return [f for f in data["security"]["findings"] if f["severity"] in BLOCKING and f["status"] == "open"]
 
 
+def _plain(text, limit=200):
+    """Stamp text made safe for a terminal or a hook message: one line, no control or escape characters."""
+    text = "".join(c if c.isprintable() else " " for c in str(text))
+    return " ".join(text.split())[:limit]
+
+
 def _finding(f):
-    return "[%s] %s %s (%s:%d)" % (f["severity"], f["id"], f["title"], f["file"], f["line"])
+    return "[%s] %s %s (%s:%d)" % (f["severity"], _plain(f["id"], 40), _plain(f["title"]), _plain(f["file"]), f["line"])
+
+
+def _plural(n):
+    return "" if n == 1 else "s"
+
+
+def _verdict_lines(data):
+    """[(blocks, message)] for a valid stamp; blocks marks the lines that explain a block."""
+    stop = blocking(data)
+    lines = []
+    if stop:
+        lines.append((True, "%d open critical or high security finding%s for these changes:" % (len(stop), _plural(len(stop)))))
+        lines.extend((True, "  " + _finding(f)) for f in stop)
+        lines.append((True, "fix them and review again, or record the risk as accepted in the stamp "
+                            "(only on the owner's decision)"))
+    rest = [f for f in data["security"]["findings"] if f["status"] == "open" and f["severity"] not in BLOCKING]
+    if rest:
+        lines.append((False, "%d open lower-severity security finding%s: see %s" %
+                      (len(rest), _plural(len(rest)), _plain(data["security"]["report"]))))
+    for name, what in (("qc", "QC"), ("security", "security")):
+        if data[name]["status"] == "skipped":
+            lines.append((False, "%s review was skipped for these changes" % what))
+    fails = data["qc"]["counts"]["fail"]
+    if fails:
+        lines.append((False, "QC lists %d fail and error case%s: see %s" % (fails, _plural(fails), _plain(data["qc"]["report"]))))
+    return lines
 
 
 def verdict(data):
     """(block, messages) for a valid stamp."""
-    stop = blocking(data)
-    messages = []
-    if stop:
-        messages.append("%d open critical or high security finding%s for these changes:" %
-                        (len(stop), "" if len(stop) == 1 else "s"))
-        messages.extend("  " + _finding(f) for f in stop)
-        messages.append("fix them and review again, or record the risk as accepted in the stamp "
-                        "(only on the owner's decision)")
-    rest = [f for f in data["security"]["findings"] if f["status"] == "open" and f["severity"] not in BLOCKING]
-    if rest:
-        messages.append("%d open lower-severity security finding%s: see %s" %
-                        (len(rest), "" if len(rest) == 1 else "s", data["security"]["report"]))
-    for name, what in (("qc", "QC"), ("security", "security")):
-        if data[name]["status"] == "skipped":
-            messages.append("%s review was skipped for these changes" % what)
-    if data["qc"]["counts"]["fail"]:
-        messages.append("QC lists %d fail and error case%s: see %s" % (
-            data["qc"]["counts"]["fail"], "" if data["qc"]["counts"]["fail"] == 1 else "s", data["qc"]["report"]))
-    return bool(stop), messages
+    lines = _verdict_lines(data)
+    return any(b for b, _ in lines), [m for _, m in lines]
+
+
+def _created(data):
+    try:
+        return calendar.timegm(time.strptime(data["created"][:19], "%Y-%m-%dT%H:%M:%S"))
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+
+
+def _reviews(root):
+    return Path(root) / ".harness" / "reviews"
+
+
+def stamps(root):
+    """[(fingerprint, data)] for the valid stamps in .harness/reviews/, newest first: by created,
+    then by file time. A stamp dated more than a day ahead is left out, or it would stay the
+    newest for good."""
+    found = []
+    limit = time.time() + FUTURE_SLACK
+    for name, st in safefs.list_dir(root, _reviews(root), limit=5000):
+        fp = name[:-5]
+        if not name.endswith(".json") or not FINGERPRINT.match(fp) or not stat.S_ISREG(st.st_mode):
+            continue
+        state, data = load_stamp(root, fp)
+        created = _created(data) if state == "ok" else None
+        if created is not None and created <= limit:
+            found.append((created, st.st_mtime, fp, data))
+    found.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    return [(fp, data) for _, _, fp, data in found]
+
+
+def held_by_newest(root, paths):
+    """[(blocks, message)] when the newest valid stamp lists open critical or high findings on a
+    file among paths, else []. With paths None (git could not list them) every such finding counts."""
+    newest = stamps(root)
+    if not newest:
+        return []
+    fp, data = newest[0]
+    hits = [f for f in blocking(data) if paths is None or os.path.normpath(f["file"]) in paths]
+    if not hits:
+        return []
+    return ([(True, "%d open critical or high security finding%s from the last review (%s) on files still staged:"
+                    % (len(hits), _plural(len(hits)), fp[:12]))]
+            + [(True, "  " + _finding(f)) for f in hits]
+            + [(True, "the staged changes are not the ones reviewed; " + AGAIN + " (or `harness review` "
+                      "in a terminal), or record the risk as accepted in that stamp (only on the owner's decision)")])
+
+
+def prune(root):
+    """Delete stamps, staged-diff copies and rejected stamps in .harness/reviews/ older than 30
+    days, so an old review does not make every later one read as stale. The newest valid stamp
+    always stays: it is what holds back files with open findings."""
+    folder = _reviews(root)
+    cutoff = time.time() - PRUNE_AGE
+    old = [n for n, st in safefs.list_dir(root, folder, limit=5000)
+           if REVIEW_FILE.match(n) and stat.S_ISREG(st.st_mode) and st.st_mtime < cutoff]
+    if not old:
+        return
+    newest = stamps(root)
+    keep = newest[0][0] + ".json" if newest else None
+    for name in old:
+        if name != keep:
+            try:
+                safefs.remove(root, folder / name)
+            except (safefs.Unsafe, OSError):
+                pass
+
+
+def skip_file_counts(root):
+    """True when a .harness-skip at root keeps the gates out: it is yours, so untracked, or in a
+    repository you trust. One that came with someone else's repository does not switch them off."""
+    if not os.path.lexists(os.path.join(str(root), ".harness-skip")):
+        return False
+    from . import generate
+    return generate.is_trusted(Path(root)) or not generate._tracked_any(Path(root), ".harness-skip")
 
 
 def excluded(top):
-    """True when the engine is off, or the repo (or the project it belongs to) is kept out."""
+    """True when the engine is off, or the repo (or the project it belongs to) is kept out by
+    ~/.ai-rules/harness-exclude or by a .harness-skip that counts (skip_file_counts)."""
     if harness_off():
         return True
     patterns = project.load_excludes(SHARED / "harness-exclude")
-    if project.is_excluded(top, patterns):
-        return True
     root, _ = project.locate(top)
-    return root is not None and project.is_excluded(root, patterns)
+    folders = [top] + ([root] if root is not None and root != top else [])
+    if any(project.is_excluded(f, patterns, skip_file=False) for f in folders):
+        return True
+    return any(skip_file_counts(f) for f in folders)
 
 
-def stamp_verdict(root):
-    """(block, messages) for the staged changes of the repo holding root. For the git
-    pre-commit hook: block only on an open critical or high security finding in a stamp for
-    exactly these changes; every other outcome, an error included, is at most a warning."""
+def stamp_lines(root):
+    """(block, [(blocks, message)]) for the staged changes of the repo holding root. For the git
+    pre-commit hook: block on an open critical or high security finding in a stamp for exactly
+    these changes or, with no valid stamp for them, in the newest stamp on a file still staged;
+    every other outcome, an error included, is at most a warning."""
     try:
         top = toplevel(root)
         if top is None or excluded(top):
             return False, []
         fp = fingerprint(top)
-        if fp is None:
-            return False, ["the staged changes could not be read, so the review stamp was not checked"]
         if fp == EMPTY:
             return False, []
-        state, info = load_stamp(top, fp)
+        prune(top)
+        state, info = load_stamp(top, fp) if fp is not None else ("unread", None)
         if state == "ok":
-            return verdict(info)
+            lines = _verdict_lines(info)
+            return any(b for b, _ in lines), lines
+        held = held_by_newest(top, staged_paths(top))
+        if held:
+            return True, held
+        if state == "unread":
+            return False, [(False, "the staged changes could not be read, so the review stamp was not checked")]
         if state == "stale":
-            return False, ["the last review was for other changes, so " + NOT_RUN + "; " + FIX]
+            return False, [(False, "the last review was for other changes, so " + NOT_RUN + "; " + FIX)]
         if state == "malformed":
-            return False, ["the review stamp %s is malformed and was ignored: %s" % (
-                stamp_path(top, fp).relative_to(top), "; ".join(info))]
-        return False, [NOT_RUN + "; " + FIX]
+            return False, [(False, "the review stamp %s is malformed and was ignored: %s" % (
+                stamp_path(top, fp).relative_to(top), _plain("; ".join(info), 400)))]
+        return False, [(False, NOT_RUN + "; " + FIX)]
     except Exception as exc:          # a broken check must never stop a commit by itself
-        return False, ["the review stamp was not checked (%s)" % exc]
+        return False, [(False, "the review stamp was not checked (%s)" % _plain(exc))]
+
+
+def stamp_verdict(root):
+    """(block, messages): stamp_lines without the per-line marks."""
+    block, lines = stamp_lines(root)
+    return block, [m for _, m in lines]
 
 
 # --- Claude Code hook ------------------------------------------------------------------
@@ -332,6 +492,14 @@ SHELLS = {"sh", "bash", "zsh", "dash"}
 # out: it carries staged changes along, and holding back `git checkout -b x && git commit` helps nobody.
 INDEX_COMMANDS = {"rm", "mv", "reset", "restore", "stash", "apply", "update-index",
                   "read-tree", "merge", "pull", "cherry-pick", "revert", "rebase", "am"}
+# Git's own commands. An alias can never take one of these names, so only another word after
+# `git` can be an alias that runs commit.
+BUILTINS = INDEX_COMMANDS | {
+    "commit", "add", "stage", "status", "log", "diff", "show", "push", "fetch", "branch", "checkout", "switch",
+    "tag", "remote", "config", "grep", "ls-files", "ls-tree", "rev-parse", "rev-list", "init", "clone", "blame",
+    "describe", "worktree", "submodule", "notes", "reflog", "shortlog", "clean", "commit-tree", "help", "version",
+    "gc", "bisect", "cat-file", "for-each-ref", "symbolic-ref", "var", "whatchanged", "archive", "format-patch",
+    "send-email", "range-diff", "maintenance", "sparse-checkout", "difftool", "mergetool", "lfs"}
 ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 
 
@@ -382,8 +550,8 @@ def _strip_prefix(words):
 
 
 def _commit_options(args):
-    """{"all", "only", "paths", "dry_run"} for the words after `git commit`."""
-    take_all, include, dry_run, paths = False, False, False, []
+    """{"all", "only", "paths", "dry_run", "no_verify"} for the words after `git commit`."""
+    take_all, include, dry_run, no_verify, paths = False, False, False, False, []
     i = 0
     while i < len(args):
         a = args[i]
@@ -399,6 +567,8 @@ def _commit_options(args):
                 include = True
             elif name == "--dry-run":
                 dry_run = True
+            elif name == "--no-verify":
+                no_verify = True
             elif name in COMMIT_VALUE_LONG and "=" not in a:
                 i += 1
         elif a.startswith("-") and len(a) > 1:
@@ -407,6 +577,8 @@ def _commit_options(args):
                     take_all = True
                 elif c == "i":
                     include = True
+                elif c == "n":
+                    no_verify = True
                 elif c in COMMIT_VALUE_SHORT:
                     if n == len(a) - 2:
                         i += 1                # the value is the next word
@@ -415,19 +587,36 @@ def _commit_options(args):
                     break                     # optional value, only ever attached
         else:
             paths.append(a)
-    return {"all": take_all, "only": not include, "paths": paths, "dry_run": dry_run}
+    return {"all": take_all, "only": not include, "paths": paths, "dry_run": dry_run, "no_verify": no_verify}
 
 
-def find_commits(command, cwd):
+def find_commits(command, cwd, aliases=None):
     """One dict per `git commit` the shell command would run: folder, options (from
     _commit_options), adds (the `git add` runs before it, as (folder, arguments)) and other
-    (git commands before it that change the index in ways the hook cannot replay)."""
+    (git commands before it that change the index in ways the hook cannot replay). An alias of
+    commit counts: one set with -c or --config-env on that git, and, when aliases is given, one
+    that aliases(folder) -> {name: value} reports from the repository's config."""
     found, adds, other = [], [], []
-    _scan(command, cwd, found, adds, other, 0)
+    _scan(command, cwd, found, adds, other, 0, aliases)
     return found
 
 
-def _scan(command, cwd, found, adds, other, depth):
+def _alias_commit(value, rest):
+    """The words after `commit` when an alias with this value runs git commit, else None. value
+    None is an alias whose value cannot be known here (--config-env), so it counts."""
+    if value is None:
+        return list(rest)
+    value = value.strip()
+    if value.startswith("!"):
+        return list(rest) if re.search(r"\bcommit\b", value) else None
+    try:
+        words = shlex.split(value)
+    except ValueError:
+        return list(rest) if "commit" in value else None
+    return words[1:] + list(rest) if words and words[0] == "commit" else None
+
+
+def _scan(command, cwd, found, adds, other, depth, aliases=None):
     for words in _simple_commands(command) or []:
         words = _strip_prefix(words)
         if not words:
@@ -437,18 +626,27 @@ def _scan(command, cwd, found, adds, other, depth):
             cwd = os.path.join(cwd, os.path.expanduser(words[1]))
             continue
         if name in SHELLS and "-c" in words[1:-1] and depth < 3:
-            _scan(words[words.index("-c", 1) + 1], cwd, found, adds, other, depth + 1)
+            _scan(words[words.index("-c", 1) + 1], cwd, found, adds, other, depth + 1, aliases)
             continue
         if name != "git":
             continue
-        folder, i = cwd, 1
+        folder, i, inline = cwd, 1, {}
         while i < len(words) and words[i].startswith("-"):
             opt = words[i].split("=", 1)[0]
             value = words[i].split("=", 1)[1] if "=" in words[i] else (words[i + 1] if i + 1 < len(words) else "")
             if opt in ("-C", "--work-tree") and value:
                 folder = os.path.join(folder, os.path.expanduser(value))
+            elif opt in ("-c", "--config-env") and value.lower().startswith("alias.") and "=" in value:
+                key, _, val = value.partition("=")
+                inline[key[len("alias."):].lower()] = val if opt == "-c" else None
             i += 2 if opt in GIT_VALUE_OPTIONS and "=" not in words[i] else 1
         sub, rest = (words[i], words[i + 1:]) if i < len(words) else ("", [])
+        if sub and sub not in BUILTINS:
+            known = inline if sub.lower() in inline else (aliases(folder) if aliases else {})
+            if sub.lower() in known:
+                taken = _alias_commit(known[sub.lower()], rest)
+                if taken is not None:
+                    sub, rest = "commit", taken
         if sub == "commit":
             found.append({"folder": folder, "options": _commit_options(rest), "adds": list(adds),
                           "other": list(other)})
@@ -458,19 +656,39 @@ def _scan(command, cwd, found, adds, other, depth):
             other.append((folder, sub))
 
 
+def repo_aliases(folder):
+    """{name: value} of the git aliases the repository holding folder has configured, {} when none
+    or git fails. Reading config runs nothing."""
+    r = _git(folder, "config", "-z", "--get-regexp", r"^alias\.")
+    if r is None or r.returncode != 0:
+        return {}
+    out = {}
+    for entry in r.stdout.split("\0"):
+        key, _, value = entry.partition("\n")
+        if key.lower().startswith("alias."):
+            out[key[len("alias."):].lower()] = value
+    return out
+
+
 def check_commit(commit):
     """(block, message) for a find_commits entry, or None when there is nothing to say.
 
-    Only an open critical or high finding in a valid stamp holds a commit back; a missing, stale or
-    malformed stamp and staging the gate cannot check in advance are warnings, as the git hook does."""
+    An open critical or high finding holds a commit back: in a valid stamp for what it commits,
+    in the stamp for the index as it stands, or, with no valid stamp for either, in the newest
+    stamp on a file still staged. A missing, stale or malformed stamp and staging the gate
+    cannot check in advance are warnings, as in the git hook."""
     folder, options = commit["folder"], commit["options"]
     if options["dry_run"]:
         return None
     top = toplevel(folder)
     if top is None or excluded(top):
         return None
+    prune(top)
     current = fingerprint(top)
     blocked = _blocking(top, current)
+    if blocked and options.get("no_verify"):
+        # --no-verify skips the git hook, the only other check between this command and the commit.
+        return True, blocked
     same = [(f, x) for f, x in commit["other"] if toplevel(f) == top]
     if same:
         if blocked:
@@ -479,24 +697,32 @@ def check_commit(commit):
                        "cannot check the result in advance. Run that on its own first, then /precommit."
                        % (top, ", git ".join(sorted({x for _, x in same}))))
     adds = [(f, args) for f, args in commit["adds"] if toplevel(f) == top]
-    fp = commit_fingerprint(top, folder, options, adds)
+    fp, paths = _commit_state(top, folder, options, adds, current=current)
     if fp is None:
         log({"event": "no-fingerprint", "folder": str(folder)})
-        return None
+        if blocked:
+            return True, blocked
+        return False, ("Review gate note for %s: the gate could not work out what this commit records (a filter "
+                       "in this repository's git config, or git was too slow), so it was not checked. Stage the "
+                       "changes on their own first, then /precommit." % top)
     if fp == EMPTY:
         return None
     state, info = load_stamp(top, fp)
     if state == "ok":
         block, messages = verdict(info)
         if block:
-            return True, "Commit held back in %s by the pre-commit review.\n%s" % (top, "\n".join(messages))
+            return True, _held(top, messages)
         return (False, "\n".join(messages)) if messages else None
-    if fp != current and blocked:
+    if blocked:
         # Staging more in the same command must not slip past findings already open for the index.
         return True, blocked
+    if fp != current:
+        held = held_by_newest(top, paths)
+        if held:
+            return True, _held(top, [m for _, m in held])
     lines = ["Review gate note for %s: %s (fingerprint %s)." % (top, NOT_RUN, fp[:12])]
     if state == "malformed":
-        lines.append("The stamp %s is malformed: %s." % (stamp_path(top, fp).relative_to(top), "; ".join(info)))
+        lines.append("The stamp %s is malformed: %s." % (stamp_path(top, fp).relative_to(top), _plain("; ".join(info), 400)))
     elif state == "stale":
         lines.append("The last review was for other changes.")
     if fp != current:
@@ -506,17 +732,23 @@ def check_commit(commit):
     return False, "\n".join(lines)
 
 
-def _blocking(top, fp):
-    """The hold-back message when a valid stamp for fp has open critical or high findings, else None."""
-    if fp in (None, EMPTY):
-        return None
-    state, info = load_stamp(top, fp)
-    if state != "ok":
-        return None
-    block, messages = verdict(info)
-    if not block:
-        return None
+def _held(top, messages):
     return "Commit held back in %s by the pre-commit review.\n%s" % (top, "\n".join(messages))
+
+
+def _blocking(top, fp):
+    """The hold-back message for the index as it stands, else None: a valid stamp for fp with open
+    critical or high findings, or with no valid stamp for fp (or fp None, unreadable) the newest
+    stamp's open critical or high findings on files still staged."""
+    if fp == EMPTY:
+        return None
+    if fp is not None:
+        state, info = load_stamp(top, fp)
+        if state == "ok":
+            block, messages = verdict(info)
+            return _held(top, messages) if block else None
+    held = held_by_newest(top, staged_paths(top))
+    return _held(top, [m for _, m in held]) if held else None
 
 
 def log(record):
@@ -542,11 +774,12 @@ def hook(stdin, default_cwd=None):
         if not isinstance(payload, dict) or payload.get("tool_name") not in (None, "Bash"):
             return 0
         command = (payload.get("tool_input") or {}).get("command")
-        if not isinstance(command, str) or "commit" not in command:
+        # Not "commit": an alias such as `git ci` runs commit without the word.
+        if not isinstance(command, str) or "git" not in command:
             return 0
         cwd = payload.get("cwd")
         cwd = cwd if isinstance(cwd, str) and cwd.startswith("/") else default_cwd or os.getcwd()
-        results = [r for r in map(check_commit, find_commits(command, cwd)) if r]
+        results = [r for r in map(check_commit, find_commits(command, cwd, repo_aliases)) if r]
         held = [message for block, message in results if block]
         if held:
             sys.stderr.write("\n\n".join(held) + "\n")
@@ -565,17 +798,47 @@ def hook(stdin, default_cwd=None):
 PROMPT = """Review the staged changes in this repository before they are committed, and record the result.
 
 Staged-diff fingerprint: {fp}
-(the sha256 of `git diff --cached --binary --no-color --no-ext-diff`). Do not stage, unstage, commit or edit anything outside .harness/: that would change what is being reviewed.
+(the sha256 of `git diff --cached --binary --no-color --no-ext-diff --no-textconv`). The staged diff, byte for byte, is in {diff}: review that file and the files it touches. Bash is not available in this run, so neither you nor the subagents can run git; read the diff file instead. Do not edit anything outside .harness/: that would change what is being reviewed.
 
-1. Use the qc-analyst subagent on the staged changes, and tell it the caller is the precommit flow. From the JSON line it returns, write the stamp {stamp}:
+1. Use the qc-analyst subagent on the staged changes: give it the diff file {diff}, and tell it the caller is the precommit flow and that Bash is not available. From the JSON line it returns, write the stamp {stamp}:
    {{"version": 1, "fingerprint": "{fp}", "created": "<now, ISO-8601 UTC such as 2026-01-31T14:05:00Z>", "qc": {{"status": "done", "report": "<its report path>", "counts": {{"pass": 0, "fail": 0, "rare": 0}}}}, "security": {{"status": "skipped", "report": "", "findings": []}}}}
-2. Use the security-reviewer subagent on the staged changes, tell it the caller is the precommit flow and give it the fingerprint. It replaces the security key of the stamp. If it did not, write the security key yourself from its findings:
+2. Use the security-reviewer subagent on the staged changes: give it the diff file {diff} and the fingerprint, and tell it the caller is the precommit flow and that Bash is not available. It replaces the security key of the stamp. If it did not, write the security key yourself from its findings:
    {{"status": "done", "report": "<its report path>", "findings": [{{"id": "S1", "severity": "critical|high|medium|low|info", "title": "...", "file": "path", "line": 0, "status": "open"}}]}}
    New findings are open. Never mark a finding fixed or accepted on your own judgment.
 3. If a subagent is not available, set its section's status to "skipped" with an empty report, and say so.
 4. Paths in the stamp are relative to the repository root. Keep the stamp valid JSON with exactly these keys.
 5. End with a short summary: QC counts, security findings by severity, every open critical or high finding with file and line, and the report and stamp paths.
 """
+
+
+def agent_definitions():
+    """{name: --agents definition} for the review agents, read from the install
+    (~/.ai-rules/agents/definitions), or None when one is missing or out of date. Passed to Claude
+    so that a repository's .claude/agents/ cannot stand in for them. Bash is left out of their
+    tools: the headless review takes it away."""
+    out = {}
+    for name in REVIEW_AGENTS:
+        try:
+            text = (SHARED / "agents" / "definitions" / (name + ".md")).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return None
+        parts = text.split("---\n", 2)
+        if len(parts) != 3 or parts[0].strip():
+            return None
+        meta = {}
+        for line in parts[1].splitlines():
+            key, sep, value = line.partition(":")
+            if sep:
+                meta[key.strip()] = value.strip()
+        tools = [t.strip() for t in meta.get("tools", "").split(",") if t.strip()]
+        if meta.get("name") != name or not meta.get("description") or "Write" not in tools or not parts[2].strip():
+            return None
+        spec = {"description": meta["description"], "prompt": parts[2].strip(),
+                "tools": [t for t in tools if t != "Bash"]}
+        if meta.get("model"):
+            spec["model"] = meta["model"]
+        out[name] = spec
+    return out
 
 
 def _claude():
@@ -615,8 +878,8 @@ def _reject(top, fp):
 
 def cli(target, status_only=False, out=print):
     """`harness review [--status] [DIR]`. Exit 0 done or nothing to do, 1 the stamp blocks the
-    commit or the review did not produce a valid stamp, 2 Claude Code cannot run the review,
-    3 not a git repository."""
+    commit or the review did not produce a valid stamp, 2 Claude Code cannot run the review or may
+    not (a repository you have not trusted), 3 not a git repository."""
     top = toplevel(target, timeout=CLI_GIT_TIMEOUT)
     if top is None:
         out("harness review: %s is not in a git repository" % target)
@@ -636,6 +899,26 @@ def cli(target, status_only=False, out=print):
         out("\n".join(lines))
         return 1 if block else 0
 
+    # claude -p never shows the workspace trust dialog, so whatever the repository configures for
+    # Claude Code would load. Only your own repositories are reviewed headless.
+    from . import generate
+    if not generate.is_trusted(top):
+        out("harness review: %s is not on your trust list, and a headless Claude Code run skips the workspace "
+            "trust dialog. Run `harness trust %s` if the repository is yours, or run /precommit in a session."
+            % (top, top))
+        return 2
+    harness, reviews = top / ".harness", _reviews(top)
+    if not safefs.is_dir(top, harness):
+        out("harness review: %s is missing or not a plain folder (a symlink, say); run `harness init` first" % harness)
+        return 2
+    if os.path.lexists(str(reviews)) and not safefs.is_dir(top, reviews):
+        out("harness review: .harness/reviews in %s is not a plain folder (a symlink, say); remove it first" % top)
+        return 2
+    agents = agent_definitions()
+    if agents is None:
+        out("harness review: the qc-analyst and security-reviewer definitions in %s are missing or out of date; "
+            "run install.sh to update the agents" % (SHARED / "agents" / "definitions"))
+        return 2
     claude = _claude()
     if not claude:
         out("harness review: the claude command was not found. Install Claude Code, or run /precommit "
@@ -643,7 +926,7 @@ def cli(target, status_only=False, out=print):
         return 2
     try:
         helptext = subprocess.run([claude, "--help"], capture_output=True, text=True, timeout=60,
-                                  stdin=subprocess.DEVNULL, cwd=str(top)).stdout
+                                  stdin=subprocess.DEVNULL, cwd="/").stdout
     except (OSError, subprocess.TimeoutExpired):
         helptext = ""
     missing = [flag for flag in CLAUDE_FLAGS if flag not in helptext]
@@ -652,9 +935,28 @@ def cli(target, status_only=False, out=print):
             "or run /precommit in a session." % ", ".join(missing))
         return 2
 
-    prompt = PROMPT.format(fp=fp, stamp=stamp_path(top, fp).relative_to(top))
-    # The prompt goes right after -p: --allowedTools takes several values and would swallow it.
-    cmd = [claude, "-p", prompt, "--permission-prompts", "none", "--allowedTools", ALLOWED_TOOLS]
+    diff = staged_diff(top)
+    if diff is None:
+        out("harness review: could not read the staged changes in %s, or the diff is over %d MB; run /precommit "
+            "in a session" % (top, MAX_DIFF // 1_000_000))
+        return 1
+    if hashlib.sha256(diff).hexdigest() != fp:
+        out("harness review: the staged changes changed while the review was starting; run harness review again")
+        return 1
+    diff_path = reviews / (fp + ".diff")
+    try:
+        safefs.write_bytes(top, diff_path, diff)
+    except (safefs.Unsafe, OSError) as exc:
+        out("harness review: could not write %s (%s)" % (diff_path.relative_to(top), exc))
+        return 2
+    prune(top)
+
+    prompt = PROMPT.format(fp=fp, stamp=stamp_path(top, fp).relative_to(top), diff=diff_path.relative_to(top))
+    # Project and local settings (hooks, permissions, .mcp.json) stay out, every MCP server not
+    # named here stays out, and the review agents come from the install. The prompt goes right
+    # after -p, and the variadic --allowedTools goes last, or it would swallow what follows.
+    cmd = [claude, "-p", prompt, "--setting-sources", "user", "--strict-mcp-config", "--agents", json.dumps(agents),
+           "--permission-prompts", "none", "--disallowedTools", "Bash", "--allowedTools", ALLOWED_TOOLS]
     out("review: running the QC and security reviews through Claude Code on %s (fingerprint %s)" % (top, fp[:12]))
     try:
         code = subprocess.call(cmd, cwd=str(top), stdin=subprocess.DEVNULL)
