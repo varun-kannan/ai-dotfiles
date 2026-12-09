@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Claude Code hook for the turn and session lifecycle: keeps project memory current.
 
-  PostToolUse (Write|Edit|NotebookEdit)  notes in the session's state that files changed, and
-                                         when the memory itself was written
+  PostToolUse (Write|Edit|NotebookEdit)  notes in the session's state that files outside .harness/
+                                         changed, and when the memory itself was written
   Stop          when this turn changed files and nothing was written to memory or a task log
                 in the last 30 minutes, asks Claude to record progress, decisions and pitfalls
   PreCompact    when the session changed files, asks the compaction summary to carry what is
@@ -39,6 +39,9 @@ def _changed(data, session):
     with session.update(data.get("session_id")) as state:
         if any(p in path for p in MEMORY_PARTS) or path.endswith("/.harness/decisions.md"):
             state["memory_at"] = now
+            return
+        # Review, QC and security reports land under .harness/ too; they record work, they are not it.
+        if "/.harness/" in path:
             return
         state["wrote_at"] = now
         state["session_wrote"] = True
@@ -87,6 +90,8 @@ def main():
         logged = max(memory_at, memory.newest_log_mtime(root, memory.store(root) if own else None))
         where = context.memory_targets(root, own)
         if where and time.time() - logged > RECENT_SECONDS:
+            # Stop takes hookSpecificOutput.additionalContext as feedback: the turn goes on so Claude
+            # can act on it, without the error framing of decision "block".
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "Stop", "additionalContext": context.stop_note(where)}}))
         return
 
@@ -97,7 +102,8 @@ def main():
         root, own = _project(data)
         where = context.memory_targets(root, own) if root is not None else None
         if where:
-            # PreCompact output is plain text: Claude Code hands it to the compaction summary.
+            # PreCompact output is plain text: Claude Code uses it as instructions for the compaction
+            # summary (up to 10,000 characters).
             print(context.compact_note(where))
         return
 

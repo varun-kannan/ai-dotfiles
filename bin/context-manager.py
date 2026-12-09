@@ -39,12 +39,16 @@ import argparse
 import importlib.util
 import json
 import re
+import stat
 import tempfile
 from pathlib import Path
 
 BASE = Path(__file__).resolve().parent.parent
 CONFIG = BASE / "config"
 CATEGORIES = ("agents", "skills", "rules", "memory")
+# The project's AGENTS.md imports the overview already.
+MEMORY_SKIP = ("00-overview.md",)
+UNLISTED_WEIGHT = 0.5
 
 sys.path.insert(0, str(BASE))
 from engine import memory, safefs  # noqa: E402
@@ -134,8 +138,15 @@ def candidates(project, relevance):
     rel = memory.store(project) or next((s for s in (memory.STORE, memory.LEGACY_STORE)
                                          if (Path(project) / s / "bank").is_dir()), memory.STORE)
     bank = Path(project) / rel / "bank"
-    for name, entry in relevance.get("memory", {}).items():
+    listed = relevance.get("memory", {})
+    for name, entry in listed.items():
         out.append(("memory", name, bank / name, entry))
+    # fieldbook writes more files than the config lists, and users add their own: an unlisted file
+    # is matched on the words of its name.
+    for name, st in sorted(safefs.list_dir(project, bank)):
+        if name.endswith(".md") and name not in listed and name not in MEMORY_SKIP and stat.S_ISREG(st.st_mode):
+            words = [w for w in re.findall(r"[a-z]+", name[:-3].lower()) if len(w) > 2]
+            out.append(("memory", name, bank / name, {"tags": words, "weight": UNLISTED_WEIGHT}))
     rows = []
     for cat, name, path, entry in out:
         if cat == "memory":

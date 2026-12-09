@@ -14,7 +14,7 @@ logs what it would add; in live mode it adds pointers to matching .harness/ sect
 
 It prints at most one JSON object and never blocks a prompt. A failure in one
 part never stops the others. AI_ROUTER_OFF=1 or ~/.ai-rules/router.off turns off
-the suggestions; ~/.ai-rules/harness.off turns off everything.
+the two suggestions, not the mapper; ~/.ai-rules/harness.off turns off everything.
 
 Usage:
     prompt-route.py --self-test
@@ -242,6 +242,15 @@ def context_map(generate, result, prompt, sid, transcript):
     return mapper.auto(root, prompt, sid, transcript)
 
 
+def _add_map(context, generate, result, prompt, sid, transcript):
+    try:
+        mapped = context_map(generate, result, prompt, sid, transcript)
+    except Exception:
+        mapped = None
+    if mapped:
+        context.append(mapped)
+
+
 def _setup(engine_generate, cwd):
     try:
         return engine_generate.auto(cwd, "prompt")
@@ -270,13 +279,17 @@ def run(data):
 
     notes_off = os.environ.get("AI_ROUTER_OFF") == "1" or (SHARED / "router.off").exists()
     record = {"ts": int(time.time()), "harness": result.get("action"), "prompt_chars": len(prompt)}
-    if notes_off or len(prompt) < MIN_PROMPT_CHARS or prompt.startswith("/"):
+    if len(prompt) < MIN_PROMPT_CHARS or prompt.startswith("/"):
         return _output(message, context), record
 
     sid = data.get("session_id")
     if not isinstance(sid, str) or not sid:
         return _output(message, context), record      # nothing to remember what was shown: say nothing
     transcript = data.get("transcript_path") if isinstance(data.get("transcript_path"), str) else None
+    if notes_off:
+        # The switch silences the model and task notes only; the mapper has its own shadow and live modes.
+        _add_map(context, generate, result, prompt, sid, transcript)
+        return _output(message, context), record
     root = Path(result["root"]) if result.get("root") else None
     record["project"] = root.name if root else os.path.basename(cwd)
     ctx = {"session": sid, "transcript": transcript}
@@ -324,12 +337,7 @@ def run(data):
                     context.append(pointer_text(fresh, memory.store(root)))
                     state["shown"] = sorted(shown | {n for v in fresh.values() for n in v})
                     pointed = True
-    try:
-        mapped = context_map(generate, result, prompt, sid, transcript)
-    except Exception:
-        mapped = None
-    if mapped:
-        context.append(mapped)
+    _add_map(context, generate, result, prompt, sid, transcript)
     record.update(suggested=bool(message), pointer=pointed)
     return _output(message, context), record
 

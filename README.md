@@ -120,7 +120,7 @@ gets the same once you run `harness trust` in it, when the engine set the folder
 before it had git, or when its first clone checkout matches an account listed in
 `~/.ai-rules/trusted-owners`; fieldbook memory is then added in `.harness/memory/` if the
 fieldbook binary is installed. Beside the block the engine keeps `.harness/context.md`, a
-short index (recent decisions, pitfalls, commands and where to look, at most 900 tokens)
+short index (recent decisions, pitfalls, commands and where to look, at most 700 tokens)
 that `CLAUDE.md` imports, and `.claude/rules/<area>.md` for the api, data, tests, ui,
 workers and infra folders the memory says something about, each loaded only when Claude
 reads a file there. `.harness/README.md` explains the folder. In every other git repo

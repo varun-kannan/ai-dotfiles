@@ -421,7 +421,7 @@ def _append(root, path, template, line):
 def build_block(tags, commands, pm, decisions_ref, workspace=None):
     """The generated block. Per-tag lines are dropped, then commands shortened, to stay within the cap."""
     cfg = _load(BASE / "config" / "project-rules.json", {})
-    cap = _load(BASE / "config" / "harness-budgets.json", {}).get("project_block", 600)
+    cap = _load(BASE / "config" / "harness-budgets.json", {}).get("project_block", 450)
     dos = list(cfg.get("universal", {}).get("do", []))
     donts = list(cfg.get("universal", {}).get("dont", []))
     extra_do, extra_dont = [], []
