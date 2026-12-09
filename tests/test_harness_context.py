@@ -238,7 +238,7 @@ class AreaRules(Base):
     def test_local_mode_rules_are_hidden_from_git(self):
         root = self.shop("theirs", trusted=False)
         generate.setup(root, "session")
-        self.assertFalse((root / ".claude").exists(), "no bank of yours yet")
+        self.assertFalse((root / ".claude" / "rules").exists(), "no bank of yours yet")
         make(root, {".harness/memory/config.yml": "v: 1\n"})
         make(root, {".harness/memory/bank/%s" % k: v for k, v in BANK.items()})
         generate.setup(root, "manual", force=True)

@@ -4,7 +4,7 @@ import sys
 from pathlib import Path
 
 # Bump when the generated block or its inputs change shape; projects regenerate on the next trigger.
-ENGINE_VERSION = 3
+ENGINE_VERSION = 4
 
 BASE = Path(__file__).resolve().parent.parent
 SHARED = Path(os.environ.get("AI_RULES_HOME") or Path.home() / ".ai-rules")
