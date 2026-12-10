@@ -25,7 +25,7 @@ LOCK_ID=""
 FAILED_AGENTS=""
 FAILED_STEPS=""
 # New hooks have a typed marker; the remaining alternatives identify hooks from older installs.
-TYPED_HOOK='^# ai-dotfiles hook: (applypatch-msg|commit-msg|post-checkout|post-merge|pre-applypatch|pre-commit)$'
+TYPED_HOOK='^# ai-dotfiles hook: (applypatch-msg|commit-msg|post-checkout|post-merge|pre-applypatch|pre-commit|pre-push|reference-transaction)$'
 LEGACY_HOOK='^# (ai-dotfiles-hook:|strip-ai-attribution - git commit-msg hook|pre-commit - universal output-hygiene gate|Keeps the project harness current)'
 LINKED="bin engine rules config skills shell agents RULES.md"
 # Only these are copied from bin/, so a stray file there (a patch reject, an editor backup) never

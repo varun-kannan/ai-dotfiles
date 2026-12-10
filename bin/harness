@@ -17,6 +17,8 @@ commands are for looking and for overrides.
     harness review [--status] [DIR] QC and security review of what is staged (--status: read the stamp only)
     harness review --accept ID[,ID] | --accept-all [DIR]
                                     accept the risk of open review findings as the owner (asks to confirm)
+    harness review --repair-ledger [DIR]
+                                    put the review ledger and its copy under ~/.ai-rules back in step (owner)
     harness eval                    decision engine report from labelled outcomes
     harness learn                   label outcomes, refit weights, rebuild calibration
     harness context QUERY|AREA [--cwd DIR] [--budget N]   the .harness/ sections a query or area points to
@@ -58,9 +60,9 @@ from engine import decide, doctor, generate, mapper, outcomes, project, review, 
 
 OPTIONS = {"plan": ("--task",), "auto": ("--trigger", "--cwd", "--previous-head"),
            "status": ("--all",), "init": ("--all",), "excluded": ("--cwd", "--gate"),
-           "tokens": ("--project", "--since", "--compare", "--json"), "review": ("--status", "--accept", "--accept-all"),
+           "tokens": ("--project", "--since", "--compare", "--json"), "review": ("--status", "--accept", "--accept-all", "--repair-ledger"),
            "context": ("--full", "--eval", "--build", "--cwd", "--budget")}
-FLAGS = ("--all", "--json", "--status", "--full", "--eval", "--build", "--gate", "--accept-all")
+FLAGS = ("--all", "--json", "--status", "--full", "--eval", "--build", "--gate", "--accept-all", "--repair-ledger")
 FAILED_ACTIONS = ("unsafe", "damaged", "skipped", "busy", "error")
 
 
@@ -284,7 +286,8 @@ def main(argv):
         ids = options.get("--accept")
         return review.cli(target, status_only=bool(options.get("--status")),
                           accept_ids=[i for i in ids.split(",") if i.strip()] if ids is not None else None,
-                          accept_all=bool(options.get("--accept-all")))
+                          accept_all=bool(options.get("--accept-all")),
+                          repair=bool(options.get("--repair-ledger")))
 
     if cmd == "doctor":
         lines, failed = doctor.run(target)
@@ -352,6 +355,13 @@ def main(argv):
         changed = generate.trust(repo) if cmd == "trust" else generate.untrust(repo)
         word = "trusted" if cmd == "trust" else "not trusted"
         print(("%s: %s" % ("trusted" if cmd == "trust" else "no longer trusted", repo)) if changed else "already %s: %s" % (word, repo))
+        if cmd == "trust" and review.owner_terminal()[0]:
+            # Typed by the owner in a terminal: the commit gate honours it even while a Claude Code
+            # session that started before it is open (engine/review.py confirmed_lines).
+            listed = engine.SHARED / "trusted"
+            for line in (listed.read_text(encoding="utf-8").split("\n") if listed.exists() else []):
+                if line.partition("\t")[0].strip() == str(project.canonical(repo)):
+                    review.owner_confirm("trusted", line)
         if _blocked(root):
             print("  not set up now: %s" % _blocked(root))
             return 0

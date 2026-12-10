@@ -8,6 +8,7 @@ import subprocess
 import sys
 import textwrap
 import time
+from unittest import mock
 
 from helpers import ROOT, Sandbox, commit_all, git, git_init
 
@@ -160,9 +161,11 @@ class Stamps(GateCase):
         for findings, blocked in cases:
             with self.subTest(findings=[(f["severity"], f["status"]) for f in findings]):
                 # Each case is a review of its own: the ledger keeps what an earlier case left open.
+                # Round 2: the ledger has a copy under ~/.ai-rules, and deleting one alone is tampering.
                 ledger = review.ledger_path(self.repo)
-                if ledger.exists():
-                    ledger.unlink()
+                for path in (ledger, review.mirror_path(ledger)):
+                    if path.exists():
+                        path.unlink()
                 self.write_stamp(stamp_for(self.fp(), findings))
                 block, messages = review.stamp_verdict(self.repo)
                 self.assertEqual(block, blocked)
@@ -217,7 +220,8 @@ class GitHookLine(GateCase):
         self.assertIn("pre-commit: 1 open critical or high security finding", r.stderr)
         self.write_stamp(stamp_for(self.fp(), [finding("high", "accepted")]))
         self.assertNotEqual(self.commit().returncode, 0, "the ledger keeps it open whatever the stamp says now")
-        self.assertEqual(len(review.accept(self.repo, ["S1"])), 1)
+        with mock.patch.object(review, "owner_terminal", return_value=(True, "")):          # accept() is the owner's, in a terminal
+            self.assertEqual(len(review.accept(self.repo, ["S1"])), 1)
         self.assertEqual(self.commit().returncode, 0)
 
     def test_missing_stamp_warns_and_commits(self):
@@ -823,5 +827,6 @@ class Hardening(GateCase):
         block, messages = review.stamp_verdict(self.repo)
         self.assertTrue(block, "in a repo you trust it is your own, but it does not lift a finding on record")
         self.assertTrue(all("not run" not in m for m in messages), "and the gate says nothing else")
-        review.accept(self.repo, everything=True)
+        with mock.patch.object(review, "owner_terminal", return_value=(True, "")):
+            review.accept(self.repo, everything=True)
         self.assertEqual(review.stamp_verdict(self.repo), (False, []))

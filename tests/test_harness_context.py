@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import time
+from unittest import mock
 
 from helpers import FAKE_FIELDBOOK, ME, ROOT, Sandbox, commit_all, git, git_env, git_init, make, trusted_repo
 
@@ -630,7 +631,8 @@ class CommitGate(GateRepo):
         r = subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=x", "-c", "user.email=" + ME, "commit", "-m", "c"],
                            capture_output=True, text=True, env=git_env())
         self.assertNotEqual(r.returncode, 0, "the review ledger keeps it open whatever the stamp says now")
-        self.assertEqual(len(review.accept(self.repo, ["S1"])), 1)
+        with mock.patch.object(review, "owner_terminal", return_value=(True, "")):          # accept() is the owner's, in a terminal
+            self.assertEqual(len(review.accept(self.repo, ["S1"])), 1)
         r = subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=x", "-c", "user.email=" + ME, "commit", "-m", "c"],
                            capture_output=True, text=True, env=git_env())
         self.assertEqual(r.returncode, 0, r.stderr)
