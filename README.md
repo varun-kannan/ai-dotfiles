@@ -113,8 +113,9 @@ markers included, before any Bash command that may write a commit: `git commit` 
 what a push sends, and anything it cannot read, such as `eval`, `sh -c "$x"` or a pipe into a
 shell. It holds the command only when a check would block. Any visible way to move git's hooks
 (`core.hooksPath`, config includes, `GIT_CONFIG_*`, `HOME` for git, `git push --no-verify`) is
-held outright, and so is a command that may commit while the effective hooks path skips the
-engine's pre-commit. Behind it, the git
+held outright, with variables set earlier in the same command filled in. Where the effective
+hooks path skips the engine's pre-commit, it judges commits and pushes itself and holds only a
+real finding. Behind it, the git
 `reference-transaction` hook checks every branch update for secrets, conflict markers and
 open ledger findings, `--no-verify` included, and `pre-push` checks again before commits leave
 the machine. Content from upstream gets no exemption: a fetch is free, and what it brought is
@@ -153,7 +154,10 @@ repo) and `.harness-skip` are left alone. `harness
 status`, `harness status --all`, `harness init --all`, `harness doctor` and `harness remove`
 are for looking and overriding. Git hooks run a kept `<hook>.local` first, then do nothing
 in an excluded repository. Doctor and SessionStart warn when husky, lefthook, pre-commit or another
-hooks path replaces the repo's engine pre-commit without calling it. Details:
+hooks path replaces the repo's engine pre-commit without calling it; there the Claude Code hook
+judges commits and pushes itself and holds only a real finding. `git send-pack` and
+`git http-push` run no git hook: the Claude Code hook judges what they send, and in a terminal
+only CI catches them. Details:
 `docs/ENGINE.md`.
 
 In Claude Code a session starts with a short summary of what changed since the last one

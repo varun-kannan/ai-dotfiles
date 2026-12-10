@@ -78,7 +78,7 @@ def main():
         path = tool_input.get("file_path") or tool_input.get("notebook_path")
         if isinstance(path, str) and "/.harness/" in path:
             from engine import generate
-            generate.note_tool_write(path)
+            generate.note_tool_write(path, data.get("tool_name"), tool_input)
         return
 
     if event == "Stop":

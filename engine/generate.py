@@ -466,12 +466,29 @@ def _owned_harness_hashes(root):
     return out
 
 
-def note_tool_write(path):
+def _before_edit(data, tool_input):
+    """The bytes a file held before an Edit (or MultiEdit) that left it as data, or None."""
+    edits = tool_input.get("edits") if isinstance(tool_input.get("edits"), list) else [tool_input]
+    try:
+        text = data.decode("utf-8")
+        for edit in reversed(edits):
+            old, new = edit.get("old_string"), edit.get("new_string")
+            if not isinstance(old, str) or not isinstance(new, str) or new not in text:
+                return None
+            text = text.replace(new, old) if edit.get("replace_all") else text.replace(new, old, 1)
+        return text.encode("utf-8")
+    except (UnicodeDecodeError, AttributeError):
+        return None
+
+
+def note_tool_write(path, tool=None, tool_input=None):
     """After Claude Code's Write or Edit of engine-owned context in .harness/ (the Claude Code
     lifecycle hook calls this), in a folder seen empty that is not a git repository yet: record the
     file's new hash, so the late-arrival rule takes it as this session's work and not as an
-    arrival. A change made any other way (an unpacked archive, a copy, an edit outside Claude
-    Code) still counts as an arrival."""
+    arrival. An Edit keeps the rest of the file, so it is recorded only when the file held what
+    the last record says before it: an edit on top of an arrival does not hide the arrival. A
+    change made any other way (an unpacked archive, a copy, an edit outside Claude Code) still
+    counts as an arrival."""
     parts = Path(os.path.abspath(str(path))).parts
     if ".harness" not in parts[:-1]:
         return False
@@ -485,6 +502,10 @@ def note_tool_write(path):
         if not isinstance(known, dict) or not state.get("seen_empty") or _repo(root) is not None:
             return False
         data = safefs.read_bytes(root, root / rel, 4_000_000)
+        if data is not None and tool not in (None, "Write"):
+            before = _before_edit(data, tool_input or {}) if tool in ("Edit", "MultiEdit") else None
+            if before is None or known.get(rel) != hashlib.sha256(before).hexdigest():
+                return False
         if data is None:
             known.pop(rel, None)
         else:
@@ -1640,6 +1661,8 @@ def _setup(root, trigger, force):
                 # Nor can it earn trust at a later `git init`.
                 state.pop("born_plain", None)
                 state.pop("born_token", None)
+                # What decisions.md now says came with the arrival: it is not named as yours.
+                state["decisions_own"] = False
                 try:
                     safefs.remove(root, root / ".harness" / ".born")
                 except (safefs.Unsafe, OSError):

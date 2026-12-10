@@ -37,9 +37,26 @@ excluded_wait() {
     excl_rc="$(cat "$tmp/.excluded" 2>/dev/null)"
   fi
   case "$excl_rc" in
-    0) exit 0 ;;
+    0) stop_scans; exit 0 ;;
     4) engine_skip=1 ;;
   esac
+}
+# An excluded repository: the scans started beside the question are stopped, and waited for, so
+# nothing of it is read further and nothing is printed after the temporary folder goes.
+gate_pid=""; hyg_pid=""; deps_pid=""
+stop_scans() {
+  local pid kids
+  [ -n "$gate_pid$hyg_pid$deps_pid" ] || return 0
+  exec 2>/dev/null                  # the shell's own notes on the stopped jobs; the hook ends here
+  for pid in $gate_pid $hyg_pid $deps_pid; do
+    # The job first, so it reports nothing about its own programs, then those programs.
+    kids="$(pgrep -P "$pid" 2>/dev/null)"
+    kill -TERM "$pid" 2>/dev/null
+    [ -n "$kids" ] && kill -TERM $kids 2>/dev/null
+  done
+  for pid in $gate_pid $hyg_pid $deps_pid; do
+    wait "$pid" 2>/dev/null
+  done
 }
 # pre-commit - universal output-hygiene gate.
 #
@@ -417,9 +434,8 @@ elif [ -x "$GATE" ] && [ ${#gatescan[@]} -gt 0 ]; then
   gate_pid=$!
   gate_kind=files
 fi
-# The hygiene scan starts now too, beside the gate and the `harness excluded` query (most of its
-# time is the scanner starting up); its result is read only if the scan is still on once that
-# query has answered.
+# The hygiene scan starts now too, beside the gate (most of its time is the scanner starting
+# up); its result is read only if the scan is still on.
 hyg_pid=""
 if [ "$hygiene" = 1 ] && [ -x "$HYGIENE" ] && [ ${#scan[@]} -gt 0 ]; then
   ( cd "$tmp" && printf '%s\0' "${scan[@]}" | xargs -0 -n 200 "$HYGIENE" --security --deadline 60 -- 2>/dev/null \

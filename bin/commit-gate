@@ -62,6 +62,7 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from urllib.parse import quote
 
 MAX_BYTES = 20_000_000
 # Secret patterns run over overlapping windows, never a whole long line at once: a pattern's
@@ -1088,7 +1089,7 @@ def _run_ok(root, args):
         return False
 
 
-def push(root, lines, remote=None):
+def push(root, lines, remote=None, url=None):
     """The pre-push check: lines are "local-ref local-sha remote-ref remote-sha". Commits that the
     remote does not hold yet (by what it reported for the refs pushed to) and that were not
     judged at a branch update or scanned at an earlier push are judged. Mutable local
@@ -1114,7 +1115,7 @@ def push(root, lines, remote=None):
     walked = []
     try:
         negatives = _existing(root, negatives + done + judged + _read_scanned(_baseline_path(root))
-                              + _fetched_tips(root, remote), "commit")
+                              + _fetched_tips(root, remote, url), "commit")
         with _watchdog(deadline) as dog:
             found = judge_commits(root, positives, levels, deadline, negatives,
                                   _existing(root, negatives, "commit"), watchdog=dog, walked=walked)
@@ -1131,20 +1132,123 @@ def push(root, lines, remote=None):
     return _report("", found, "")
 
 
+# Transports that reach another machine. "file://", a path, "." and a bundle file are this
+# machine: what a fetch from them writes into refs/remotes says nothing about the remote.
+REMOTE_URL = re.compile(r"^(?:ssh|git|http|https|git\+ssh|ssh\+git)://(?:[^@/]*@)?(\[[^\]/]*\]|[^/:?#]+)", re.I)
+SCP_URL = re.compile(r"^(?:[^@/:]+@)?(\[[^\]/]*\]|[^/:\[]+):")
+HELPER_URL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9+.-]*::")
+LOOPBACK = re.compile(r"(?i)^\[?(?:localhost(?:\.localdomain)?|127(?:\.\d+){1,3}|0(?:\.0){0,3}|::1?|0:0:0:0:0:0:0:[01])\]?$")
+# Settings and variables that put another program in place of the transport (a "remote" that
+# answers from this machine). The owner's global and system config are trusted.
+TRANSPORT_KEYS = re.compile(r"(?i)^(?:core\.sshcommand|core\.gitproxy|ssh\.variant|remote\..+\.uploadpack|"
+                            r"remote\..+\.vcs|protocol\..+|http\.proxy|http\..+\.proxy|url\..+)$")
+TRANSPORT_ENV = ("GIT_SSH", "GIT_SSH_COMMAND", "GIT_SSH_VARIANT", "GIT_PROXY_COMMAND")
+
+
+def _remote_url(url):
+    """True when url (after insteadOf rewriting) names a transport to another machine."""
+    if not url or url.startswith("-") or HELPER_URL.match(url) or any(c in url for c in "\0\n\r"):
+        return False
+    m = REMOTE_URL.match(url) or SCP_URL.match(url)
+    return bool(m) and not LOOPBACK.match(m.group(1))
+
+
+def _config_scoped(root, pattern):
+    """[(scope, key, value)] of the config entries whose key matches pattern, from every scope
+    including the command line (git -c, GIT_CONFIG_PARAMETERS), without this file's own -c."""
+    env = dict(os.environ, LC_ALL="C")
+    try:
+        r = subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", str(root), "config", "-z", "--show-scope",
+                            "--get-regexp", pattern], capture_output=True, timeout=20, env=env,
+                           stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode not in (0, 1):
+        return None
+    out = []
+    parts = r.stdout.decode("utf-8", "replace").split("\0")
+    for scope, entry in zip(parts[0::2], parts[1::2]):
+        key, _, value = entry.partition("\n")
+        out.append((scope, key, value))
+    return out
+
+
+def _fetch_url(root, name):
+    """The URL a fetch of remote name uses (insteadOf applied) when it is a transport to another
+    machine that no repository setting, command-line setting or variable redirects; else None."""
+    if any(os.environ.get(v) for v in TRANSPORT_ENV):
+        return None
+    try:
+        url = _run(root, ["ls-remote", "--get-url", name], timeout=20).decode("utf-8", "replace").strip()
+    except NotChecked:
+        return None
+    if not _remote_url(url):
+        return None
+    entries = _config_scoped(root, r"^(core\.sshcommand|core\.gitproxy|ssh\.variant|remote\..*\.(uploadpack|vcs|url"
+                                   r"|pushurl)|protocol\..*|http\..*proxy|url\..*)$")
+    if entries is None:
+        return None
+    for scope, key, _value in entries:
+        if scope in ("global", "system"):
+            continue
+        low = key.lower()
+        if scope == "command" or (TRANSPORT_KEYS.match(low) and not low.startswith(("url.", "protocol."))):
+            return None
+    return url
+
+
+def _push_url(root, name):
+    """The URL a push to remote name uses (pushurl and pushInsteadOf applied), or None."""
+    try:
+        return _run(root, ["remote", "get-url", "--push", name], timeout=20).decode("utf-8", "replace").strip() or None
+    except NotChecked:
+        return None
+
+
+def _glob_match(pattern, ref):
+    """The part of ref that the one * in a refspec side stands for ("" for an exact match), or None."""
+    if "*" not in pattern:
+        return "" if pattern == ref else None
+    head, _, tail = pattern.partition("*")
+    if ref.startswith(head) and ref.endswith(tail) and len(ref) >= len(head) + len(tail):
+        return ref[len(head):len(ref) - len(tail)]
+    return None
+
+
+def _fetched_source(ref, refspecs):
+    """True when some refspec writes ref from a branch or tag of the remote."""
+    for spec in refspecs:
+        spec = spec.lstrip("+")
+        if spec.startswith("^") or ":" not in spec:
+            continue
+        src, dst = spec.split(":", 1)
+        star = _glob_match(dst, ref)
+        if star is None:
+            continue
+        source = src.replace("*", star, 1) if "*" in src else src
+        if source.startswith(("refs/heads/", "refs/tags/")) and ".." not in source:
+            return True
+    return False
+
+
 def _record_fetched(root, updates, argv):
-    """Keep the remote-tracking values a real fetch (or clone) writes: what that remote held. The
-    process is read by its exact arguments; a fetch from a path, a URL or "." (which can write any
-    local commit into refs/remotes) records nothing, nor does one naming a remote other than the
-    refs' own."""
+    """Keep the remote-tracking values a real fetch (or clone) writes: what that remote held,
+    with the URL it came from. Recorded only for a fetch that names a configured remote (or
+    none) whose URL reaches another machine (not ".", a path, file:// or a bundle; no setting
+    of the repository, the command line or the environment swaps in another transport or URL),
+    and only for refs written from that remote's branches and tags. A fetch from a path, a URL
+    or "." (which can write any local commit into refs/remotes) records nothing, nor does one
+    naming a remote other than the refs' own."""
     sub, i = _subcommand_at(argv)
     if sub not in ("fetch", "clone"):
         return
-    keep = updates
+    try:
+        names = set(_run(root, ["remote"]).decode("utf-8", "replace").split())
+    except NotChecked:
+        return
+    explicit = []
+    allowed = names
     if sub == "fetch":
-        try:
-            names = set(_run(root, ["remote"]).decode("utf-8", "replace").split())
-        except NotChecked:
-            return
         words, multiple = [], False
         while i < len(argv):
             a = argv[i]
@@ -1153,43 +1257,73 @@ def _record_fetched(root, updates, argv):
                 break
             if a in ("--multiple", "--all"):
                 multiple = True
-            elif a in ("--upload-pack", "--depth", "--deepen", "--shallow-since", "--shallow-exclude", "--jobs",
-                       "-j", "--negotiation-tip", "--server-option", "-o", "--recurse-submodules-default",
-                       "--submodule-prefix", "--filter", "--refmap"):
+            elif a in ("--refmap", "--upload-pack") or a.startswith(("--refmap=", "--upload-pack=")):
+                return              # another mapping or program: no evidence of what the remote holds
+            elif a in ("--depth", "--deepen", "--shallow-since", "--shallow-exclude", "--jobs", "-j",
+                       "--negotiation-tip", "--server-option", "-o", "--recurse-submodules-default",
+                       "--submodule-prefix", "--filter"):
                 i += 1
-            elif a.startswith("--upload-pack="):
-                return              # another program answered: no evidence of what the remote holds
             elif not a.startswith("-"):
                 words.append(a)
             i += 1
         allowed = set(words if multiple else words[:1]) or names
         if not allowed <= names:
             return
-        keep = [(ref, sha) for ref, sha in updates if ref.split("/")[2:3] and ref.split("/")[2] in allowed]
+        if not multiple:
+            explicit = words[1:]
+            # A refspec whose destination is not a full ref name is resolved by git in ways this
+            # check does not repeat.
+            if any(":" in w and not w.split(":", 1)[1].startswith("refs/") and w.split(":", 1)[1] for w in explicit):
+                return
+    keep = []
+    for name in sorted(allowed):
+        url = _fetch_url(root, name)
+        if url is None:
+            continue
+        try:
+            configured = _run(root, ["config", "--get-all", "remote.%s.fetch" % name]).decode(
+                "utf-8", "replace").split()
+        except NotChecked:
+            configured = []
+        for ref, sha in updates:
+            if not OID.match(sha):
+                continue
+            # A ref an explicit refspec writes is judged by that refspec alone; the others are the
+            # remote-tracking updates the configured refspecs make along the way.
+            named = [w for w in explicit if ":" in w and _glob_match(w.lstrip("+").split(":", 1)[1], ref) is not None]
+            if _fetched_source(ref, named if named else configured):
+                keep.append("%s %s %s %s" % (ref, sha, name, quote(url, safe="")))
     path = _common_dir(root)
     safefs = _engine("safefs")
     if not keep or path is None or safefs is None:
         return
     old = (safefs.read_small(path / FETCHED, 1 << 20) or b"").decode("ascii", "replace").splitlines()
-    lines = list(dict.fromkeys(old + ["%s %s" % (ref, sha) for ref, sha in keep if OID.match(sha)]))[-FETCHED_KEEP:]
+    lines = list(dict.fromkeys([l for l in old if len(l.split()) == 4] + keep))[-FETCHED_KEEP:]
     try:
         safefs.write_text(path, path / FETCHED, "".join(l + "\n" for l in lines))
     except Exception:
         pass
 
 
-def _fetched_tips(root, remote):
+def _fetched_tips(root, remote, push_url=None):
     """The current remote-tracking tips of remote whose value a fetch of that remote wrote
-    (_record_fetched). A tip moved by update-ref or anything else is not one."""
-    if not remote or not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", remote):
+    (_record_fetched), when the push goes to the very URL that fetch read and the remote's
+    fetch URL is still that one. A tip moved by update-ref or anything else is not one, nor is
+    one read from another URL than the push goes to."""
+    if not remote or not push_url or not re.match(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$", remote) or ".." in remote:
         return []
     path = _common_dir(root)
     safefs = _engine("safefs")
     if path is None or safefs is None:
         return []
-    recorded = set((safefs.read_small(path / FETCHED, 1 << 20) or b"").decode("ascii", "replace").splitlines())
+    url = _fetch_url(root, remote)
+    if url is None or url != push_url or _push_url(root, remote) != url:
+        return []
+    wanted = " %s %s" % (remote, quote(url, safe=""))
+    recorded = set(l[:-len(wanted)] for l in (safefs.read_small(path / FETCHED, 1 << 20) or b"").decode(
+        "ascii", "replace").splitlines() if l.endswith(wanted))
     try:
-        out = _run(root, ["for-each-ref", "--format=%(refname) %(objectname)", "refs/remotes/%s/" % remote])
+        out = _run(root, ["for-each-ref", "--format=%(refname) %(objectname)", "refs/remotes/"])
     except NotChecked:
         return []
     return [line.split()[1] for line in out.decode("utf-8", "replace").splitlines()
@@ -1435,7 +1569,8 @@ def main(argv):
             lines = sys.stdin.read().splitlines()
             if a == "--push":
                 remote = argv[i + 1] if i + 1 < len(argv) and not argv[i + 1].startswith("-") else None
-                return push(where, lines, remote)
+                url = argv[i + 2] if remote and i + 2 < len(argv) else None
+                return push(where, lines, remote, url)
             return transaction(where, lines, os.environ.get("GATE_GIT_PID"))
         if a == "--review":
             review_mode = True

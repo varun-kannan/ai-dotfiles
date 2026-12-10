@@ -1777,11 +1777,18 @@ BUILTINS = INDEX_COMMANDS | {
     "gc", "bisect", "cat-file", "for-each-ref", "symbolic-ref", "var", "whatchanged", "archive", "format-patch",
     "send-email", "range-diff", "maintenance", "sparse-checkout", "difftool", "mergetool", "lfs", "update-ref",
     "write-tree", "mktree", "hash-object", "replace", "filter-branch", "fast-import", "fast-export", "mktag",
-    "merge-tree", "merge-file", "merge-base", "name-rev", "show-ref", "verify-commit", "repack", "prune", "fsck"}
+    "merge-tree", "merge-file", "merge-base", "name-rev", "show-ref", "verify-commit", "repack", "prune", "fsck",
+    "send-pack", "http-push"}
 # Git commands that write commits or move branches without the pre-commit hook.
 WRITERS = {"merge", "pull", "cherry-pick", "revert", "rebase", "am", "commit-tree", "update-ref", "write-tree",
            "mktree", "read-tree", "update-index", "replace", "filter-branch", "fast-import", "symbolic-ref",
-           "filter-repo", "subtree", "push"}
+           "filter-repo", "subtree", "push", "send-pack", "http-push"}
+# Git commands that upload commits. push runs the pre-push hook; send-pack and http-push run no
+# hook at all, so the commits they send are judged here or the command is held.
+PUSHERS = {"push", "send-pack", "http-push"}
+# Settings that decide what a push with no refspec sends.
+PUSH_CONFIG_KEY = re.compile(r"(?i)^(?:remote\..+\.(?:push|mirror)|push\.default|remote\.pushdefault|"
+                             r"branch\..+\.(?:pushremote|remote))$")
 ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 VARIABLE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
 # What only the owner decides, in a terminal: accepting a finding, the ledger itself, and the
@@ -1841,6 +1848,9 @@ def _parse(command):
     """[(words, redirections)] for each simple command, None when it does not parse as shell words."""
     lex = shlex.shlex(command, posix=True, punctuation_chars="();<>|&\n")
     lex.whitespace = " \t\r"
+    # A variable stays part of its word ($o, ${K}Path, "${a[@]}"), and so do refspecs and -c values
+    # (a:b, +a:b, x=a,b).
+    lex.wordchars += "$@{}[]:+,%^"
     try:
         tokens = _split_operators(list(lex))
     except ValueError:
@@ -2053,6 +2063,136 @@ def _targets(sub, args):
     return None
 
 
+class _PushConfig:
+    """The repository's git config as a push reads it, with the command's own -c settings last."""
+
+    def __init__(self, folder, configs):
+        self.values = {}
+        r = _git(folder, "config", "-z", "--list")
+        if r is not None and r.returncode == 0:
+            for entry in r.stdout.split("\0"):
+                key, _, value = entry.partition("\n")
+                if key:
+                    self.values.setdefault(_config_key(key), []).append(value)
+        for key, value in configs:
+            self.values.setdefault(_config_key(key), []).append(value)
+
+    def all(self, key):
+        return self.values.get(_config_key(key), [])
+
+    def last(self, key, default=None):
+        found = self.all(key)
+        return found[-1] if found else default
+
+
+def _config_key(key):
+    """A config key with its section and variable names in lower case and its subsection as written."""
+    first, dot, rest = key.partition(".")
+    if not dot:
+        return key.lower()
+    middle, dot2, last = rest.rpartition(".")
+    return "%s.%s.%s" % (first.lower(), middle, last.lower()) if dot2 else "%s.%s" % (first.lower(), rest.lower())
+
+
+def _true(value):
+    return value is not None and value.strip().lower() in ("", "true", "yes", "on", "1")
+
+
+def _refs(folder, prefix="refs/"):
+    r = _git(folder, "for-each-ref", "--format=%(refname)", prefix)
+    return None if r is None or r.returncode != 0 else [l for l in r.stdout.splitlines() if l]
+
+
+def _push_targets(folder, sub, args, configs):
+    """(words, None): the refs and revisions whose commits a push, send-pack or http-push sends,
+    for _judge_targets; branches and tags are left out, since a branch update already judged
+    them. (None, why) when what it sends cannot be worked out here."""
+    values = {"-o", "--push-option", "--repo", "--receive-pack", "--exec"} if sub == "push" else set()
+    plain, flags, repo, i = [], set(), None, 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            plain.extend(args[i + 1:])
+            break
+        if a in values:
+            if a == "--repo" and i + 1 < len(args):
+                repo = args[i + 1]
+            i += 2
+            continue
+        if a.startswith("--repo="):
+            repo = a.split("=", 1)[1]
+        elif a.startswith("-"):
+            flags.add(a.split("=", 1)[0])
+        else:
+            plain.append(a)
+        i += 1
+    if "--stdin" in flags:
+        return None, "it reads the refs to send from its input"
+    if flags & {"--delete", "-d", "-D"}:
+        return [], None
+    conf = _PushConfig(folder, configs)
+    if sub == "push":
+        remote = plain[0] if plain else repo
+        refspecs = plain[1:]
+        if remote is None:
+            branch = _git(folder, "symbolic-ref", "-q", "--short", "HEAD")
+            name = branch.stdout.strip() if branch is not None and branch.returncode == 0 else ""
+            remote = (conf.last("branch.%s.pushremote" % name) if name else None) or conf.last("remote.pushdefault") \
+                or (conf.last("branch.%s.remote" % name) if name else None) or "origin"
+    else:
+        refspecs = plain[1:]
+        remote = None
+    # The command reader splits "+a:b" and "HEAD^{}" at their punctuation: glue them back.
+    glued = []
+    for word in refspecs:
+        if glued and (glued[-1][-1:] in "+:^@{~" or word[:1] in "+:^@{}~"):
+            glued[-1] += word
+        else:
+            glued.append(word)
+    refspecs = glued
+    if "--mirror" in flags or (sub == "push" and not refspecs and remote and _true(conf.last("remote.%s.mirror" % remote))):
+        found = _refs(folder)
+        if found is None:
+            return None, "git did not list the refs a mirror push sends"
+        return [r for r in found if not r.startswith(("refs/heads/", "refs/tags/"))], None
+    if flags & {"--all", "--branches"}:
+        return [], None
+    if not refspecs and sub == "push":
+        refspecs = conf.all("remote.%s.push" % remote) if remote else []
+        if not refspecs:
+            default = (conf.last("push.default") or "simple").strip().lower()
+            return ([] if default in ("nothing", "matching") else ["HEAD"]), None
+    if not refspecs:
+        # send-pack and http-push with no ref send the refs both sides have: any of them.
+        found = _refs(folder)
+        if found is None:
+            return None, "git did not list the refs it may send"
+        return [r for r in found if not r.startswith(("refs/heads/", "refs/tags/"))], None
+    words, j = [], 0
+    while j < len(refspecs):
+        spec = refspecs[j].lstrip("+")
+        j += 1
+        if spec == "tag" and j < len(refspecs):
+            words.append("refs/tags/" + refspecs[j])
+            j += 1
+            continue
+        if spec.startswith("^"):
+            return None, "a negative refspec"
+        source = spec.split(":", 1)[0]
+        if not source:
+            continue                      # ":dst" deletes, ":" sends the matching branches
+        if "*" in source:
+            found = _refs(folder)
+            if found is None:
+                return None, "git did not list the refs a wildcard refspec sends"
+            head, _, tail = source.partition("*")
+            words.extend(r for r in found if r.startswith(head) and r.endswith(tail)
+                         and not r.startswith(("refs/heads/", "refs/tags/")))
+            continue
+        words.append(source)
+    return words, None
+
+
 class _Reader:
     """Walks a shell command and lists what it may do to commits: actions of kind "commit" (a
     git commit the hook can read), "write" (another git command that may write a commit or move
@@ -2080,6 +2220,7 @@ class _Reader:
         self.words = []
         self.dynamic = False              # an earlier step may make the objects or refs a later word names
         self.env_unknown = False          # an earlier step sets environment variables the hook cannot read
+        self.push_config = False          # an earlier step changes what a push with no refspec sends
 
     def expand(self, word):
         """word with $NAME and ${NAME} filled in from what the command set, or None when it holds
@@ -2090,6 +2231,10 @@ class _Reader:
             return None
         out = VARIABLE.sub(lambda m: self.vars.get(m.group(1) or m.group(2), "\0"), word)
         return None if "\0" in out or "$" in out else out
+
+    def override(self, why):
+        """A visible way around the git hooks that the hook reads only after filling in variables."""
+        self.actions.append({"kind": "override", "why": why, "folder": self.folder, "env": {}})
 
     def opaque(self, folder=_MISSING, narrow=False):
         self.unreadable = self.unreadable or not narrow
@@ -2218,6 +2363,8 @@ class _Reader:
             return
         if name == "eval":
             if any(self.expand(w) is None for w in rest):
+                if re.search(r"\bgit\b|AI_GATE|AI_HYGIENE", " ".join(rest)):
+                    self.override("eval runs git with words built by a substitution or a variable it cannot read")
                 self.opaque()
             else:
                 self.run(" ".join(rest), depth + 1)
@@ -2286,6 +2433,35 @@ class _Reader:
         if GIT_NAME.match(name):
             self.git(name, rest, env, redirs, depth)
 
+    def push(self, sub, args, target, folder, configs):
+        """A push, send-pack or http-push: the commits it sends, judged as a branch update is
+        (_push_targets), or a hold when they cannot be worked out here."""
+        words = [self.expand(a) for a in args]
+        if any(w is None for w in words):
+            self.override("git %s with an argument built by a variable or a substitution it cannot read" % sub)
+            return
+        if any(len(w) >= 7 and "--no-verify".startswith(w.split("=", 1)[0]) for w in words):
+            self.override("git %s --no-verify" % sub)
+            return
+        if any(re.search(r"\s", w) and "$" in a for w, a in zip(words, args)):
+            self.actions.append(dict(target, kind="push", sub=sub, why="an argument holds spaces after its variables "
+                                     "are filled in, so how the shell splits it is not known here"))
+            return
+        explicit = sub != "push" or bool([w for w in words if not w.startswith("-")][1:])
+        if self.push_config and not explicit:
+            self.actions.append(dict(target, kind="push", sub=sub, why="an earlier step of the same command changes "
+                                     "the settings that decide what it sends"))
+            return
+        if folder is None:
+            self.actions.append(dict(target, kind="push", sub=sub, why="which repository it runs in is not known"))
+            return
+        found, why = _push_targets(folder, sub, words, configs)
+        if found is None:
+            self.actions.append(dict(target, kind="push", sub=sub, why=why))
+            return
+        self.actions.append(dict(target, kind="write", sub=sub, untracked=False, targets=found, strict=sub != "push",
+                                 dynamic=self.dynamic, env_unknown=self.env_unknown))
+
     def real_program(self, word):
         """The real path of the program a word runs (a link followed), or None."""
         try:
@@ -2353,7 +2529,7 @@ class _Reader:
     def git(self, name, rest, env, redirs, depth):
         env = dict(self.exported, **env)
         folder, git_dir, work_tree = self.folder, None, None
-        inline, unknown_aliases = {}, False
+        inline, unknown_aliases, configs = {}, False, []
         skips = ("AI_HYGIENE_SKIP" in env or "AI_GATE_BYPASS" in env or any(k.startswith("GIT_CONFIG") for k in env)
                  or self.env_unknown)
         program = any(k.startswith(("GIT_CONFIG", "GIT_EXEC_PATH", "GIT_SSH", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR",
@@ -2373,6 +2549,7 @@ class _Reader:
                     i += 2
                 else:
                     i += 1
+                rawvalue = value
                 value = self.expand(value)
                 if opt == "-C":
                     folder = None if value is None or folder is None else os.path.join(folder, os.path.expanduser(value))
@@ -2383,12 +2560,19 @@ class _Reader:
                     work_tree = value
                     folder = folder if value is not None else None
                 elif opt in ("-c", "--config-env"):
+                    raw = rawvalue or ""
                     if value is None:
                         unknown_aliases = True
                         skips = True
+                        if re.search(r"[$`]", raw.partition("=")[0]) or re.search(r"(?i)hookspath|include", raw):
+                            self.override("git -c with a setting name built by a variable or a substitution")
                         continue
                     key, _, setting = value.partition("=")
                     key = key.lower()
+                    configs.append((key, setting if opt == "-c" else None))
+                    if ("hookspath" in key or key.startswith("include")) and re.search(r"[$`]", raw):
+                        # Literal text is held by owner_only; an alias's own -c is judged like --no-verify.
+                        self.override("git -c %s, which moves or adds to git's hooks or config" % _plain(key, 80))
                     if PROGRAM_KEY.match(key):
                         program = True
                     if key.startswith("alias."):
@@ -2456,7 +2640,17 @@ class _Reader:
         if sub in ("am", "apply"):
             files = [a for a in subargs if not a.startswith("-")] + [t for op, t in redirs if op == "<"]
             self.actions.append(dict(target, kind="patch", files=files))
-        if _writes(sub, subargs, folder):
+        if sub == "config" and not any(a in ("--get", "--get-all", "--get-regexp", "--list", "-l", "--show-origin",
+                                             "--show-scope", "--get-urlmatch") for a in subargs) \
+                and any(PUSH_CONFIG_KEY.match(self.expand(a) or "") or self.expand(a) is None for a in subargs
+                        if not a.startswith("-")):
+            self.push_config = True
+        if sub in PUSHERS:
+            self.push(sub, subargs, target, folder, configs)
+        elif sub.startswith("remote-") or sub in ("receive-pack",):
+            self.actions.append(dict(target, kind="push", sub=sub, why="git %s speaks a transport protocol directly, "
+                                     "so what it sends cannot be read in advance" % _plain(sub, 40)))
+        elif _writes(sub, subargs, folder):
             words = _targets(sub, subargs)
             if words is not None:
                 words = [self.expand(w) for w in words]
@@ -2536,6 +2730,8 @@ def _glob_targets(word, folder):
     text = os.path.expandvars(os.path.expanduser(word))
     if not text:
         return []
+    # A variable the shell fills in later (a loop variable) may stand for any name.
+    text = re.sub(r"\$(?:\{[^}/]*\}|[A-Za-z_][A-Za-z0-9_]*|[@*#?$!0-9])", "*", text)
     base = text if os.path.isabs(text) else os.path.join(folder or "/", text)
     if not any(c in text for c in "*?["):
         return [base]
@@ -2571,6 +2767,37 @@ def _opens_terminal(name, args, command):
     return name == "osascript" and bool(re.search(r"(?i)terminal|iterm|\bwarp\b|ghostty|kitty|alacritty", command))
 
 
+# Programs that only search text: a hook setting named in their arguments is a search term.
+SEARCHERS = {"grep", "egrep", "fgrep", "rg", "ag", "ack"}
+
+
+def _hook_setting(command, parsed, strip):
+    """The HOOK_SETTING match in a command, simple command by simple command: a search for the
+    words (grep -rn GIT_CONFIG src) is not one, and --template counts only where git may run
+    (npx create-react-app --template, gh repo create --template are not git)."""
+    if not parsed:
+        return HOOK_SETTING.search(strip(command))
+    programs = []
+    for ws, redirs in parsed:
+        i = 0
+        while i < len(ws) and (ASSIGNMENT.match(ws[i]) or ws[i] in KEYWORDS or os.path.basename(ws[i]) in WRAPPERS):
+            i += 1
+        programs.append((ws, redirs, i, os.path.basename(ws[i]) if i < len(ws) else ""))
+    # Text found by a search and run by a shell or an interpreter (grep x | sh) is code, not a search.
+    runs_code = any(n in SHELLS or n in RUNNERS or n in ("eval", "source", ".") or INTERPRETER.match(n)
+                    for _, _, _, n in programs)
+    for ws, redirs, i, name in programs:
+        text = strip(" ".join(ws) + " " + " ".join(t for _, t in redirs))
+        if name in SEARCHERS and i == 0 and not redirs and not runs_code:
+            continue
+        for m in HOOK_SETTING.finditer(text):
+            if m.group(0).strip().startswith("--template") and not any(
+                    GIT_NAME.match(os.path.basename(w)) or re.search(r"\bgit\b", w) for w in ws):
+                continue
+            return m
+    return None
+
+
 def owner_only(command, cwd=None):
     """The hold-back message for a command that takes a decision only the owner makes, else None:
     accepting findings, the ledger, harness trust, harness-exclude, harness.off, AI_GATE_BYPASS,
@@ -2585,7 +2812,7 @@ def owner_only(command, cwd=None):
     parsed = _parse(command) or []
     words = " ".join(w for ws, _ in parsed for w in ws)
     strip = lambda text: re.sub(r"\bcommit\b[^;&|\n]*?\s--template(?:=|\s+)\S+", "", text)
-    hooks = HOOK_SETTING.search(strip(command)) or HOOK_SETTING.search(strip(words))
+    hooks = _hook_setting(command, parsed, strip)
     hit = (OWNER_ONLY.search(command) or OWNER_ONLY.search(words) or hooks or PUSH_SKIP.search(command)
            or PUSH_SKIP.search(words))
     if not hit:
@@ -2612,8 +2839,15 @@ def owner_only(command, cwd=None):
             checked = 0
             for ws, redirs in parsed:
                 for word in list(ws) + [t for _, t in redirs]:
-                    if not re.search(r"[/~*?\[$]", word) or len(word) > 4096:
+                    if len(word) > 4096:
                         continue
+                    if not re.search(r"[/~*?\[$]", word):
+                        # A plain name in the folder: only a second hard link can make it the owner's.
+                        try:
+                            if not cwd or os.lstat(os.path.join(cwd, word)).st_nlink < 2:
+                                continue
+                        except (OSError, ValueError):
+                            continue
                     checked += 1
                     if checked > 200 or _owner_target(word, cwd, owner):
                         hit = True
@@ -2852,13 +3086,20 @@ def run_checks(actions, cwd, moved=False):
             continue
         if top is not None and top not in hooks_gap:
             hooks_gap[top] = _unexpected_hooks_path(top)
-            if hooks_gap[top]:
-                held.append("Held back in %s: core.hooksPath (from the repository, global or included git config) "
-                            "names hooks that do not run the commit gate's pre-commit, so a commit or branch update "
-                            "here would not be checked. Ask the owner to restore the hook path, or to call "
-                            "~/.git-templates/hooks/pre-commit from the hook manager's pre-commit." % top)
-        if top is not None and hooks_gap.get(top):
+            if hooks_gap[top] and gate_mode(top) == "off":
+                hooks_gap[top] = "off"    # an excluded repository is left alone
+            elif hooks_gap[top] and _first_hooks_path_note(top):
+                notes.append("Review gate note for %s: core.hooksPath (from the repository, global or included git "
+                             "config) names hooks that do not run the commit gate, so git checks nothing here and "
+                             "this hook judges each commit and push itself, holding only what the gate would block. "
+                             "To have git check too, call ~/.git-templates/hooks/pre-commit (and pre-push) from the "
+                             "hook manager's hooks." % top)
+        if top is not None and hooks_gap.get(top) == "off":
             continue
+        if top is not None and hooks_gap.get(top):
+            # No git hook runs here: the command is judged as one that skips them.
+            action = dict(action, skips=True)
+            may_skip = True
         if top is None:
             # Not a repository yet (`git worktree add ../wt && cd ../wt`), or a folder the hook
             # could not work out: the files it can take come from here.
@@ -2883,17 +3124,31 @@ def run_checks(actions, cwd, moved=False):
             if found:
                 held.append(_held(top, [m for _, m in found]))
             continue
-        if kind == "write" and action.get("targets") is not None and not action.get("dynamic") and not unknown:
+        if kind == "push":
+            held.append("Held back in %s: git %s uploads commits, and the commit gate cannot tell in advance which: "
+                        "%s. Name what to send in plain words (git push origin <branch>), with no variable or "
+                        "substitution in the command, and use git push rather than send-pack or http-push."
+                        % (top, action.get("sub"), action.get("why")))
+            continue
+        pusher = action.get("sub") in PUSHERS
+        if kind == "write" and action.get("targets") is not None and not unknown \
+                and (pusher or not action.get("dynamic")):
+            # A push is judged on what its words name now even after an earlier step of the same
+            # command: the commits that step makes are judged below, through the index.
             verdict = _judge_targets(top, action["targets"])
+            if verdict is None and action.get("strict"):
+                verdict = ([], ["a ref it sends names no commit git knows"])
             if verdict is not None:
                 lines, gaps = verdict
-                if lines or (gaps and (action.get("skips") or action.get("env_unknown"))):
+                if lines or (gaps and (action.get("skips") or action.get("env_unknown") or action.get("strict"))):
                     held.append("Held back in %s: git %s would put commits on a branch whose new content the commit "
                                 "gate %s:\n%s\nFix what is listed in a new commit; content from another repository "
                                 "that only looks like a secret (a test fixture) is the owner's call."
                                 % (top, action.get("sub"), "would block" if lines else "could not check",
                                    "\n".join(lines or [_gaps_message(top, gaps)])))
-                continue
+                    continue
+                if not action.get("dynamic"):
+                    continue
         if kind == "write" and action.get("env_unknown"):
             held.append("Held back in %s: this command sets environment variables through a variable or a command "
                         "substitution (export $(...), env \"${v}=1\") and then runs git %s, which may then skip the git "
@@ -2935,6 +3190,20 @@ def run_checks(actions, cwd, moved=False):
             log({"event": "error", "error": traceback.format_exc()})
             held.append(_failed(top, True)[1])
     return held, notes
+
+
+def _first_hooks_path_note(top):
+    """True the first time a repository whose hooks path skips the gate is met (kept in the logs folder)."""
+    path = SHARED / "logs" / "hooks-path-noted"
+    try:
+        seen = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+        if str(top) in seen:
+            return False
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("\n".join((seen + [str(top)])[-500:]) + "\n", encoding="utf-8")
+    except OSError:
+        pass
+    return True
 
 
 def _judge_targets(top, words):
@@ -3058,6 +3327,14 @@ def hook(stdin, default_cwd=None):
         except Exception:
             log({"event": "error", "error": traceback.format_exc()})
             actions, moved = ([{"kind": "opaque", "folder": cwd, "env": {}}] if "git" in command else []), False
+        overrides = [a["why"] for a in actions if a["kind"] == "override"]
+        if overrides:
+            sys.stderr.write("Held back: %s. With the variables filled in, this may skip or move git's hooks "
+                             "(--no-verify, core.hooksPath, a config include, AI_GATE_BYPASS), and words the hook "
+                             "cannot read count as such a skip on git push and on -c. Write the git command in plain "
+                             "words; skipping the hooks is the owner's decision, in a terminal.\n"
+                             % _plain("; ".join(dict.fromkeys(overrides)), 400))
+            return 2
         may_run_git = bool(actions) or bool(MAY_RUN_GIT.search(command))
         if may_run_git and DYNAMIC_ENV.search(command):
             sys.stderr.write("Held back: this command sets environment variables whose names or values come from a "
@@ -3231,9 +3508,12 @@ def owner_file(path):
     except OSError:
         linked = False
     if linked:
-        # A second hard link to Claude Code's settings is the same file under another name.
+        # A second hard link to Claude Code's settings, or to the hooks or config of the git
+        # folder of a repository the file sits in, is the same file under another name.
         import glob
         if any(same(real, f) for f in glob.glob(os.path.join(claude, "settings*.json"))):
+            return True
+        if any(same(real, f) for f in _linked_git_files(os.path.dirname(real))):
             return True
     # Letter case is ignored throughout: on a case-insensitive volume .Git/Config is .git/config.
     name = os.path.basename(real).casefold()
@@ -3243,6 +3523,32 @@ def owner_file(path):
     inner = inner.casefold() if inner is not None else None
     return inner is not None and (inner in ("config", "config.worktree") or inner.startswith("hooks/")
                                   or inner == "hooks" or inner.startswith("ai-dotfiles-"))
+
+
+def _linked_git_files(folder):
+    """The config files and hooks of the git folders of the repositories holding folder."""
+    import glob
+    found, seen = [], set()
+    while folder and folder not in seen:
+        seen.add(folder)
+        dotgit = os.path.join(folder, ".git")
+        dirs = []
+        if os.path.isdir(dotgit):
+            dirs.append(dotgit)
+        elif os.path.isfile(dotgit):
+            data = (safefs.read_small(dotgit, 4096) or b"").decode("utf-8", "replace").strip()
+            if data.startswith("gitdir:"):
+                inner = os.path.join(folder, data[len("gitdir:"):].strip())
+                dirs.append(inner)
+                common = (safefs.read_small(os.path.join(inner, "commondir"), 4096) or b"").decode(
+                    "utf-8", "replace").strip()
+                if common:
+                    dirs.append(os.path.join(inner, common))
+        for d in dirs:
+            found += [os.path.join(d, "config"), os.path.join(d, "config.worktree")]
+            found += glob.glob(os.path.join(d, "hooks", "*"))[:200]
+        folder = os.path.dirname(folder) if os.path.dirname(folder) != folder else None
+    return found
 
 
 def _record_here(cwd):

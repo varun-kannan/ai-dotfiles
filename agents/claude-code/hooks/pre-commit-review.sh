@@ -42,6 +42,8 @@ command -v python3 >/dev/null 2>&1 || exit 0
 input="$(cat)"
 text="$(printf '%s' "$input" | sed -E -e 's/"(transcript_path|cwd|session_id|hook_event_name|permission_mode|tool_use_id|description|tool_name)"[[:space:]]*:[[:space:]]*"([^"\\]|\\.)*"//g' \
   -e 's/"(timeout|run_in_background|dangerouslyDisableSandbox)"[[:space:]]*:[[:space:]]*[^,}]*//g')"
+# Letter case is ignored: on a case-insensitive volume .GIT/HOOKS is .git/hooks.
+shopt -s nocasematch
 case "$text" in
   *git*|*commit*|*harness*|*allow-secret*|*ai-rules*|*ai-dotfiles*|*ledger*|*review*|*AI_GATE*|*AI_HYGIENE*|*GIT_*|*CDPATH*|\
   *'$'*|*'`'*|*'~'*|*'*'*|*'?'*|*'['*|*'\\'*|*'<<'*|*eval*|*source*|*exec*|*xargs*|*parallel*|*hash*|*alias*|\
@@ -53,6 +55,7 @@ case "$text" in
     quick=0 ;;
   *) quick=1 ;;
 esac
+shopt -u nocasematch
 if [ "$quick" = 1 ]; then
   # A task runner runs steps from a file in the folder; one whose file names git gets the full look.
   case "$text" in

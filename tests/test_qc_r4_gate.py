@@ -106,32 +106,43 @@ class ConfigIndirection(R3Base):
 
 
 class EffectiveHooksPath(R3Base):
+    """A hooks path that skips the engine's hooks: the Claude Code hook judges each command as one
+    that skips the git hooks (J8-3 in round 5 replaced holding every command there)."""
+
     def setUp(self):
         super().setUp()
         self.sh("git commit -qm one")
 
-    def test_an_unexpected_hooks_path_holds_what_may_commit_and_lets_reads_through(self):
+    def test_an_unexpected_hooks_path_judges_what_may_commit_and_lets_reads_through(self):
         git(self.repo, "config", "core.hooksPath", "/dev/null")
-        for command in ("git commit -qm x", "git push origin HEAD", "git merge --ff-only HEAD",
-                        'c=x; sh -c "$c"'):
+        for command in ("git commit -qm x", "git push origin HEAD", "git merge --ff-only HEAD", "git status",
+                        "git log --oneline -3", "git config --get core.hooksPath", "ls"):
+            with self.subTest(command=command):
+                result = self.hook(command)
+                self.assertEqual(result.returncode, 0, (command, result.stderr))
+        self.stage({"app.py": "print(3)\n"})
+        self.open_high(fid="S7")
+        for command in ("git commit -qm x", 'c=x; sh -c "$c"'):
             with self.subTest(command=command):
                 result = self.hook(command)
                 self.assertEqual(result.returncode, 2, command)
-                self.assertIn("core.hooksPath", result.stderr)
-        for command in ("git status", "git log --oneline -3", "git config --get core.hooksPath", "ls"):
-            with self.subTest(command=command):
-                self.assertEqual(self.hook(command).returncode, 0, command)
+                self.assertIn("S7", result.stderr)
 
     def test_a_hooks_path_from_an_include_or_the_global_config_counts(self):
+        self.stage({"app.py": "print(3)\n"})
+        self.open_high(fid="S7")
         cfg = self.tmp / "inc.cfg"
         cfg.write_text("[core]\n\thooksPath = /dev/null\n")
         git(self.repo, "config", "include.path", str(cfg))
-        self.assertEqual(self.hook("git commit -qm x").returncode, 2)
+        self.assertEqual(self.hook('c=x; sh -c "$c"').returncode, 2)
         git(self.repo, "config", "--unset", "include.path")
-        self.assertEqual(self.hook("git commit -qm x").returncode, 0)
+        self.assertEqual(self.hook('c=x; sh -c "$c"').returncode, 2)       # unreadable: judged anyway
+        commit = self.secret_commit()
+        self.assertEqual(self.hook("git push origin %s:refs/heads/x" % commit).returncode, 2)
         with open(self.home / ".gitconfig", "a") as fh:
             fh.write("[core]\n\thooksPath = %s\n" % (self.tmp / "nohooks"))
-        self.assertEqual(self.hook("git commit -qm x").returncode, 2)
+        self.assertEqual(self.hook("git push origin %s:refs/heads/x" % commit).returncode, 2)
+        self.assertEqual(self.hook("git push origin HEAD:refs/heads/y").returncode, 0)
 
     def test_a_hook_manager_that_calls_the_engine_hook_is_accepted(self):
         stub = make(self.repo / ".husky" / "_", {"pre-commit": "#!/bin/sh\n. \"$(dirname \"$0\")/h\"\n"})
@@ -139,7 +150,11 @@ class EffectiveHooksPath(R3Base):
         git(self.repo, "config", "core.hooksPath", ".husky/_")
         self.assertTrue(stub.exists())
         self.assertEqual(self.hook("git commit -qm x").returncode, 0)
+        self.assertNotIn("core.hooksPath", self.hook("git commit -qm x").stdout)
         (self.repo / ".husky" / "pre-commit").write_text("npm test\n")
+        self.assertEqual(self.hook("git commit -qm x").returncode, 0)
+        self.stage({"app.py": "print(3)\n"})
+        self.open_high(fid="S7")
         self.assertEqual(self.hook("git commit -qm x").returncode, 2)
 
 
@@ -237,8 +252,21 @@ class PushTrust(R3Base):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(newer, self.scanned())
 
+    def ssh_remote(self):
+        """origin over ssh (a stand-in ssh from the owner's global config): only a fetch from
+        another machine records remote-tracking tips (round 5, A10-2)."""
+        ssh = self.tmp / "fakessh"
+        ssh.write_text('#!/bin/sh\nfor a; do last="$a"; done\nexec sh -c "git ${last#git-}"\n')
+        ssh.chmod(0o755)
+        with open(self.home / ".gitconfig", "a") as fh:
+            fh.write("[core]\n\tsshCommand = %s\n" % ssh)
+        upstream = self.tmp / "upstream.git"
+        subprocess.run(["git", "clone", "-q", "--bare", str(self.repo), str(upstream)], check=True, env=git_env())
+        self.sh("git remote add origin host:%s" % upstream)
+        return upstream
+
     def test_a_fetch_records_the_values_of_its_own_remote_only(self):
-        self.remote()
+        self.ssh_remote()
         self.assertEqual(self.sh("git fetch -q origin").returncode, 0)
         record = self.repo / ".git" / "ai-dotfiles-fetched-refs"
         self.assertIn("refs/remotes/origin/main ", record.read_text(encoding="ascii"))
@@ -249,7 +277,7 @@ class PushTrust(R3Base):
         self.assertNotIn(commit, record.read_text(encoding="ascii"))
 
     def test_upstream_content_a_fetch_brought_does_not_stop_a_later_push(self):
-        upstream = self.remote()
+        upstream = self.ssh_remote()
         work = self.tmp / "teammate"
         subprocess.run(["git", "clone", "-q", str(upstream), str(work)], check=True, env=git_env())
         make(work, {"fixture.py": "k = '%s'\n" % AWS})

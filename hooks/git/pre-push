@@ -31,4 +31,4 @@ fi
 GATE="${AI_RULES_HOME:-$HOME/.ai-rules}/bin/commit-gate"
 [ -x "$GATE" ] || exit 0
 command -v python3 >/dev/null 2>&1 || exit 0
-printf '%s\n' "$input" | python3 -I "$GATE" --push "${1:-}"
+printf '%s\n' "$input" | python3 -I "$GATE" --push "${1:-}" "${2:-}"
