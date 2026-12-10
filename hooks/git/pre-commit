@@ -14,14 +14,33 @@ H="${AI_RULES_HOME:-$HOME/.ai-rules}/bin/harness"
 # yours (untracked, or in a repo you trust) turns the hygiene scan and the review notes off (exit
 # 4); secrets, conflict markers and findings already in the review ledger still block. A
 # .harness-skip that came with someone else's repository changes nothing.
+# The question runs in the background while the staged files are listed and copied; nothing is
+# said or decided before its answer is in (excluded_wait).
 engine_skip=0
+excl_rc=""
+excl_pid=""
+tmp="$(mktemp -d 2>/dev/null)" || tmp=""
+[ -n "$tmp" ] && trap 'rm -rf "$tmp"' EXIT
 if [ -x "$H" ]; then
-  "$H" excluded --gate --cwd "$PWD" >/dev/null 2>&1
-  case $? in
+  if [ -n "$tmp" ]; then
+    ( "$H" excluded --gate --cwd "$PWD" >/dev/null 2>&1; echo $? > "$tmp/.excluded" ) &
+    excl_pid=$!
+  else
+    "$H" excluded --gate --cwd "$PWD" >/dev/null 2>&1
+    excl_rc=$?
+  fi
+fi
+excluded_wait() {
+  if [ -n "$excl_pid" ]; then
+    wait "$excl_pid" 2>/dev/null
+    excl_pid=""
+    excl_rc="$(cat "$tmp/.excluded" 2>/dev/null)"
+  fi
+  case "$excl_rc" in
     0) exit 0 ;;
     4) engine_skip=1 ;;
   esac
-fi
+}
 # pre-commit - universal output-hygiene gate.
 #
 # This is the only layer that catches every AI tool. Claude Code, Codex, Cursor,
@@ -38,8 +57,11 @@ fi
 # scan, but not the policy: the reference-transaction hook checks every branch update for
 # secrets, conflict markers and review ledger findings. Only the owner skips the policy, for one
 # command: AI_GATE_BYPASS=1 git commit ...
-# When it passes, it records the tree it approved in <git-dir>/ai-dotfiles-approved-tree, so the
-# reference-transaction hook lets that commit through without a second scan.
+# When an ordinary commit (no merge, cherry-pick, revert, rebase or git am in progress) passes,
+# it records the tree it approved and the one commit it sat on in
+# <git-dir>/ai-dotfiles-approved-tree, so the reference-transaction hook lets that commit through
+# without a second scan. The record serves one commit: the reference-transaction hook removes it
+# as it reads it, and every run of this hook removes one left behind first.
 
 set -uo pipefail
 
@@ -56,18 +78,20 @@ if [ "${AI_GATE_BYPASS:-0}" = "1" ]; then
 fi
 hygiene=1
 [ "${AI_HYGIENE_SKIP:-0}" = "1" ] && hygiene=0
-[ "$engine_skip" = 1 ] && hygiene=0
-if [ "$hygiene" = 1 ] && [ ! -x "$HYGIENE" ]; then
-  # Not installed, or the install is broken. Strict mode blocks; otherwise the commit goes on,
-  # still checked for secrets, conflict markers and review findings when that part is there.
-  if [ "${AI_HYGIENE_STRICT:-0}" = "1" ]; then
-    echo "pre-commit: $HYGIENE is missing or not executable, and AI_HYGIENE_STRICT=1: commit blocked" >&2
-    exit 1
+hygiene_ready() {  # after excluded_wait: the hygiene scan stays on only when it can run
+  [ "$engine_skip" = 1 ] && hygiene=0
+  if [ "$hygiene" = 1 ] && [ ! -x "$HYGIENE" ]; then
+    # Not installed, or the install is broken. Strict mode blocks; otherwise the commit goes on,
+    # still checked for secrets, conflict markers and review findings when that part is there.
+    if [ "${AI_HYGIENE_STRICT:-0}" = "1" ]; then
+      echo "pre-commit: $HYGIENE is missing or not executable, and AI_HYGIENE_STRICT=1: commit blocked" >&2
+      exit 1
+    fi
+    echo "pre-commit: $HYGIENE is missing or not executable; hygiene check skipped" >&2
+    [ -x "$GATE" ] || exit 0
+    hygiene=0
   fi
-  echo "pre-commit: $HYGIENE is missing or not executable; hygiene check skipped" >&2
-  [ -x "$GATE" ] || exit 0
-  hygiene=0
-fi
+}
 
 # A merge, cherry-pick, revert or rebase commits other people's content along with yours. While
 # one is in progress, content that is already in HEAD or in a commit it brings in is not judged
@@ -75,7 +99,9 @@ fi
 # hygiene scan is for what is being written now and stays off for a merge, cherry-pick or
 # revert, and for git am or an apply-style rebase, but runs at an interactive rebase stop
 # (rebase-merge), where a commit can be brand new. A state file only counts when the commit it
-# names exists, so a forged MERGE_HEAD or CHERRY_PICK_HEAD makes this an ordinary commit.
+# names is on a branch or a tag already: a MERGE_HEAD or CHERRY_PICK_HEAD that names a commit no
+# branch holds (one built with commit-tree, or fetched into refs/remotes) brings content that is
+# judged like any other.
 # git am works in rebase-apply/ and runs pre-applypatch, which calls this with AI_HYGIENE_AM=1:
 # a patch being applied is new content and is scanned like any commit.
 # Changes staged and left for `git rebase --continue` to commit are not scanned here: git's
@@ -86,8 +112,12 @@ for _v in GIT_INDEX_FILE GIT_DIR; do
   case "$_val" in ""|/*) ;; *) export "$_v=$PWD/$_val" ;; esac
 done
 gitdir="$(git rev-parse --git-dir 2>/dev/null)" || exit 0
+[ -d "$gitdir/ai-dotfiles-approved-tree" ] || rm -f "$gitdir/ai-dotfiles-approved-tree" 2>/dev/null
 approve() {  # the reference-transaction hook's fast path: the tree this hook passed, and its parent
   [ "$policy" = 1 ] && [ -x "$GATE" ] || return 0
+  # Never while a merge, cherry-pick, revert, rebase or git am is in progress: the commit then has
+  # other parents than HEAD, and part of its content was not scanned here.
+  [ "$in_merge" = 0 ] && [ "$in_rebase" = 0 ] && [ "${AI_HYGIENE_AM:-0}" != 1 ] || return 0
   local tree parent tmpf target="$gitdir/ai-dotfiles-approved-tree"
   [ -d "$target" ] && return 0
   tree="$(git write-tree 2>/dev/null)" || return 0
@@ -105,14 +135,18 @@ is_commit() {
   [ ${#1} -eq 40 ] || [ ${#1} -eq 64 ] || return 1
   [ "$(git cat-file -t "$1" 2>/dev/null)" = commit ]
 }
+on_branch() {  # a commit that a branch or a tag already holds
+  [ -n "$(git for-each-ref --contains "$1" --count=1 --format=x refs/heads refs/tags 2>/dev/null)" ]
+}
 known_refs=""
 in_merge=0
 for marker in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD; do
   [ -f "$gitdir/$marker" ] || continue
   while read -r sha _rest; do
     if is_commit "$sha"; then
-      known_refs="$known_refs $sha"
       in_merge=1
+      on_branch "$sha" || continue
+      known_refs="$known_refs $sha"
       [ "$marker" = REVERT_HEAD ] && known_refs="$known_refs $sha^1"
     fi
   done < "$gitdir/$marker"
@@ -120,13 +154,13 @@ done
 if [ -e "$gitdir/rebase-apply" ] && ! { [ "${AI_HYGIENE_AM:-0}" = "1" ] && [ -e "$gitdir/rebase-apply/applying" ]; }; then
   in_merge=1
   sha=""; read -r sha _rest 2>/dev/null < "$gitdir/rebase-apply/original-commit"
-  is_commit "$sha" && known_refs="$known_refs $sha"
+  is_commit "$sha" && on_branch "$sha" && known_refs="$known_refs $sha"
 fi
 in_rebase=0
 if [ -d "$gitdir/rebase-merge" ]; then
   in_rebase=1
   sha=""; read -r sha _rest 2>/dev/null < "$gitdir/rebase-merge/stopped-sha"
-  is_commit "$sha" && known_refs="$known_refs $sha"
+  is_commit "$sha" && on_branch "$sha" && known_refs="$known_refs $sha"
 fi
 if [ "$in_merge" = 1 ] || [ "$in_rebase" = 1 ]; then
   known_refs="HEAD$known_refs"
@@ -167,9 +201,32 @@ fi
 # commit that only deletes or moves files is judged like any other. When files are scanned, the
 # review is read in the same run of the gate as the secret scan (one Python start, not two).
 top="$(git rev-parse --show-toplevel 2>/dev/null)" || top="$PWD"
+gate=""
+gate_status=0
+gate_pid=""
+gate_kind=""
+gate_collect() {
+  [ -n "$gate_pid" ] || return 0
+  wait "$gate_pid" 2>/dev/null
+  gate_pid=""
+  local out
+  out="$(sed -E 's#^(HARD|warn)( +)[0-9]+/#\1\2#' "$tmp/.gate.out" 2>/dev/null)"
+  gate_status="$(cat "$tmp/.gate.rc" 2>/dev/null)"
+  case "$gate_status" in ""|*[!0-9]*) gate_status=1 ;; esac
+  if [ "$gate_kind" = both ]; then
+    review_done=1
+    review_out="$(printf '%s\n' "$out" | grep -E '^(HARD|warn)  \.harness/reviews  ' || true)"
+    gate="$(printf '%s\n' "$out" | grep -vE '^(HARD|warn)  \.harness/reviews  ' || true)"
+    # A non-zero exit that a review line explains is not a failed scan.
+    if [ "$gate_status" -ne 0 ] && printf '%s\n' "$review_out" | grep -q '^HARD '; then gate_status=0; fi
+  else
+    gate="$out"
+  fi
+}
 review_out=""
 review_done=0
 review_read() {
+  gate_collect
   [ "$review_done" = 1 ] && return 0
   review_done=1
   local rs=0
@@ -207,6 +264,8 @@ review_gate() {  # say what the review stamp holds; with "exit", block on an ope
 
 # Nothing left to scan (deletions and plain moves only): the review still decides.
 if [ ${#staged[@]} -eq 0 ]; then
+  excluded_wait
+  hygiene_ready
   review_gate exit
   approve
   exit 0
@@ -215,9 +274,10 @@ fi
 # Scan what is being committed, not what is on disk: each staged blob is copied byte for byte
 # into a temporary folder and scanned there. Nothing is converted on the way (no
 # working-tree-encoding, no filters), so the bytes scanned are the bytes committed.
-# Symlinks and submodules are not files to scan.
+# Submodules are not files to scan; a symlink's target text gets the secret scan.
 # When the scan cannot even start, say so; strict mode blocks.
 scan_failed() {
+  excluded_wait
   if [ "${AI_HYGIENE_STRICT:-0}" = "1" ]; then
     echo "pre-commit: $1, and AI_HYGIENE_STRICT=1: commit blocked" >&2
     review_gate
@@ -228,8 +288,7 @@ scan_failed() {
   exit 0
 }
 command -v python3 >/dev/null 2>&1 || scan_failed "python3 was not found"
-tmp="$(mktemp -d 2>/dev/null)" || scan_failed "no temporary folder could be made"
-trap 'rm -rf "$tmp"' EXIT
+[ -n "$tmp" ] || scan_failed "no temporary folder could be made"
 scan=()
 gatescan=()
 if ! printf '%s\0' "${staged[@]}" | KNOWN_REFS="$known_refs" python3 -I -c '
@@ -267,8 +326,8 @@ for entry in listing:
         continue
     meta, _, path = entry.partition(b"\t")
     mode, sha, _stage = meta.split(b" ")
-    if mode in (b"100644", b"100755") and sha not in known:
-        wanted.append((sha, path))
+    if mode in (b"100644", b"100755", b"120000") and sha not in known:
+        wanted.append((sha, path, mode == b"120000"))
 if not wanted:
     sys.exit(0)
 cat = subprocess.Popen(["git", "cat-file", "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
@@ -278,7 +337,7 @@ def feed():
     # From a thread, so git can send blobs back while ids are still going in: written all at
     # once, both pipes fill and the two programs wait on each other.
     try:
-        for sha, _ in wanted:
+        for sha, _, _ in wanted:
             cat.stdin.write(sha + b"\n")
     finally:
         cat.stdin.close()
@@ -288,7 +347,7 @@ import threading
 gate_list = open(os.path.join(dest, ".gatelist"), "wb")
 writer = threading.Thread(target=feed, daemon=True)
 writer.start()
-for n, (sha, path) in enumerate(wanted):
+for n, (sha, path, link) in enumerate(wanted):
     header = cat.stdout.readline().split()
     if len(header) < 3:
         break
@@ -306,7 +365,8 @@ for n, (sha, path) in enumerate(wanted):
         with open(os.path.join(dest, ".notchecked"), "ab") as fh:     # reported as a block below
             fh.write(path + b"\0")
         continue
-    sys.stdout.buffer.write(rel + b"\0")
+    if not link:
+        sys.stdout.buffer.write(rel + b"\0")
     if path not in unchanged:
         gate_list.write(rel + b"\0")
 writer.join()
@@ -330,10 +390,46 @@ if [ -s "$tmp/.notchecked" ]; then
 "
   done < "$tmp/.notchecked"
 fi
+# Secrets and conflict markers, in the same copies, whatever turns the hygiene scan off. It
+# starts now and runs beside the hygiene scan and the import check; its result is read when it
+# is needed (gate_collect). Secrets always block; a project you trust may turn conflict markers
+# into a warning in .harness/config.json. A deadline for each batch: a file not finished by then
+# blocks as not checked.
+if [ -x "$GATE" ] && [ ${#gatescan[@]} -gt 0 ] && [ ${#gatescan[@]} -le 200 ] && [ "$review_done" = 0 ]; then
+  # Up to 200 files: the review and the scan in one run. Review lines carry the security-review
+  # rule (or not-checked on .harness/reviews); file lines never do.
+  ( cd "$tmp" && python3 -I "$GATE" --review --root "$top" --deadline 60 -- "${gatescan[@]}" > .gate.out 2>/dev/null
+    echo $? > .gate.rc ) &
+  gate_pid=$!
+  gate_kind=both
+elif [ -x "$GATE" ] && [ ${#gatescan[@]} -gt 0 ]; then
+  ( cd "$tmp" && printf '%s\0' "${gatescan[@]}" | xargs -0 -n 200 python3 -I "$GATE" --root "$top" --deadline 60 -- \
+      > .gate.out 2>/dev/null
+    echo "${PIPESTATUS[1]}" > .gate.rc ) &
+  gate_pid=$!
+  gate_kind=files
+fi
+excluded_wait
+hygiene_ready
 if [ ${#scan[@]} -eq 0 ] && [ ${#gatescan[@]} -eq 0 ] && [ -z "$notchecked" ]; then
   review_gate exit
   approve
   exit 0
+fi
+
+# Advisory: unresolved imports, read from the working tree (where the manifests are), so it can
+# differ slightly from what is staged. It runs beside the scans and is shown only when the commit
+# goes on.
+deps_pid=""
+if [ "$engine_skip" = 0 ] && [ -x "$CHECKDEPS" ]; then
+  worktree=()
+  for f in "${staged[@]}"; do
+    [ -f "$f" ] && [ ! -L "$f" ] && worktree+=("$f")
+  done
+  if [ ${#worktree[@]} -gt 0 ]; then
+    ( printf '%s\0' "${worktree[@]}" | xargs -0 -n 200 "$CHECKDEPS" -- > "$tmp/.deps" 2>/dev/null ) &
+    deps_pid=$!
+  fi
 fi
 
 # In batches of 200 files, so a commit of any size fits on a command line.
@@ -342,7 +438,7 @@ fi
 # checked, which blocks, rather than holding the commit for minutes. The temporary folder
 # names (0/, 1/, ...) are taken out of what is shown.
 # With your own .harness-skip, AI_HYGIENE_SKIP=1 or a merge in progress the hygiene scan is off;
-# the secret and conflict scan below is not.
+# the secret and conflict scan is not.
 all=""
 status=0
 if [ "$hygiene" = 1 ] && [ ${#scan[@]} -gt 0 ]; then
@@ -350,27 +446,7 @@ if [ "$hygiene" = 1 ] && [ ${#scan[@]} -gt 0 ]; then
     | sed -E 's#^(HARD|warn)( +)[0-9]+/#\1\2#')"
   status=$?          # pipefail is on: the scanner's exit, not sed's
 fi
-# Secrets and conflict markers, in the same copies, whatever turned the hygiene scan off.
-# Secrets always block; a project you trust may turn conflict markers into a warning in
-# .harness/config.json. A deadline for each batch: a file not finished by then blocks as not checked.
-gate=""
-gate_status=0
-if [ -x "$GATE" ] && [ ${#gatescan[@]} -gt 0 ] && [ ${#gatescan[@]} -le 200 ] && [ "$review_done" = 0 ]; then
-  # Up to 200 files: the review and the scan in one run. Review lines carry the security-review
-  # rule (or not-checked on .harness/reviews); file lines never do.
-  both="$(cd "$tmp" && python3 -I "$GATE" --review --root "$top" --deadline 60 -- "${gatescan[@]}" 2>/dev/null \
-    | sed -E 's#^(HARD|warn)( +)[0-9]+/#\1\2#')"
-  gate_status=$?
-  review_done=1
-  review_out="$(printf '%s\n' "$both" | grep -E '^(HARD|warn)  \.harness/reviews  ' || true)"
-  gate="$(printf '%s\n' "$both" | grep -vE '^(HARD|warn)  \.harness/reviews  ' || true)"
-  # A non-zero exit that a review line explains is not a failed scan.
-  if [ "$gate_status" -ne 0 ] && printf '%s\n' "$review_out" | grep -q '^HARD '; then gate_status=0; fi
-elif [ -x "$GATE" ] && [ ${#gatescan[@]} -gt 0 ]; then
-  gate="$(cd "$tmp" && printf '%s\0' "${gatescan[@]}" | xargs -0 -n 200 python3 -I "$GATE" --root "$top" --deadline 60 -- 2>/dev/null \
-    | sed -E 's#^(HARD|warn)( +)[0-9]+/#\1\2#')"
-  gate_status=$?     # pipefail is on: the scanner's exit, not sed's
-fi
+gate_collect
 # The scanner exits 1 when it found something that blocks, and prints it. Any other failure, or
 # a non-zero exit with nothing printed, means these files were not checked: that blocks too.
 if [ "$gate_status" -ne 0 ] && ! printf '%s\n' "$gate" | grep -q '^HARD '; then
@@ -469,15 +545,9 @@ fi
 review_gate exit
 approve
 
-# Advisory: unresolved imports. Never blocks. It reads the working tree, where the
-# manifests are, so it can differ slightly from what is staged.
-worktree=()
-[ "$engine_skip" = 1 ] && exit 0
-for f in "${staged[@]}"; do
-  [ -f "$f" ] && [ ! -L "$f" ] && worktree+=("$f")
-done
-if [ -x "$CHECKDEPS" ] && [ ${#worktree[@]} -gt 0 ]; then
-  deps="$(printf '%s\0' "${worktree[@]}" | xargs -0 -n 200 "$CHECKDEPS" -- 2>/dev/null)"
+if [ -n "$deps_pid" ]; then
+  wait "$deps_pid" 2>/dev/null
+  deps="$(cat "$tmp/.deps" 2>/dev/null)"
   if [ -n "$deps" ]; then
     {
       echo

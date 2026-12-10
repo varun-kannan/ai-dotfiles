@@ -114,7 +114,10 @@ markers included, before any Bash command that may write a commit: `git commit` 
 shell. It holds the command only when a check would block. Behind it, the git
 `reference-transaction` hook checks every branch update for secrets, conflict markers and
 open ledger findings, `--no-verify` included, and `pre-push` checks again before commits leave
-the machine; only `AI_GATE_BYPASS=1`, typed by you for one command, skips them. A program that
+the machine. Content from upstream gets no exemption: a fetch is free, and what it brought is
+checked when it lands on a branch, so a pull whose history holds a fixture that looks like a
+secret stops until you run it with `AI_GATE_BYPASS=1` in a terminal. A clone's own updates
+pass. Only `AI_GATE_BYPASS=1`, typed by you for one command, skips these hooks. A program that
 runs as you can still turn local hooks off or write inside `.git`, so CI remains the backstop.
 `harness review` runs only in a
 repository you trust, without the repository's Claude Code settings, MCP servers or agents.

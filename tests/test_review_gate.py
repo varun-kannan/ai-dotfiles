@@ -58,6 +58,16 @@ class GateCase(Sandbox):
         return path
 
 
+def _lists_open_critical(text):
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return False
+    findings = data.get("security", {}).get("findings") if isinstance(data, dict) else None
+    return isinstance(findings, list) and any(
+        f.get("severity") in ("critical", "high") and f.get("status") == "open" for f in findings)
+
+
 class Fingerprint(GateCase):
     def test_fingerprint_is_the_sha256_of_the_cached_diff(self):
         raw = subprocess.run(["git", "-C", str(self.repo), "diff", "--cached", "--binary", "--no-color",
@@ -105,7 +115,7 @@ class Stamps(GateCase):
         self.assertEqual(review.load_stamp(self.repo, self.fp()), ("stale", None))
         self.assertFalse(review.stamp_verdict(self.repo)[0])
 
-    def test_malformed_stamps_are_rejected_and_never_block(self):
+    def test_malformed_stamps_are_rejected_and_block_only_on_open_critical_or_high(self):
         fp = self.fp()
         good = stamp_for(fp, [finding("critical")])
         broken = ["{not json", "[]", json.dumps(dict(good, version=True)), json.dumps(dict(good, version=2))]
@@ -137,8 +147,10 @@ class Stamps(GateCase):
                 self.assertEqual(state, "malformed")
                 self.assertTrue(problems)
                 block, messages = review.stamp_verdict(self.repo)
-                self.assertFalse(block)
-                self.assertIn("malformed", messages[0])
+                # Round 3 (J4-4): a stamp the format rejects still blocks on the open critical or
+                # high findings it lists; one that lists none only warns.
+                self.assertEqual(block, _lists_open_critical(text))
+                self.assertIn("does not match the format" if block else "malformed", messages[0])
 
     def test_a_valid_stamp_passes_validation(self):
         fp = self.fp()
@@ -163,7 +175,8 @@ class Stamps(GateCase):
                 # Each case is a review of its own: the ledger keeps what an earlier case left open.
                 # Round 2: the ledger has a copy under ~/.ai-rules, and deleting one alone is tampering.
                 ledger = review.ledger_path(self.repo)
-                for path in (ledger, review.mirror_path(ledger)):
+                # Round 3: losing both copies is noticed through the existence record, so it goes too.
+                for path in (ledger, review.mirror_path(ledger), review._existed_path()):
                     if path.exists():
                         path.unlink()
                 self.write_stamp(stamp_for(self.fp(), findings))

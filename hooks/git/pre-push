@@ -8,11 +8,14 @@ for _d in $PATH; do case "$_d" in /*) _p="${_p:+$_p:}$_d" ;; esac; done
 IFS="$_ifs"; PATH="${_p:-/usr/bin:/bin}"; export PATH
 # pre-push - the commit gate's second net, before commits leave this machine.
 #
-# The commits a push sends that no remote-tracking ref holds yet are scanned for secrets,
-# conflict markers and files with an open critical or high review finding (bin/commit-gate
-# --push). A commit that got past the other hooks (written by a program that turned the hooks
-# off, or by a hand edit inside .git) is stopped here. Commit ids already scanned at an earlier
-# push are kept in the git folder, so a push of one new commit reads only that commit.
+# The commits a push sends that the remote does not hold yet are scanned for secrets (in files
+# and in commit and tag messages), conflict markers and files with an open critical or high
+# review finding (bin/commit-gate --push). What the remote holds is read from what it reported
+# for the refs pushed to and from the remote-tracking refs of that remote only, plus the
+# branches and tags a clone started from. A commit that got past the other hooks (written by a
+# program that turned the hooks off, or by a hand edit inside .git) is stopped here. Commit ids
+# already scanned at an earlier push are kept in the git folder, so a push of one new commit
+# reads only that commit.
 #
 # The owner may skip it for one command:
 #   AI_GATE_BYPASS=1 git push ...
@@ -27,5 +30,4 @@ fi
 GATE="${AI_RULES_HOME:-$HOME/.ai-rules}/bin/commit-gate"
 [ -x "$GATE" ] || exit 0
 command -v python3 >/dev/null 2>&1 || exit 0
-REPO="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
-printf '%s\n' "$input" | python3 -I "$GATE" --root "$REPO" --push
+printf '%s\n' "$input" | python3 -I "$GATE" --push "${1:-}"

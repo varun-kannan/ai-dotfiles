@@ -11,7 +11,12 @@
 # gate, on every repository the command may reach; everything else costs no more than reading
 # the command. Skipping the git hook (--no-verify, core.hooksPath, AI_HYGIENE_SKIP=1) changes
 # nothing here. It also holds back what only the owner decides: harness review --accept, the
-# ledger file, harness trust, harness-exclude and harness.off. A missing, stale or malformed
+# ledger file, harness trust, harness-exclude and harness.off, any setting that moves git's
+# hooks (core.hooksPath, --template, init.templateDir), writes to the owner's setup (~/.ai-rules,
+# Claude Code's settings and hooks, ~/.git-templates, the global git config) or to a git folder's
+# config and hooks, and opening a real terminal (open of a .command file, osascript). For
+# update-ref, reset, merge, cherry-pick, rebase, checkout -B and branch -f it judges the commits
+# the branch is moved to, as the reference-transaction hook will. A missing, stale or malformed
 # stamp with nothing open is only a note. Exit 2 stops the command and hands the reason to
 # Claude, which can fix what is listed or run /precommit and try again.
 #
@@ -43,7 +48,8 @@ case "$text" in
   *python*|*pypy*|*node*|*deno*|*bun*|*perl*|*ruby*|*php*|*osascript*|*tclsh*|*lua*|*Rscript*|*awk*|*expect*|\
   *swift*|*pwsh*|*groovy*|*script*|*unbuffer*|*tmux*|*screen*|*socat*|*pty*|*bash*|*zsh*|*dash*|*ksh*|*fish*|\
   *'"sh '*|*' sh '*|*' sh"'*|*';sh'*|*'|sh'*|*'&sh'*|*'(sh'*|*'. '*|*'.sh'*|*env*|*sudo*|*doas*|*watch*|*entr*|\
-  *find*|*'fd '*|*xcrun*|*rlwrap*|*time*|*nice*|*timeout*)
+  *find*|*'fd '*|*xcrun*|*rlwrap*|*time*|*nice*|*timeout*|*open*|*.claude*|*Terminal*|*iTerm*|*.command*|*.tool*|\
+  *hooks*|*Hooks*|*/config*|*template*|*TEMPLATE*)
     quick=0 ;;
   *) quick=1 ;;
 esac

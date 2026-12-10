@@ -9,8 +9,16 @@ IFS="$_ifs"; PATH="${_p:-/usr/bin:/bin}"; export PATH
 # A hook of yours kept as commit-msg.local is for commits; git never runs it for git am, so
 # neither does this when applypatch-msg calls it.
 if [ -x "$0.local" ] && [ "${AI_HYGIENE_AM:-0}" != "1" ]; then "$0.local" "$@" || exit $?; fi
-H="${AI_RULES_HOME:-$HOME/.ai-rules}/bin/harness"
-[ -x "$H" ] && "$H" excluded --cwd "$PWD" >/dev/null 2>&1 && exit 0
+# One Python start: a secret in the message blocks the commit (exit 1); a repository kept out by
+# ~/.ai-rules/harness-exclude or a .harness-skip keeps its message as written (exit 3).
+GATE="${AI_RULES_HOME:-$HOME/.ai-rules}/bin/commit-gate"
+if [ -x "$GATE" ] && [ -f "${1:-}" ] && command -v python3 >/dev/null 2>&1; then
+  python3 -I "$GATE" --message "$1"
+  case $? in
+    1) exit 1 ;;
+    3) exit 0 ;;
+  esac
+fi
 # strip-ai-attribution - git commit-msg hook
 #
 # Removes AI tooling attribution from commit messages at the git layer.
