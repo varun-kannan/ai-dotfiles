@@ -381,12 +381,32 @@ def detect_tags(root):
     pkg = _read_json(root, "package.json")
     deps = dict(_dict(pkg.get("dependencies")))
     deps.update(_dict(pkg.get("devDependencies")))
+    for dependency, framework in (("next", "Next.js"), ("vite", "Vite"), ("express", "Express")):
+        if dependency in deps:
+            tags.add(framework)
     if "react" in deps:
         tags.add("react")
     if "typescript" in deps:
         tags.add("typescript")
     if "nodejs" in tags and "typescript" not in tags:
         tags.add("javascript")
+    python = _code_lines("\n".join(_read(root, name) for name in
+                                    ("pyproject.toml", "requirements.txt", "setup.py", "setup.cfg", "Pipfile")))
+    for dependency, framework in (("fastapi", "FastAPI"), ("flask", "Flask"), ("django", "Django")):
+        # A requirement: a quoted spec or a line starting with the name, then a version, extras or the end.
+        # A description that merely mentions the name does not count.
+        if re.search(r"(?im)(?:^[ \t]*|[\"'])%s[ \t]*(?:\[[^\]\n]*\][ \t]*)?(?:[<>=!~;@#,\"']|$)" % dependency, python):
+            tags.add(framework)
+    jvm = _read(root, "pom.xml") + "\n" + _read(root, "build.gradle") + "\n" + _read(root, "build.gradle.kts")
+    if re.search(r"(?i)(?:spring-boot|org\.springframework)", jvm):
+        tags.add("Spring")
+    go = _read(root, "go.mod")
+    for dependency, framework in (("github.com/gin-gonic/gin", "Gin"), ("github.com/go-chi/chi", "chi"),
+                                  ("github.com/gofiber/fiber", "fiber")):
+        if dependency in go:
+            tags.add(framework)
+    if re.search(r"(?m)^\s*gem\s+['\"]rails['\"]", _read(root, "Gemfile")):
+        tags.add("Rails")
     if "dart" in tags and re.search(r"(?m)^[ \t]{0,40}flutter[ \t]{0,8}:", _read(root, "pubspec.yaml")):
         tags.add("flutter")
     if safefs.is_dir(root, root / ".github" / "workflows"):
@@ -431,6 +451,32 @@ def makefile_targets(root):
     return out
 
 
+def console_scripts(root):
+    """Console script names declared by pyproject's project.scripts table."""
+    text = _read(code_root(root)[0], "pyproject.toml")
+    match = re.search(r"(?ms)^\[project\.scripts\]\s*$\n(.*?)(?=^\[|\Z)", text)
+    if not match:
+        return []
+    return re.findall(r"(?m)^\s*([A-Za-z0-9][A-Za-z0-9._-]{0,79})\s*=\s*['\"][^'\"\n]+['\"]\s*$", match.group(1))[:12]
+
+
+def package_dirs(root):
+    """Direct children of packages/ that hold a manifest, at most 8. Their names end up in AGENTS.md,
+    so only plain names qualify."""
+    folder = code_root(root)[0] / "packages"
+    try:
+        entries = sorted((e for e in os.scandir(folder) if SAFE_NAME.match(e.name) and e.is_dir(follow_symlinks=False)),
+                         key=lambda e: e.name)
+    except OSError:
+        return []
+    return [Path(e.path) for e in entries if has_manifest(e.path)][:8]
+
+
+def package_facts(root):
+    """(name, stack tags, console scripts) for each package under packages/, read from its manifests."""
+    return [(p.name, detect_tags(p)[:6], console_scripts(p)[:4]) for p in package_dirs(root)]
+
+
 def detect_commands(root):
     """Commands read from the project's own files. Nothing is listed that the files do not define."""
     root, prefix = code_root(root)
@@ -468,6 +514,13 @@ def detect_commands(root):
             cmds.setdefault("lint", run + "ruff check .")
         if "[tool.mypy]" in py or os.path.lexists(root / "mypy.ini"):
             cmds.setdefault("typecheck", run + "mypy .")
+        for name in console_scripts(root)[:4]:
+            cmds.setdefault("script %s" % name, run + name)
+
+    if os.path.lexists(root / "manage.py"):
+        cmds.setdefault("run", "python manage.py runserver")
+        cmds.setdefault("migrate", "python manage.py migrate")
+        cmds.setdefault("test", "python manage.py test")
 
     if os.path.lexists(root / "Cargo.toml"):
         cmds.setdefault("test", "cargo test")
@@ -772,6 +825,8 @@ def stamp(root):
             pass
     if code != root:
         parts += _stat_parts(code, code.name + "/")
+    for package in package_dirs(root):
+        parts += _stat_parts(package, "packages/%s/" % package.name)
     parts.append("git:%d" % os.path.lexists(root / ".git"))
     layout = git_layout(root)
     if layout:

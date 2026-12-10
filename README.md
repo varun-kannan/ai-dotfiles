@@ -120,8 +120,9 @@ only) until you switch it on; see `docs/ENGINE.md`. `/context <area or query> | 
 runs it from a session.
 
 Every project is set up automatically: open a Claude Code session in it, `cd` into it,
-or clone it. The engine writes a capped block with the stack, the project's own commands
-and do's and don'ts, logs its changes to `.harness/CHANGELOG.md`, and regenerates when
+or clone it. The engine writes a capped block with the stack and detected frameworks,
+brief `packages/*` stacks, Python console scripts, the project's own commands and do's and
+don'ts, logs its changes to `.harness/CHANGELOG.md`, and regenerates when
 the project changes. In a folder without git the block goes into `AGENTS.md`. A git repo
 gets the same once you run `harness trust` in it, when the engine set the folder up
 before it had git, or when its first clone checkout matches an account listed in
@@ -138,7 +139,8 @@ folders, `~/.ai-rules/harness-exclude` (with the worktrees and submodules of a l
 repo) and `.harness-skip` are left alone. `harness
 status`, `harness status --all`, `harness init --all`, `harness doctor` and `harness remove`
 are for looking and overriding. Git hooks run a kept `<hook>.local` first, then do nothing
-in an excluded repository. Details:
+in an excluded repository. Doctor and SessionStart warn when husky, lefthook, pre-commit or another
+hooks path replaces the repo's engine pre-commit without calling it. Details:
 `docs/ENGINE.md`.
 
 In Claude Code a session starts with a short summary of what changed since the last one

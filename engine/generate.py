@@ -445,13 +445,14 @@ def _append(root, path, template, line):
     return True
 
 
-def build_block(tags, commands, pm, decisions_ref, workspace=None):
+def build_block(tags, commands, pm, decisions_ref, workspace=None, packages=None):
     """The generated block. Per-tag lines are dropped, then commands shortened, to stay within the cap."""
     cfg = _load(BASE / "config" / "project-rules.json", {})
     cap = _load(BASE / "config" / "harness-budgets.json", {}).get("project_block", 450)
     dos = list(cfg.get("universal", {}).get("do", []))
     donts = list(cfg.get("universal", {}).get("dont", []))
     extra_do, extra_dont = [], []
+    packages = list(packages or [])
     for tag in tags:
         extra_do += cfg.get("tags", {}).get(tag, {}).get("do", [])
         extra_dont += cfg.get("tags", {}).get(tag, {}).get("dont", [])
@@ -467,6 +468,11 @@ def build_block(tags, commands, pm, decisions_ref, workspace=None):
             lines.append("Stack: %s%s" % (", ".join(tags), " (%s)" % pm if pm else ""))
         else:
             lines.append("Stack: not detected yet. This block fills in when a manifest appears.")
+        if packages:
+            lines.append("Packages: " + "; ".join("%s (%s%s)" %
+                         (name, ", ".join(found) or "stack not detected",
+                          "; scripts: %s" % ", ".join(scripts) if scripts else "")
+                         for name, found, scripts in packages))
         lines.append("")
         if cmds:
             lines.append("Commands:")
@@ -495,6 +501,9 @@ def build_block(tags, commands, pm, decisions_ref, workspace=None):
     if tokens(text) > cap and len(cmds) > MAX_COMMANDS_WHEN_OVER:
         keep = [k for k in ("test", "build", "lint", "typecheck", "start", "dev", "format", "check") if k in cmds]
         cmds = {k: cmds[k] for k in keep[:MAX_COMMANDS_WHEN_OVER]}
+        text = render()
+    while tokens(text) > cap and packages:
+        packages.pop()
         text = render()
     return text
 
@@ -1613,8 +1622,9 @@ def _setup(root, trigger, force):
         else:
             decisions_ref = None
             notes.append(".harness/decisions.md came with this folder, so the block does not point agents at it")
+        packages = project.package_facts(root)
         block = build_block(tags, commands, project.package_manager(root), decisions_ref,
-                            workspace=code.name if code != root else None)
+                            workspace=code.name if code != root else None, packages=packages)
         action = upsert_block(root, target, BEGIN, END, block, header=LOCAL_HEADER if mode == "local" else HEADER)
         if action in ("damaged", "unsafe"):
             return stop(action, "could not write %s safely" % target.relative_to(root), blocked=action)
@@ -1637,7 +1647,7 @@ def _setup(root, trigger, force):
         facts = {"name": root.name, "tags": tags, "pm": project.package_manager(root), "commands": commands,
                  "workspace": code.name if code != root else None, "store": store_rel, "decisions_ref": decisions_ref,
                  "decisions_text": decisions_text, "profile": memory.profile(root)[:2] if own else None,
-                 "areas": areas, "rules": rules}
+                 "areas": areas, "rules": rules, "packages": packages}
         # A .harness that is not a plain folder (a symlink, say) is already reported once, by the
         # changelog and decisions writes; three more failures would say nothing new.
         if not os.path.lexists(root / ".harness") or safefs.is_dir(root, root / ".harness"):

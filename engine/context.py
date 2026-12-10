@@ -194,6 +194,12 @@ def build_context(root, facts):
                                                 for a, fs in sorted(areas.items()))
     # (rank, section, line): the lowest rank goes first when over the cap.
     items = [(100, "", intro)]
+    packages = facts.get("packages") or []
+    if packages:
+        items.append((95, "", "Packages: " + "; ".join("%s (%s%s)" %
+                     (name, ", ".join(found) or "stack not detected",
+                      "; scripts: %s" % ", ".join(scripts) if scripts else "")
+                     for name, found, scripts in packages)))
     if stage:
         items.append((70, "", "Stage: " + stage))
     for n, (key, value) in enumerate((facts.get("commands") or {}).items()):

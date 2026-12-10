@@ -215,6 +215,58 @@ def repo_hooks(repo, want=None):
     return ("stale", stale) if stale else ("current", [])
 
 
+CHAIN = b".git-templates/hooks/pre-commit"
+# The file a user edits to add a command to each manager's pre-commit, and how to name it.
+MANAGERS = {"husky": ((".husky/pre-commit",), ".husky/pre-commit"),
+            "lefthook": (("lefthook.yml", "lefthook.yaml", ".lefthook.yml", ".lefthook.yaml"), "lefthook.yml"),
+            "pre-commit": ((".pre-commit-config.yaml",), "a local hook in .pre-commit-config.yaml")}
+
+
+def repo_hook_manager_warning(repo):
+    """One line when the pre-commit git runs in repo is not the engine's and does not call it, or
+    None. The text is fixed: the hooks path and hook contents come from the repo."""
+    if not _our_hook(safefs.read_small(Path.home() / ".git-templates" / "hooks" / "pre-commit", 1_000_000)):
+        return None
+    r = gitsafe.run(repo, "config", "--get", "core.hooksPath", harden=False)
+    value = r.stdout.strip() if r is not None and r.returncode == 0 else ""
+    folder = repo_hooks_dir(repo) if not value else None
+    if value:
+        # The hardening sets core.hooksPath to /dev/null; the repo's value, given last, wins.
+        r = gitsafe.run(repo, "-c", "core.hooksPath=" + value, "rev-parse", "--path-format=absolute", "--git-path", "hooks")
+        folder = Path(r.stdout.strip()) if r is not None and r.returncode == 0 and r.stdout.strip() else None
+    if folder is None:
+        return None
+    hook = safefs.read_small(folder / "pre-commit", 1_000_000)
+    if hook is None and os.path.islink(folder / "pre-commit"):
+        # A hooks folder of links to the template is common; read the link's target, capped.
+        hook = safefs.read_small(os.path.realpath(folder / "pre-commit"), 1_000_000)
+    if _our_hook(hook) or (hook is None and not value):
+        return None     # missing engine hooks in the repo's own folder are repo_hooks' report
+    # pre-commit keeps the hook it replaced as pre-commit.legacy and still runs it.
+    legacy = safefs.read_small(folder / "pre-commit.legacy", 1_000_000)
+    body = (hook or b"").lower()
+    if "husky" in (value + str(folder)).lower() or b"husky" in body:
+        tool = "husky"
+    elif b"lefthook" in body or (hook is not None and any(safefs.exists(repo, Path(repo) / n) for n in MANAGERS["lefthook"][0])):
+        tool = "lefthook"
+    elif b"pre-commit.com" in body or b"pre_commit" in body or (hook is not None and safefs.exists(repo, Path(repo) / ".pre-commit-config.yaml")):
+        tool = "pre-commit"
+    else:
+        tool = None
+    found = [hook, legacy] + [(safefs.read_text(repo, Path(repo) / n) or "").encode()
+                              for n in (MANAGERS[tool][0] if tool else ())]
+    if _our_hook(legacy) or any(f and CHAIN in f for f in found):
+        return None
+    gap = "so secrets and conflict markers are not checked at commit"
+    if tool:
+        return "%s replaces the engine's pre-commit, %s; call ~/.git-templates/hooks/pre-commit from %s" % (
+            tool, gap, MANAGERS[tool][1])
+    if hook is None:
+        return "core.hooksPath names a folder without the engine's pre-commit, %s; add a pre-commit there " \
+               "that calls ~/.git-templates/hooks/pre-commit" % gap
+    return "another pre-commit replaces the engine's, %s; call ~/.git-templates/hooks/pre-commit from it" % gap
+
+
 def update_hooks_command(repo):
     src = source_repo()
     script = str(src / "install.sh") if src is not None else "./install.sh"
@@ -492,6 +544,9 @@ def run(cwd):
         elif state == "none":
             lines.append("  --   %s has none of the engine's git hooks (it predates the install); to add them:" % repo)
             lines.append("       " + update_hooks_command(repo))
+        warning = repo_hook_manager_warning(repo)
+        if warning:
+            lines.append("  WARN " + warning)
     zshrc = Path(os.environ.get("ZDOTDIR") or Path.home()) / ".zshrc"
     has_trigger = any("shell/harness.zsh" in line.split("#", 1)[0] for line in _read_home(zshrc).splitlines())
     lines.append("  %-4s zsh cd trigger%s" % ("ok" if has_trigger else "--", "" if has_trigger else " (not in %s; only Claude Code and git trigger setup)" % zshrc))

@@ -146,7 +146,7 @@ def main():
 
 def _summary(result):
     """A few facts about the project since the last summary, or None when nothing changed."""
-    from engine import context, generate, memory, project
+    from engine import context, doctor, generate, memory, project
     if result.get("action") not in ("setup", "updated", "current") or not result.get("root"):
         return None
     root = Path(result["root"])
@@ -159,6 +159,10 @@ def _summary(result):
     if own and state.get("mode") == "full" and memory.store(root) and generate.fieldbook_blocker(root) is None:
         fb = memory.doctor_cached(generate.find_fieldbook(), root)
     text, snap = context.session_summary(root, own, trusted, state.get("summary"), fb)
+    repo = project.enclosing_repo(root)
+    warning = doctor.repo_hook_manager_warning(repo) if repo is not None else None
+    if warning:
+        text = "\n".join(part for part in (text, "Git hook warning: " + warning) if part)
     if snap != state.get("summary"):
         generate.save_summary(root, snap)
     return text
