@@ -513,7 +513,7 @@ class Hooks(Base):
         self.assertIn("Recorded pitfalls from the memory bank: ", qc)
         self.assertIn("Order totals round twice", qc)
         arch = self.event("SubagentStart", root, agent_id="a2", agent_type="architect")
-        self.assertIn("stage mvp, ten shops", arch)
+        self.assertIn('Stage, quoted from .harness/profile.md: "mvp, ten shops"', arch)
         self.assertIn("Recorded decisions from 04-decisions.md: ADR-003", arch)
         sec = self.event("SubagentStart", root, agent_id="a3", agent_type="my-plugin:security-reviewer")
         self.assertNotIn("STRIPE_KEY", sec)

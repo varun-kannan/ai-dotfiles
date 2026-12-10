@@ -463,13 +463,26 @@ def console_scripts(root):
 def package_dirs(root):
     """Direct children of packages/ that hold a manifest, at most 8. Their names end up in AGENTS.md,
     so only plain names qualify."""
+    project_root = Path(root)
     folder = code_root(root)[0] / "packages"
     try:
-        entries = sorted((e for e in os.scandir(folder) if SAFE_NAME.match(e.name) and e.is_dir(follow_symlinks=False)),
-                         key=lambda e: e.name)
-    except OSError:
+        safefs.inside(project_root, folder)
+        entries, _ = _child_dirs(folder)
+    except (OSError, safefs.Unsafe):
         return []
-    return [Path(e.path) for e in entries if has_manifest(e.path)][:8]
+    out = []
+    for entry in sorted(entries, key=lambda p: p.name):
+        if not SAFE_NAME.match(entry.name):
+            continue
+        try:
+            safefs.inside(project_root, entry)
+        except safefs.Unsafe:
+            continue
+        if has_manifest(entry):
+            out.append(entry)
+            if len(out) == 8:
+                break
+    return out
 
 
 def package_facts(root):

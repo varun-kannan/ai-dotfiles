@@ -123,7 +123,7 @@ def status(root, why):
                             "local: nothing git tracks is touched. Run `harness trust` if this repo is yours"))
     print("state     %s" % ("you removed the block; the engine stays out until `harness init`" if state.get("removed") else
                             "skipped: %s" % (state.get("blocked_why") or state["blocked"]) if state.get("blocked") else
-                            "set up" if state.get("setup") else
+                            "set up" if generate.status_setup(root, state) else
                             "undecided; asked again later" if state.get("abstained") else
                             "not treated as a project yet" if state.get("declined") else "not set up yet"))
     print("stack     %s" % (", ".join(project.detect_tags(root)) or "none detected"))
@@ -347,7 +347,11 @@ def main(argv):
         status(root, why)
         return 0
     if cmd == "remove":
-        done = generate.remove(root)
+        try:
+            done = generate.remove(root)
+        except ValueError as e:          # an excluded repository is never written, not even to opt it out
+            print("harness: %s" % e, file=sys.stderr)
+            return 3
         print("\n".join(("done     " if " written" in x else "removed  ") + x if not x.startswith("FAILED") else x
                         for x in done) or "nothing to remove")
         return 1 if any(x.startswith("FAILED") for x in done) else 0

@@ -260,14 +260,16 @@ def build_context(root, facts):
     items = [(100, "", intro)]
     packages = facts.get("packages") or []
     if packages:
-        items.append((95, "", "Packages: " + "; ".join("%s (%s%s)" %
+        items.append((95, "", "Package names from the repository: " + "; ".join("`%s` (%s%s)" %
                      (name, ", ".join(found) or "stack not detected",
-                      "; scripts: %s" % ", ".join(scripts) if scripts else "")
+                      "; console-script names from the repository: %s" % ", ".join("`%s`" % s for s in scripts)
+                      if scripts else "")
                      for name, found, scripts in packages)))
-    if stage:
-        items.append((70, "", "Stage: " + stage))
+    stage_quote = _quote(stage)
+    if stage_quote:
+        items.append((70, "", 'Stage, quoted from .harness/profile.md: "%s"' % stage_quote))
     for n, (key, value) in enumerate((facts.get("commands") or {}).items()):
-        items.append((90 - n, "## Commands", "- %s: `%s`" % (key, value)))
+        items.append((90 - n, "## Commands", "- %s: `%s`" % (_command_key(key), value)))
     titles = memory.decisions(memory.read(root, rel, "04-decisions.md") if rel else facts.get("decisions_text", ""))
     for n, title in enumerate(titles):
         items.append(((62 - n) if n < 3 else 35 - n, "## Recent decisions",
@@ -380,8 +382,29 @@ def _dirty(root):
     return len([e for e in r.stdout.split("\0") if e.strip()])
 
 
+def _command_key(key):
+    """A command's label. A console-script key carries a name from the repository, shown as such."""
+    return "console-script name from the repository: `%s`" % key[7:] if key.startswith("script ") else key
+
+
 def _short(items, limit=4):
     return ", ".join(items[:limit]) + (" and %d more" % (len(items) - limit) if len(items) > limit else "")
+
+
+def _task_is_local(root, rel, task):
+    """True when the newest task log is untracked or its adding commit is by the local git user."""
+    if not rel or not task.get("id"):
+        return False
+    path = "%s/logs/hot/%s" % (rel, task["id"])
+    if project.enclosing_repo(root) is None or _git(root, "ls-files", "--error-unmatch", "--", path) is None:
+        return True
+    author = _git(root, "log", "--no-show-signature", "--diff-filter=A", "-1", "--format=%an%x00%ae", "--", path)
+    if author is None:
+        return False
+    name, _, email = author.partition("\0")
+    local_name = _git(root, "config", "user.name") or ""
+    local_email = _git(root, "config", "user.email") or ""
+    return bool((local_name and name == local_name) or (local_email and email == local_email))
 
 
 def session_summary(root, own, git_trusted, previous, fb):
@@ -406,7 +429,7 @@ def session_summary(root, own, git_trusted, previous, fb):
     # A teammate's log arrives with a pull and its title is their text: show it only for your own.
     if not task:
         snap["task"] = ""
-    elif task.get("author") and task["author"] == memory.clean(_git(root, "config", "user.name") or "", 120):
+    elif _task_is_local(root, rel, task):
         snap["task"] = "%s (recorded in %s)" % (task["title"], task["id"]) if task.get("title") else task["id"]
     else:
         snap["task"] = "%s (by another author; title not shown)" % task["id"]
@@ -484,7 +507,7 @@ def _security_note(line):
         return "Authentication dependency: %s" % name if PACKAGE_NAME.match(name) and len(name) <= 80 else None
     m = re.match(r"^Review (\S+): (.{1,80})$", line)
     if m and plain_path(m.group(1)):
-        return "Review %s: %s" % (m.group(1), m.group(2))
+        return "Review %s" % m.group(1)
     return None
 
 
@@ -497,7 +520,7 @@ def subagent_brief(root, agent, own, recent):
     parts = ["Project facts for this subagent (from ai-dotfiles):",
              "Stack: %s." % (", ".join(tags) or "not detected")]
     if commands:
-        parts.append("Commands: %s." % "; ".join("%s `%s`" % kv for kv in commands.items()))
+        parts.append("Commands: %s." % "; ".join("%s `%s`" % (_command_key(k), v) for k, v in commands.items()))
     areas = detect_areas(root, rel)
     area = area_of(recent, areas, root)
     if area:
@@ -510,7 +533,10 @@ def subagent_brief(root, agent, own, recent):
     elif name == "architect" and own:
         stage, purpose, _ = memory.profile(root)
         if stage or purpose:
-            parts.append("Profile: %s." % "; ".join(x for x in ("stage " + stage if stage else "", purpose) if x))
+            for label, value in (("Stage", stage), ("Purpose", purpose)):
+                quote = _quote(value)
+                if quote:
+                    parts.append('%s, quoted from .harness/profile.md: "%s"' % (label, quote))
         titles = memory.decisions(memory.decision_record(root, rel))
         if titles:
             parts.append("Recorded decisions from %s: %s." % (memory.decision_source(rel), "; ".join(titles)))
@@ -544,7 +570,10 @@ def memory_targets(root, own):
         return ("decisions in %s/bank/04-decisions.md, pitfalls in %s/bank/%s, progress in "
                 "%s/bank/12-progress.md or a task log under %s/logs/" % (rel, rel, memory.pitfall_file(root, rel), rel, rel))
     if safefs.is_regular(root, root / ".harness" / "decisions.md"):
-        return "decisions in .harness/decisions.md"
+        from . import generate
+        # A committed copy in a repository that is not yours is the upstream's record, not your notebook.
+        if own or project.enclosing_repo(root) is None or not generate._tracked_any(root, ".harness/decisions.md"):
+            return "decisions in .harness/decisions.md"
     return None
 
 
