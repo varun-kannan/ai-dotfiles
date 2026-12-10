@@ -605,15 +605,16 @@ class DoctorAndCli(Installed):
         self.assertEqual(r.returncode, 1)
         self.assertIn("MISS Claude Code hook session-start.py", r.stdout)
 
-    def test_doctor_counts_local_mode_and_flags_oversized_project_files(self):
+    def test_doctor_counts_local_mode_without_charging_user_project_text(self):
         self.install()
         team = git_init(self.docs / "team", authors=(ME, "b@x.com"), files={"package.json": "{}", "CLAUDE.md": "x " * 4000})
         commit_all(team)
         self.harness("auto", "--trigger", "cd", "--cwd", str(team))
         r = self.harness("doctor", str(team))
         self.assertIn("generated block (local mode)", r.stdout)
-        self.assertIn("OVER project files", r.stdout)
-        self.assertEqual(r.returncode, 1)
+        self.assertIn("ok   engine project files", r.stdout)
+        self.assertIn("your CLAUDE.md text and imports", r.stdout)
+        self.assertEqual(r.returncode, 0, r.stdout)
 
     def test_doctor_ignores_hostile_project_files(self):
         self.install()

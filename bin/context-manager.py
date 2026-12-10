@@ -151,11 +151,12 @@ def candidates(project, relevance):
     bank = Path(project) / rel / "bank"
     listed = relevance.get("memory", {})
     for name, entry in listed.items():
-        out.append(("memory", name, bank / name, entry))
+        if memory.PLAIN_FILE.match(name):
+            out.append(("memory", name, bank / name, entry))
     # fieldbook writes more files than the config lists, and users add their own: an unlisted file
     # is matched on the words of its name.
     for name, st in sorted(safefs.list_dir(project, bank)):
-        if name.endswith(".md") and name not in listed and name not in MEMORY_SKIP and stat.S_ISREG(st.st_mode):
+        if memory.PLAIN_FILE.match(name) and name not in listed and name not in MEMORY_SKIP and stat.S_ISREG(st.st_mode):
             words = [w for w in re.findall(r"[a-z]+", name[:-3].lower()) if len(w) > 2]
             out.append(("memory", name, bank / name, {"tags": words, "weight": UNLISTED_WEIGHT}))
     rows = []

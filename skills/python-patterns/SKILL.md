@@ -1,6 +1,6 @@
 ---
 name: python-patterns
-description: Idiomatic Python covering project layout and tooling, type hints, dataclasses, context managers, exception handling, subprocess safety, pathlib, and common pitfalls. Use when writing or reviewing Python code or pyproject configuration.
+description: Idiomatic Python: project layout and tooling, type hints, dataclasses, context managers, exceptions, subprocess safety, pathlib. Use when writing or reviewing Python code or pyproject configuration.
 ---
 
 # Python Patterns

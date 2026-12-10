@@ -89,6 +89,7 @@ SNAKE = re.compile(r"\b[a-z][a-z0-9]*_[a-z0-9_]+\b")
 CALL = re.compile(r"\b([A-Za-z_]\w{2,})\(\)")
 # Outside code spans: emphasis marks, and underscores only at the edge of a word, so DB_PATH and
 # tests/test_core.py keep theirs.
+PLAIN_PART = re.compile(r"\A[A-Za-z0-9._-]{1,64}\Z")
 EMPHASIS = re.compile(r"[`*]+|(?<![A-Za-z0-9])_+|_+(?![A-Za-z0-9])")
 
 
@@ -238,6 +239,9 @@ def kind_of(rel):
     parts = rel.split("/")
     name = parts[-1].lower()
     if not name.endswith(".md") or name.startswith("."):
+        return None
+    # File and folder names are printed in the prompt note and by `harness context`.
+    if not memory.PLAIN_FILE.match(parts[-1]) or not all(PLAIN_PART.match(p) for p in parts[:-1]):
         return None
     if rel == ".harness/profile.md":
         return "profile"
@@ -687,10 +691,17 @@ def render(result):
     # Headings, summaries and sections are repository text: each line is cleaned (no control,
     # format, private-use or unassigned characters) before it reaches Claude's context.
     for c in result["chunks"]:
-        lines.append("- %s#%s (%d tok): %s" % (memory.clean(c["file"]), memory.clean(c["heading"]), c["tokens"],
-                                               memory.clean(c["summary"], 400)))
+        routes = c["heading"].strip().lower() == "http routes"
+        summary = "routes scanned from the code" if routes else memory.clean(c["summary"], 400)
+        lines.append("- %s#%s (%d tok): %s" % (memory.clean(c["file"]), memory.clean(c["heading"], 80), c["tokens"], summary))
         for x in (c.get("inline") or "").splitlines():
             x = memory.clean(x, 400)
+            if routes and x.startswith(("- ", "* ")):
+                # The same rule as the area rules: a route line is one route or it is left out.
+                fact = context.route_fact(x[2:])
+                if not fact:
+                    continue
+                x = "- " + fact
             lines.append("    " + x if x else "")
     return "\n".join(lines)
 

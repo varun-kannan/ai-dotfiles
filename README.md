@@ -115,7 +115,8 @@ shell. It holds the command only when a check would block. `harness review` runs
 repository you trust, without the repository's Claude Code settings, MCP servers or agents.
 
 `harness context QUERY|AREA|--full|--build|--eval` finds the `.harness/` sections a
-prompt or area needs, from a local index. The prompt hook runs it in shadow mode (log
+prompt or area needs, from a local index. Like the prompt hook, it works only in a repository
+you trust or a folder the engine saw empty first. The prompt hook runs it in shadow mode (log
 only) until you switch it on; see `docs/ENGINE.md`. `/context <area or query> | full`
 runs it from a session.
 

@@ -53,7 +53,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import engine  # noqa: E402
-from engine import decide, doctor, generate, mapper, outcomes, project, review, token_usage  # noqa: E402
+from engine import decide, doctor, generate, mapper, memory, outcomes, project, review, token_usage  # noqa: E402
 
 
 OPTIONS = {"plan": ("--task",), "auto": ("--trigger", "--cwd", "--previous-head"),
@@ -148,9 +148,10 @@ def _all_line(root, want):
 
 
 def _report(r, root):
-    print("%s: %s%s" % (r["action"], root, " (%s mode)" % r["mode"] if r.get("mode") else ""))
+    print("%s: %s%s" % (r["action"], memory.clean(str(root), 300),
+                         " (%s mode)" % memory.clean(r["mode"], 40) if r.get("mode") else ""))
     for note in r["notes"]:
-        print("  " + note)
+        print("  " + memory.clean(note, 500))
     return 1 if r["action"] in FAILED_ACTIONS else 0
 
 
@@ -188,6 +189,10 @@ def context(words, options):
         return 3
     if _blocked(root):                  # building writes .harness/index/ into the project
         print("harness: %s" % _blocked(root), file=sys.stderr)
+        return 3
+    if not generate.index_allowed(root):
+        print("harness: %s is not a repository you trust (`harness trust`) or a folder the engine saw empty first; "
+              "no index built" % memory.clean(str(root), 300), file=sys.stderr)
         return 3
     stats = mapper.build(root)
     if not stats.get("built"):

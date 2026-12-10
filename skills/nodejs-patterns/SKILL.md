@@ -1,6 +1,6 @@
 ---
 name: nodejs-patterns
-description: Node.js server and tooling patterns covering async control flow, streams, error handling at process boundaries, configuration, graceful shutdown, and package hygiene. Use when writing or reviewing Node.js services, CLIs, or scripts.
+description: Node.js server and tooling patterns: async control flow, streams, errors at process boundaries, configuration, graceful shutdown, package hygiene. Use when writing or reviewing Node.js services, CLIs, or scripts.
 ---
 
 # Node.js Patterns

@@ -198,6 +198,7 @@ def model_step(state, prompt, model, current, router, cm, decide, ctx, root, use
 
 
 def pointer_text(fresh, store=None):
+    from engine import memory
     parts = ["For this task:"]
     if fresh.get("rules"):
         parts.append("domain rules %s, in ~/.ai-rules/rules/domains/." % ", ".join(n + ".md" for n in fresh["rules"]))
@@ -206,7 +207,10 @@ def pointer_text(fresh, store=None):
     if fresh.get("agents"):
         parts.append("Subagents that fit: %s." % ", ".join(fresh["agents"]))
     if fresh.get("memory"):
-        parts.append("Project memory worth reading, in %s/bank/: %s." % (store or ".harness/memory", ", ".join(fresh["memory"])))
+        names = [n for n in fresh["memory"] if memory.PLAIN_FILE.match(n)]
+        if names:
+            parts.append("Project memory worth reading, in %s/bank/: %s." %
+                         (store or ".harness/memory", ", ".join(names)))
     return " ".join(parts)
 
 
@@ -232,11 +236,7 @@ def context_map(generate, result, prompt, sid, transcript):
     root = Path(result["root"]) if result.get("root") else None
     if root is None or result.get("action") not in ("current", "setup", "updated"):
         return None
-    if generate._repo(root) is not None:
-        ours = generate.is_trusted(root)
-    else:
-        ours = bool(generate._load_state(root).get("seen_empty"))
-    if not ours:
+    if not generate.index_allowed(root):
         return None
     from engine import mapper
     return mapper.auto(root, prompt, sid, transcript)

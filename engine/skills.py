@@ -55,9 +55,8 @@ JVM_DEPTH = 12            # a package path (com/acme/api/controller) sits below 
 NEXT_ROUTE = re.compile(r"(?:^|/)app/((?:[A-Za-z0-9_][A-Za-z0-9._-]*/)*)route\.[jt]s$")
 NEXT_METHOD = re.compile(r"(?m)^[ \t]*export[ \t]+(?:async[ \t]+)?(?:function[ \t]*\*?[ \t]*|const[ \t]+|let[ \t]+)"
                          r"(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\b")
-# What a route may be: one token of URL path characters and the parameter syntax frameworks use.
-# Anything else (a format character between words, a look-alike slash) is not a route.
-ROUTE_TOKEN = re.compile(r"^/[A-Za-z0-9._~:/{}<>*$?+\[\]()-]*$")
+# The area rules apply the same rule to the bank's routes, so both read it from context.
+ROUTE_TOKEN = context.ROUTE_TOKEN
 VALIDATORS = ("zod", "joi", "yup", "express-validator", "celebrate", "ajv", "class-validator", "valibot",
               "pydantic", "marshmallow")
 MOUNT = re.compile(r"\.use\(|include_router\(|register_blueprint\(|\.register\(")
