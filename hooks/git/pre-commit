@@ -11,8 +11,9 @@ IFS="$_ifs"; PATH="${_p:-/usr/bin:/bin}"; export PATH
 if [ -x "$0.local" ] && [ "${AI_HYGIENE_AM:-0}" != "1" ]; then "$0.local" "$@" || exit $?; fi
 H="${AI_RULES_HOME:-$HOME/.ai-rules}/bin/harness"
 # A repo in ~/.ai-rules/harness-exclude gets nothing at all (exit 0). A .harness-skip that is
-# yours (untracked, or in a repo you trust) turns the engine's part off, and the secret scan still
-# runs (exit 4). A .harness-skip that came with someone else's repository changes nothing.
+# yours (untracked, or in a repo you trust) turns the hygiene scan and the review notes off (exit
+# 4); secrets, conflict markers and findings already in the review ledger still block. A
+# .harness-skip that came with someone else's repository changes nothing.
 engine_skip=0
 if [ -x "$H" ]; then
   "$H" excluded --gate --cwd "$PWD" >/dev/null 2>&1
@@ -29,10 +30,11 @@ fi
 #
 # Blocks the commit on hard hygiene violations, secrets and unresolved conflict markers in
 # the staged content, and on open high or critical findings in the security review stamp
-# for these changes, or in the newest stamp on files still staged (bin/commit-gate). Reports
-# imports that no manifest declares. With your own .harness-skip only the secret scan runs.
+# for these changes or in the review ledger on files staged now (bin/commit-gate). Reports
+# imports that no manifest declares. With your own .harness-skip the hygiene scan is off.
 #
-# Bypass:  AI_HYGIENE_SKIP=1 git commit ...   or   git commit --no-verify
+# AI_HYGIENE_SKIP=1 git commit ...  skips the hygiene scan only; secrets, conflict markers and
+# open high findings still block. git commit --no-verify skips this hook altogether.
 
 set -uo pipefail
 
@@ -41,37 +43,65 @@ HYGIENE="$ROOT/bin/content-hygiene"
 CHECKDEPS="$ROOT/bin/check-deps"
 GATE="$ROOT/bin/commit-gate"
 
-[ "${AI_HYGIENE_SKIP:-0}" = "1" ] && exit 0
-if [ ! -x "$HYGIENE" ]; then
-  # Not installed, or the install is broken. Strict mode blocks; otherwise the commit goes on.
+hygiene=1
+[ "${AI_HYGIENE_SKIP:-0}" = "1" ] && hygiene=0
+[ "$engine_skip" = 1 ] && hygiene=0
+if [ "$hygiene" = 1 ] && [ ! -x "$HYGIENE" ]; then
+  # Not installed, or the install is broken. Strict mode blocks; otherwise the commit goes on,
+  # still checked for secrets, conflict markers and review findings when that part is there.
   if [ "${AI_HYGIENE_STRICT:-0}" = "1" ]; then
     echo "pre-commit: $HYGIENE is missing or not executable, and AI_HYGIENE_STRICT=1: commit blocked" >&2
     exit 1
   fi
   echo "pre-commit: $HYGIENE is missing or not executable; hygiene check skipped" >&2
-  exit 0
+  [ -x "$GATE" ] || exit 0
+  hygiene=0
 fi
 
-# A merge, cherry-pick, revert or rebase commits other people's content along with yours, and
-# this gate is for what is being written now, so those commits are not scanned.
-# git am also works in rebase-apply/, but runs pre-applypatch, which calls this with
-# AI_HYGIENE_AM=1: a patch being applied is new content and is scanned.
+# A merge, cherry-pick, revert or rebase commits other people's content along with yours. While
+# one is in progress, content that is already in HEAD or in a commit it brings in is not judged
+# again; everything else is new and gets the secret, conflict marker and review checks. The
+# hygiene scan is for what is being written now and stays off for a merge, cherry-pick or
+# revert, and for git am or an apply-style rebase, but runs at an interactive rebase stop
+# (rebase-merge), where a commit can be brand new. A state file only counts when the commit it
+# names exists, so a forged MERGE_HEAD or CHERRY_PICK_HEAD makes this an ordinary commit.
+# git am works in rebase-apply/ and runs pre-applypatch, which calls this with AI_HYGIENE_AM=1:
+# a patch being applied is new content and is scanned like any commit.
+# Changes staged and left for `git rebase --continue` to commit are not scanned here: git's
+# sequencer commits them without hooks (the Claude Code hook checks that command).
 gitdir="$(git rev-parse --git-dir 2>/dev/null)" || exit 0
-# During an interactive rebase a commit can be brand new (made at an "edit" stop): there only
-# the files whose content is in neither HEAD nor the commit being replayed are scanned. That
-# covers `git commit` and `git commit --amend` at the stop. Changes staged and left for
-# `git rebase --continue` to commit are not scanned: git's sequencer commits them without hooks.
-rebase_known=""
-for marker in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD rebase-merge rebase-apply; do
-  if [ "$marker" = rebase-apply ] && [ "${AI_HYGIENE_AM:-0}" = "1" ] && [ -e "$gitdir/rebase-apply/applying" ]; then
-    continue
-  fi
-  if [ "$marker" = rebase-merge ] && [ -d "$gitdir/rebase-merge" ]; then
-    rebase_known=1
-    continue
-  fi
-  [ -e "$gitdir/$marker" ] && exit 0
+is_commit() {
+  case "$1" in ""|*[!0-9a-f]*) return 1 ;; esac
+  [ ${#1} -eq 40 ] || [ ${#1} -eq 64 ] || return 1
+  [ "$(git cat-file -t "$1" 2>/dev/null)" = commit ]
+}
+known_refs=""
+in_merge=0
+for marker in MERGE_HEAD CHERRY_PICK_HEAD REVERT_HEAD; do
+  [ -f "$gitdir/$marker" ] || continue
+  while read -r sha _rest; do
+    if is_commit "$sha"; then
+      known_refs="$known_refs $sha"
+      in_merge=1
+      [ "$marker" = REVERT_HEAD ] && known_refs="$known_refs $sha^1"
+    fi
+  done < "$gitdir/$marker"
 done
+if [ -e "$gitdir/rebase-apply" ] && ! { [ "${AI_HYGIENE_AM:-0}" = "1" ] && [ -e "$gitdir/rebase-apply/applying" ]; }; then
+  in_merge=1
+  sha=""; read -r sha _rest < "$gitdir/rebase-apply/original-commit" 2>/dev/null
+  is_commit "$sha" && known_refs="$known_refs $sha"
+fi
+in_rebase=0
+if [ -d "$gitdir/rebase-merge" ]; then
+  in_rebase=1
+  sha=""; read -r sha _rest < "$gitdir/rebase-merge/stopped-sha" 2>/dev/null
+  is_commit "$sha" && known_refs="$known_refs $sha"
+fi
+if [ "$in_merge" = 1 ] || [ "$in_rebase" = 1 ]; then
+  known_refs="HEAD$known_refs"
+fi
+[ "$in_merge" = 1 ] && hygiene=0
 
 # Added, copied and modified files, and renamed ones whose content changed. A file that was
 # only moved is not judged again. NUL-delimited for odd names: with -z a rename or copy is
@@ -107,7 +137,7 @@ fi
 # hook early: a commit that only deletes or moves files is judged like any other.
 top="$(git rev-parse --show-toplevel 2>/dev/null)" || top="$PWD"
 review_out=""
-[ -x "$GATE" ] && [ "$engine_skip" = 0 ] && review_out="$("$GATE" --review --root "$top" 2>/dev/null)"
+[ -x "$GATE" ] && review_out="$("$GATE" --review --root "$top" 2>/dev/null)"
 review_hard="$(printf '%s\n' "$review_out" | grep '^HARD ' || true)"
 review_warn="$(printf '%s\n' "$review_out" | grep '^warn ' || true)"
 review_gate() {  # say what the review stamp holds; with "exit", block on an open high or critical finding
@@ -119,7 +149,8 @@ review_gate() {  # say what the review stamp holds; with "exit", block on an ope
       echo
       echo "$review_hard"
       echo
-      echo "Fix them and review again, or mark a finding fixed or accepted in the stamp under .harness/reviews/."
+      echo "Fix them and review again (harness review, or /precommit in Claude Code), or accept the risk as"
+      echo "the owner, in a terminal: harness review --accept ID. Editing or deleting the stamp lifts nothing."
       echo
     } >&2
     [ "${1:-}" = exit ] && exit 1
@@ -152,7 +183,8 @@ command -v python3 >/dev/null 2>&1 || scan_failed "python3 was not found"
 tmp="$(mktemp -d 2>/dev/null)" || scan_failed "no temporary folder could be made"
 trap 'rm -rf "$tmp"' EXIT
 scan=()
-if ! printf '%s\0' "${staged[@]}" | REBASE_KNOWN="$rebase_known" GITDIR="$gitdir" python3 -I -c '
+gatescan=()
+if ! printf '%s\0' "${staged[@]}" | KNOWN_REFS="$known_refs" python3 -I -c '
 import os, subprocess, sys
 dest = sys.argv[1]
 names = [n for n in sys.stdin.buffer.read().split(b"\0") if n]
@@ -163,19 +195,23 @@ run = subprocess.run(["git", "ls-files", "-s", "-z"], capture_output=True)
 if run.returncode != 0:
     sys.exit(3)
 wanted_names = set(names)
-# Content already in HEAD or in the commit a rebase is replaying is not new (see above).
+# Content already in HEAD or in a commit a merge, cherry-pick, revert or rebase brings in is not
+# new (see above).
 known = set()
-if os.environ.get("REBASE_KNOWN"):
-    refs = ["HEAD"]
-    try:
-        with open(os.path.join(os.environ["GITDIR"], "rebase-merge", "stopped-sha"), "rb") as fh:
-            refs.append(fh.read().strip().decode("ascii", "replace"))
-    except OSError:
-        pass
-    for ref in refs:
-        tree = subprocess.run(["git", "ls-tree", "-r", "-z", "--", ref], capture_output=True)
-        if tree.returncode == 0:
-            known.update(e.split(b"\t")[0].split(b" ")[2] for e in tree.stdout.split(b"\0") if b"\t" in e)
+for ref in os.environ.get("KNOWN_REFS", "").split():
+    tree = subprocess.run(["git", "ls-tree", "-r", "-z", "--full-tree", ref], capture_output=True)
+    if tree.returncode == 0:
+        known.update(e.split(b"\t")[0].split(b" ")[2] for e in tree.stdout.split(b"\0") if b"\t" in e)
+# A file whose content is what HEAD has at that path (a mode change alone) holds nothing new: the
+# secret and conflict scan leaves it out.
+unchanged = set()
+raw = subprocess.run(["git", "diff", "--cached", "--raw", "-z", "--no-renames", "--no-abbrev"], capture_output=True)
+if raw.returncode == 0:
+    parts = raw.stdout.split(b"\0")
+    for meta, path in zip(parts[0::2], parts[1::2]):
+        fields = meta.split()
+        if len(fields) >= 5 and fields[2] == fields[3]:
+            unchanged.add(path)
 listing = [e for e in run.stdout.split(b"\0") if e.partition(b"\t")[2] in wanted_names]
 wanted = []
 for entry in listing:
@@ -201,6 +237,7 @@ def feed():
 
 
 import threading
+gate_list = open(os.path.join(dest, ".gatelist"), "wb")
 writer = threading.Thread(target=feed, daemon=True)
 writer.start()
 for n, (sha, path) in enumerate(wanted):
@@ -222,14 +259,22 @@ for n, (sha, path) in enumerate(wanted):
             fh.write(path + b"\0")
         continue
     sys.stdout.buffer.write(rel + b"\0")
+    if path not in unchanged:
+        gate_list.write(rel + b"\0")
 writer.join()
 cat.wait()
+gate_list.close()
 ' "$tmp" > "$tmp/.list"; then
   scan_failed "the staged files could not be copied for scanning"
 fi
 while IFS= read -r -d '' f; do
   scan+=("$f")
 done < "$tmp/.list"
+if [ -f "$tmp/.gatelist" ]; then
+  while IFS= read -r -d '' f; do
+    gatescan+=("$f")
+  done < "$tmp/.gatelist"
+fi
 notchecked=""
 if [ -s "$tmp/.notchecked" ]; then
   while IFS= read -r -d '' f; do
@@ -237,7 +282,7 @@ if [ -s "$tmp/.notchecked" ]; then
 "
   done < "$tmp/.notchecked"
 fi
-if [ ${#scan[@]} -eq 0 ] && [ -z "$notchecked" ]; then
+if [ ${#scan[@]} -eq 0 ] && [ ${#gatescan[@]} -eq 0 ] && [ -z "$notchecked" ]; then
   review_gate exit
   exit 0
 fi
@@ -247,20 +292,20 @@ fi
 # A deadline for each batch of 200 files: a file not finished by then is reported as not
 # checked, which blocks, rather than holding the commit for minutes. The temporary folder
 # names (0/, 1/, ...) are taken out of what is shown.
-# With your own .harness-skip the hygiene scan is off; the secret scan below is not.
+# With your own .harness-skip, AI_HYGIENE_SKIP=1 or a merge in progress the hygiene scan is off;
+# the secret and conflict scan below is not.
 all=""
 status=0
-if [ "$engine_skip" = 0 ] && [ ${#scan[@]} -gt 0 ]; then
+if [ "$hygiene" = 1 ] && [ ${#scan[@]} -gt 0 ]; then
   all="$(cd "$tmp" && printf '%s\0' "${scan[@]}" | xargs -0 -n 200 "$HYGIENE" --security --deadline 60 -- 2>/dev/null \
     | sed -E 's#^(HARD|warn)( +)[0-9]+/#\1\2#')"
   status=$?          # pipefail is on: the scanner's exit, not sed's
 fi
-# Secrets and conflict markers, in the same copies. Secrets always block; a project may turn
-# conflict markers into a warning in .harness/config.json.
-gate_args=(--root "$top")
-[ "$engine_skip" = 1 ] && gate_args+=(--secrets-only)
+# Secrets and conflict markers, in the same copies, whatever turned the hygiene scan off.
+# Secrets always block; a project you trust may turn conflict markers into a warning in
+# .harness/config.json. A deadline for each batch: a file not finished by then blocks as not checked.
 gate=""
-[ -x "$GATE" ] && [ ${#scan[@]} -gt 0 ] && gate="$(cd "$tmp" && printf '%s\0' "${scan[@]}" | xargs -0 -n 200 "$GATE" "${gate_args[@]}" -- 2>/dev/null \
+[ -x "$GATE" ] && [ ${#gatescan[@]} -gt 0 ] && gate="$(cd "$tmp" && printf '%s\0' "${gatescan[@]}" | xargs -0 -n 200 "$GATE" --root "$top" --deadline 60 -- 2>/dev/null \
   | sed -E 's#^(HARD|warn)( +)[0-9]+/#\1\2#')"
 report="$(printf '%s%s\n' "$notchecked" "$all" | grep '^HARD ' || true)"
 warnings="$(printf '%s\n' "$all" | grep '^warn ' | head -n 20 || true)"
@@ -306,9 +351,17 @@ if [ -n "$gate_report" ]; then
     echo
     echo "$gate_report"
     echo
-    echo "  secret     remove it from the file and the index; rotate it if it was ever pushed or shared."
-    echo "             Secrets cannot be opted out per file or in .harness/config.json."
-    echo "  conflict   resolve the conflict (choose or combine the two sides) and delete the marker lines."
+    if printf '%s\n' "$gate_report" | grep -q '  secret  '; then
+      echo "  secret       remove it from the file and the index; rotate it if it was ever pushed or shared."
+      echo "               Secrets cannot be opted out per file or in .harness/config.json; a documented"
+      echo "               sample URL or env value may carry  hygiene:allow-secret  on its line."
+    fi
+    if printf '%s\n' "$gate_report" | grep -q '  conflict  '; then
+      echo "  conflict     resolve the conflict (choose or combine the two sides) and delete the marker lines."
+    fi
+    if printf '%s\n' "$gate_report" | grep -q '  not-checked  '; then
+      echo "  not-checked  the file did not finish scanning in time, so it was not checked."
+    fi
     echo
   } >&2
 fi
@@ -330,9 +383,10 @@ if [ -n "$report" ]; then
     echo "if it must legitimately contain these characters (test fixtures, reference docs)."
     echo
     if [ "${AI_HYGIENE_AM:-0}" = "1" ]; then
-      echo "Fix the files and run  git am --continue,  or bypass once:  AI_HYGIENE_SKIP=1 git am --continue"
+      echo "Fix the files and run  git am --continue,  or skip the hygiene check once:  AI_HYGIENE_SKIP=1 git am --continue"
     else
-      echo "To bypass once:  AI_HYGIENE_SKIP=1 git commit ..."
+      echo "To skip the hygiene check once:  AI_HYGIENE_SKIP=1 git commit ...  (secrets, conflict markers"
+      echo "and open high findings still block)"
     fi
     echo
   } >&2

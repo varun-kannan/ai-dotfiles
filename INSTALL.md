@@ -47,7 +47,9 @@ Layer 4 is the one that makes this universal. Claude Code, Codex, Cursor, a past
 out of a chat window, a tool installed next year, or a human typing: all of it
 reaches git eventually, and new content passes through the same gate: a commit, or a
 patch applied with `git am`. Merges, cherry-picks, reverts and rebases carry commits that
-were already made, so they are not scanned and keep their messages as they were, except
+were already made: content already in HEAD or in the commit being brought in is not judged
+again, but anything new in the result (a conflict resolution, say) is checked for secrets,
+conflict markers and open review findings. They keep their messages as they were, except
 that a merge or cherry-pick finished with `git commit` (or `git cherry-pick --continue`)
 after a conflict runs the message hook like any commit, so attribution trailers are then
 removed. `git rebase --continue` does not run it. At an interactive-rebase "edit" stop,
@@ -88,7 +90,7 @@ into it, so everything switches at once. The newest three releases are kept.
 | `hooks/post-write-audit.sh` | PostToolUse: reports unresolved imports |
 | `hooks/session-start.py`, `hooks/prompt-route.py` | Project setup, the session-start summary, model and task notes |
 | `hooks/project-lifecycle.py` | PostToolUse, Stop, PreCompact and SubagentStart: asks once for progress, decisions and pitfalls to be recorded after a turn that changed files, and gives each subagent a short project brief; never blocks |
-| `hooks/pre-commit-review.sh` | PreToolUse on Bash: holds back `git commit` while the review stamp for the staged changes lists open critical or high findings; a missing review only gives a note |
+| `hooks/pre-commit-review.sh` | PreToolUse on Bash: holds back a command that may write a commit while the commit gate would block it (open critical or high findings, secrets, conflict markers), and the owner-only commands; a missing review only gives a note |
 | `skills/`, `agents/`, `commands/` | All skills, the ten subagents, the 15 slash commands |
 | `settings.json` | The hooks above and `Read(~/.claude/skills/**)`; merged, your other keys and hooks kept, with numbers and non-ASCII text written as they were. A symlinked file is written through its link and the file's mode is kept (a new one is created private). A file the installer cannot safely rewrite is left untouched, the hooks are then not registered, and the installer says so and exits 1: one that is not valid JSON (comments and trailing commas are not JSON), is read-only, sits in a folder the installer cannot write (the new copy is made beside it), repeats a key within one object (only the last would survive a rewrite), or whose `hooks` or `permissions` have an unexpected shape |
 
@@ -116,8 +118,9 @@ Every installed hook runs an executable `<hook>.local` first. It then exits succ
 without scanning, rewriting, or starting the engine when the repository is covered by
 `harness-exclude` (a worktree or submodule of a listed repository is covered too) or has
 `.harness-skip`. `pre-commit` is stricter about `.harness-skip`: it
-counts only when it is yours (untracked, or in a repository you trust), and even then the
-secret scan still runs; only `harness-exclude` turns every check off. A `.harness-skip`
+counts only when it is yours (untracked, or in a repository you trust), and even then it turns
+off only the hygiene scan and the review notes; secrets, conflict markers and findings already
+in the review ledger still block. Only `harness-exclude` turns every check off. A `.harness-skip`
 committed in someone else's repository turns nothing off. If the exclusion check cannot run
 or read its file, the hook keeps its earlier behavior.
 
@@ -391,42 +394,66 @@ each added or changed file as a whole, not only the changed lines; a file that w
 only moved is not judged again, unless the move changes how it is judged (a new
   extension, a name that makes it a manifest such as `requirements.txt`, or a move into
   `.github/workflows/`). It also prints the hidden-text warnings (bidirectional
-controls, lookalikes, hidden instructions) without blocking. Bypass with
-`AI_HYGIENE_SKIP=1 git commit` or `--no-verify`.
+controls, lookalikes, hidden instructions) without blocking. `AI_HYGIENE_SKIP=1 git commit`
+skips this hygiene scan only; `--no-verify` skips the whole hook.
 
-It also runs `bin/commit-gate` on the same staged copies. That blocks on secrets
-(private keys, cloud and provider tokens, credentials in URLs, env files that give a
-secret-named key a value; the value is never printed, and no marker or config turns it
-off; every byte of a file up to 20 MB is scanned, binary or not), on unresolved merge
-conflict markers, and on open high or critical findings in
-`.harness/reviews/<fingerprint>.json`, the security review stamp for exactly the staged
-diff, or, without one, in the newest stamp on files still staged. That check runs before
+It also runs `bin/commit-gate` on the same staged copies, whatever turned the hygiene scan
+off (`AI_HYGIENE_SKIP=1`, a `.harness-skip` of yours, a merge in progress, a missing
+scanner). A file whose content only changed mode is left out. That blocks on secrets:
+private keys with key data after the header (also base64-encoded, as in a Kubernetes Secret,
+and PuTTY keys), cloud and provider tokens, AWS secret keys in a credentials file, credentials
+in URLs (an empty user included), env files (`.env`, `.env.production.local`, `.envrc`,
+`*.env`) and `.netrc` files that give a secret-named key a value. UTF-16 and UTF-32 files are
+decoded first. The value is never printed and no config turns it off; every byte of a file
+up to 20 MB is scanned, binary or not. A documented sample URL credential, env line or netrc
+password may carry `hygiene:allow-secret` on its line; that marker never covers a private key
+or a provider token, and a few well-known samples (`scott:tiger`, `user:password` and the
+like) pass without it. It blocks on unresolved merge conflict markers of 7 or more
+characters, with or without a label, whatever the line endings, so `conflict-marker-size`
+in `.gitattributes` does not hide them. And it blocks on open high or critical findings in
+`.harness/reviews/<fingerprint>.json`, the security review stamp for exactly the staged diff,
+or in the review ledger (`ai-dotfiles-review-ledger.json` in the repository's git directory)
+on files staged now or on staged content equal to a flagged file. Each scan batch has 60
+seconds; a file not finished by then blocks as "not-checked". That check runs before
 anything else can end the hook, so a commit that only deletes or moves files is judged too.
 With no stamp at all it prints "security review not run" once and lets the commit through.
 `.harness/config.json` can turn the conflict and review checks into warnings
 (`{"commit_gate": {"conflict": "warn", "security_review": "warn"}}`); the review one counts
-only in a repository you trust. The policy is in `docs/ENGINE.md`; run
+only in a repository you trust, and neither counts when anything under `.harness/` is
+tracked in a repository you have not trusted. The policy is in `docs/ENGINE.md`; run
 `~/.ai-rules/bin/commit-gate --self-test` to check the patterns.
 
-**`pre-commit-review.sh`** acts on `git commit` run through Claude Code's Bash tool, in any
-of its forms: with -m, -am, env assignments, `git -C dir`, `git -c k=v`, after `cd` or `&&`,
-inside `bash -c`, and through an alias of commit (`git -c alias.ci=commit ci`, `--config-env`,
-or an alias in the repository's git config). It does not act on `git commit-tree`, `echo git
-commit` or a commit message that mentions one. It computes the fingerprint of what the commit
-would record (a `git add` earlier in the same command, `-a` and paths included) and looks for
-`.harness/reviews/<fingerprint>.json`. A stamp with open critical or high findings: stopped,
-with the list. Staging more, in the same command or an earlier one, does not get past findings
-already open: without a valid stamp for what is committed, the newest stamp's open critical or
-high findings stop the commit while their files are staged. While findings are open it also
-stops `git commit --no-verify` (or `-n`), and a commit whose contents it cannot work out (it does
-not replay `git add` when the repository's own config names a filter program, or git is too
-slow). No valid stamp and nothing open (missing, stale or malformed): the command runs and a
-note suggests /precommit. Another index-changing git command before the commit in the same command
-(rm, mv, reset, restore, stash, apply, merge, pull, rebase and similar) gets a note asking to
-run it on its own first, since its effect cannot be replayed in advance. Nothing staged, `--dry-run`,
-excluded repos and `harness.off`: no effect. Any error of its own lets the command run and is
-logged to `~/.ai-rules/logs/pre-commit-review.log`. `--no-verify` does not get past it; it
-only skips git's own hooks.
+**`pre-commit-review.sh`** reads every command run through Claude Code's Bash tool and acts
+on three kinds:
+
+- `git commit` in any form it can read: -m, -am, env assignments, `git -C dir`, `--git-dir`,
+  `GIT_DIR`, `GIT_INDEX_FILE`, `git -c k=v`, after `cd`, `pushd` or `&&` (variables the command
+  sets are filled in), inside `bash -c` or `eval` with literal text, and through an alias of
+  commit (`git -c alias.ci=commit ci`, `--config-env`, an alias in the repository's git config,
+  alias chains, aliases with options, and shell aliases, which are read in turn). It works out
+  what the commit would record (a `git add` earlier in the same command, `-a` and paths
+  included) and runs the commit gate on it: the stamp for exactly that, the review ledger,
+  secrets and conflict markers.
+- other git commands that write commits or move branches without the pre-commit hook: merge,
+  cherry-pick, revert, rebase (and `--continue`), pull, am, apply, stash, `commit-tree`,
+  `update-ref`, `reset` to another commit, `worktree add`, `branch -f`, `checkout -B` and
+  similar. It runs the gate on the index and the working tree of every repository the command
+  may reach.
+- anything that may run git where it cannot be read: `eval` or `sh -c` with a variable, a pipe,
+  here-string or file into a shell, a variable or command substitution as the program, xargs
+  and similar runners, shell functions, inline interpreter code that starts programs, and shell
+  scripts that name git. These get the same check as the second kind.
+
+A command is held back only when the gate would block it; otherwise it runs, with any notes
+(a missing or stale review suggests /precommit). Skipping the git hook (`--no-verify`, `-n`,
+`-c core.hooksPath=...`, `AI_HYGIENE_SKIP=1`) changes nothing here, and a secret is never
+printed. It also holds back what only the owner decides: `harness review --accept`, the
+review ledger file, `harness trust`, `harness-exclude` and `harness.off`. Everything else
+(`git status`, `log`, `diff`, `add`, `echo git commit`, a commit message that mentions one)
+costs no more than reading the command: no git process starts. Excluded repos get no check; a
+`.harness-skip` of yours or `harness.off` keeps only the blocks. An error of its own lets a
+plain `git commit` run, since the git hook still sees it, and holds back a command that may
+commit without it; errors are logged to `~/.ai-rules/logs/pre-commit-review.log`.
 
 **`commit-msg`** removes, in any letter case: a `Co-authored-by`, `Co-developed-by`,
 `Assisted-by`, `Generated-by`, `Signed-off-by` or `Reviewed-by` trailer that carries an
@@ -446,7 +473,7 @@ These are guardrails. Each one fails open when the tool it needs is missing, rat
 |---|---|
 | Scanner | the file has a binary extension (`.png`, `.pdf`, `.zip` and the like); the content is past the first 2 MB; more than a tenth of a file with no text extension is NUL or undecodable bytes; the hidden text uses a lookalike or trick it does not know, or is spread out under its thresholds: fewer than 16 variation selectors or Hangul fillers in a file, each in a place where one can belong, fewer than 8 private-use characters (in code, where icon-font glyphs are common, the file-wide count is a warning and only a run of them blocks), one presentation selector per emoji, or joiners and direction marks at a density real Persian, Arabic or Hebrew text could have. It checks characters and a few fixed phrases (read in the first 2,000 characters of each line) and does not judge what visible text says |
 | Write guard | the scanner or `python3` is missing; the hook input is not readable JSON or the content is not text. A scanner or a guard that fails part way is a block ("not-checked"), not a pass. An edit is scanned twice, side by side (the file before and after the edit). A file of 100000 characters or more is scanned whole without the 200-finding cap when the scanner takes `--no-cap`; otherwise, only when the new file is over the cap, once more from the first changed line. Each scan has the time left of the guard's 12 seconds. Placing the edit in the file (or building a new file from a multi-edit) runs in a child process the guard can stop, until 5 seconds before the 12 run out; an edit that cannot be placed in time, or a child that cannot be started, is a block ("not-checked"). An edit that does not match the file, or a multi-edit that Claude Code refuses, is judged on its new text alone. The guard as a whole stops 12 seconds after its bash started, inside the hook's 15-second limit; a scan or a guard that has not finished in time is a block ("not-checked"), not a pass. It shows blocks only, never warnings |
-| pre-commit | `python3` is missing or the staged files cannot be copied for scanning (it says so; `AI_HYGIENE_STRICT=1` blocks instead); the commit is a merge, cherry-pick, revert or rebase (it carries commits already made; a patch applied with `git am` is scanned); changes staged at an interactive-rebase "edit" stop are committed by `git rebase --continue` (only `git commit` or `git commit --amend` at the stop is scanned). A staged file whose name cannot be created on this disk (a name that is not valid UTF-8 on APFS, say) blocks the commit as "not-checked", since it cannot be copied out to scan; `AI_HYGIENE_SKIP=1` lets it through. A file the scanner has not finished within 60 seconds of its batch (files are scanned 200 at a time) blocks the commit as "not-checked" (bypass with `AI_HYGIENE_SKIP=1` if you know the file); the scan never runs open-ended; the scanner is missing, not executable or cannot start (it says so on stderr every time; `AI_HYGIENE_STRICT=1` blocks instead). A file that makes the scanner fail part way is reported as "not-checked" and blocks, so no content can switch the check off; `AI_HYGIENE_SKIP=1` or `--no-verify` is used. Warnings never block |
+| pre-commit | `python3` is missing or the staged files cannot be copied for scanning (it says so; `AI_HYGIENE_STRICT=1` blocks instead); content of a merge, cherry-pick, revert or rebase that is already in HEAD or in the commit being brought in (only new content in the result is checked for secrets, conflict markers and review findings, and the hygiene scan does not run; a patch applied with `git am` is scanned in full; a MERGE_HEAD, CHERRY_PICK_HEAD or REVERT_HEAD that names no commit makes it an ordinary commit); changes staged at an interactive-rebase "edit" stop are committed by `git rebase --continue` (only `git commit` or `git commit --amend` at the stop is scanned). A staged file whose name cannot be created on this disk (a name that is not valid UTF-8 on APFS, say) blocks the commit as "not-checked", since it cannot be copied out to scan; `AI_HYGIENE_SKIP=1` lets it through. A file the scanner has not finished within 60 seconds of its batch (files are scanned 200 at a time) blocks the commit as "not-checked" (bypass with `AI_HYGIENE_SKIP=1` if you know the file); the scan never runs open-ended; the scanner is missing, not executable or cannot start (it says so on stderr every time; `AI_HYGIENE_STRICT=1` blocks instead). A file that makes the scanner fail part way is reported as "not-checked" and blocks, so no content can switch the check off; `--no-verify` is used (`AI_HYGIENE_SKIP=1` skips only the hygiene scan). Warnings never block |
 | commit-msg | the attribution is worded in a way the patterns above do not cover; the commit is a merge, cherry-pick, revert or rebase, where git keeps the message as it was (unless a merge or cherry-pick conflict is finished with `git commit` or `git cherry-pick --continue`, which runs it) |
 
 **`post-write-audit.sh`** and the pre-commit dependency pass never block, and stop
@@ -472,7 +499,8 @@ sibling folders are checked. A path containing `..` gets no exemption.
 
 ## Limitations
 
-- **`--no-verify` bypasses it.** A guardrail, not a security control.
+- **`--no-verify` bypasses it.** A guardrail, not a security control. In Claude Code the
+  PreToolUse hook still runs the secret, conflict and review checks first.
 - **Server-side commits skip it.** Cloud agents never touch a local hook.
 - **PR bodies are not covered.** Commit messages only. CI backstop:
 

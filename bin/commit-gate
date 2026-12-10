@@ -2,30 +2,40 @@
 """commit-gate - the pre-commit checks that block on more than hygiene.
 
 Usage:
-    commit-gate [--root DIR] [--secrets-only] -- FILE [FILE ...]
+    commit-gate [--root DIR] [--secrets-only] [--deadline S] -- FILE [FILE ...]
                                                   scan files for secrets and merge conflict markers
                                                   (--secrets-only: secrets alone)
     commit-gate --review [--root DIR]             read the security review stamp for the staged changes
     commit-gate --self-test                       run built-in tests
 
 Blocking policy (what blocks a commit; everything else warns):
-  secrets          private keys, cloud and provider tokens, credentials in URLs, and env files
-                   that give a secret-named key a value. Never downgraded, never opted out of
-                   per file. The value is never printed, only its kind and place. Every byte of a
-                   file up to 20 MB is scanned, binary or not; a bigger file gets a warning.
-  conflict         unresolved merge conflict markers (<<<<<<<, =======, >>>>>>> in order).
-                   A file with  hygiene:ignore-file  in its first 30 lines is not checked.
-  security-review  a stamp at .harness/reviews/<fingerprint>.json that lists open findings of
-                   high or critical severity. The fingerprint is the sha256 of
-                   `git diff --cached --binary --no-color --no-ext-diff --no-textconv`. Without a
-                   valid stamp for exactly these changes, the newest stamp's open high or critical
-                   findings still block while their files are staged. With no stamp at all the
-                   commit goes on and one line says the review was not run.
+  secrets          private keys (a BEGIN line followed by key data, plain or base64-encoded as in
+                   a Kubernetes Secret, and PuTTY .ppk keys), cloud and provider tokens, AWS
+                   secret access keys, credentials in URLs (an empty user name too), passwords in
+                   .netrc, and env files (.env, .env.*.*, *.env, .envrc) that give a secret-named
+                   key a value. Never downgraded, never opted out of per file. UTF-16 and UTF-32
+                   files are decoded first. The value is never printed, only its kind and place.
+                   Every byte of a file up to 20 MB is scanned, binary or not; a bigger file gets
+                   a warning. One narrow escape for documentation samples: a line holding
+                   hygiene:allow-secret  is not checked for URL credentials, env values or
+                   .netrc passwords. It never covers a private key or a provider token.
+  conflict         unresolved merge conflict markers (<<<<<<<, =======, >>>>>>> in order, seven
+                   or more of each, so a conflict-marker-size attribute changes nothing; LF, CRLF
+                   and CR line ends alike). A file with  hygiene:ignore-file  in its first 30
+                   lines is not checked.
+  security-review  open high or critical findings in the review stamps under .harness/reviews/,
+                   kept in the review ledger in the git folder until a newer review clears them
+                   or the owner accepts them (`harness review --accept ID`). See engine/review.py.
+                   With no stamp at all the commit goes on and one line says the review was not run.
+
+--deadline S (with files): a file not finished within S seconds of the start is reported as
+not checked, which blocks.
 
 .harness/config.json at DIR (the repository's top folder by default) may set
 {"commit_gate": {"conflict": "warn", "security_review": "warn"}}. A "secrets" entry is
-ignored. Someone else's repository does not get to switch your checks off: a config.json that
-git tracks in a repository not on your trust list is ignored, "security_review": "warn" counts
+ignored. Someone else's repository does not get to switch your checks off: in a repository not
+on your trust list the config is ignored when git tracks anything under .harness (under any
+spelling of the name the file system treats as the same), "security_review": "warn" counts
 only in a repository you trust, and a .harness that is a symlink or a submodule (gitlink) is
 not read at all.
 
@@ -39,12 +49,14 @@ import sys
 # repository with a file named like a standard module.
 if not sys.flags.isolated and __name__ == "__main__":
     os.execv(sys.executable, [sys.executable, "-I", os.path.abspath(__file__)] + sys.argv[1:])
+import base64
 import bisect
 import hashlib
 import json
 import re
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 MAX_BYTES = 20_000_000
@@ -55,9 +67,25 @@ MAX_BYTES = 20_000_000
 WINDOW = 20_000
 OVERLAP = 2_000
 MARKER = "hygiene:ignore-file"
+# A line break as it appears in a file, or written as \n inside a string literal.
+_NL = r"(?:\r\n|\r|\n|\\r\\n|\\n)"
+# A private key is the BEGIN line followed by key data on a later line, so a document that only
+# names the header line is not a key. Key data: 16 or more base64 characters, or a short run
+# that ends its line (a truncated sample still counts).
+PRIVATE_KEY = re.compile(
+    r"-----BEGIN (?:RSA |DSA |EC |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----[^\r\n\\]{0,200}?"
+    r"(?:[ \t\"',+]*" + _NL + r")+"
+    r"(?:[ \t\"']*(?:Proc-Type|DEK-Info|Version|Comment|Hash|Charset):[^\r\n\\]*" + _NL
+    + r"(?:[ \t\"',+]*" + _NL + r")*)*"
+    r"[ \t\"']*(?:[A-Za-z0-9+/=]{16,}|[A-Za-z0-9+/=]{4,15}(?=[ \t]*(?:\r|\n|\\[rn]|[\"']|$)))")
+# "-----BEGIN" in base64, as a Kubernetes Secret or a CI variable holds a key.
+BASE64_PEM = re.compile(r"LS0tLS1CRUdJTi[A-Za-z0-9+/]{16,}={0,2}")
+PUTTY_KEY = re.compile(r"PuTTY-User-Key-File-\d+:[^\n]*\n(?:[^\n]*\n){0,40}?Private-Lines:[ \t]*\d+[ \t]*\r?\n"
+                       r"[ \t]*[A-Za-z0-9+/=]{4,}")
 SECRETS = (
-    ("private key", re.compile(r"-----BEGIN (?:RSA |DSA |EC |OPENSSH |ENCRYPTED |PGP )?PRIVATE KEY(?: BLOCK)?-----")),
     ("AWS access key", re.compile(r"\b(?:AKIA|ASIA|ABIA|ACCA)[0-9A-Z]{16}\b")),
+    ("AWS secret access key", re.compile(r"(?i)\baws_secret_access_key[\"']?[ \t]*[=:][ \t]*[\"']?"
+                                         r"[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+])")),
     ("GitHub token", re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{36,255}|github_pat_[A-Za-z0-9_]{60,255})\b")),
     ("GitLab token", re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}")),
     ("Slack token", re.compile(r"\bxox[abposr]-[A-Za-z0-9-]{10,}")),
@@ -65,22 +93,42 @@ SECRETS = (
     ("Stripe live key", re.compile(r"\b(?:sk|rk)_live_[A-Za-z0-9]{20,}")),
     ("Google API key", re.compile(r"\bAIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])")),
     ("Anthropic API key", re.compile(r"\bsk-ant-[a-z]+\d{2}-[A-Za-z0-9_-]{80,}")),
-    ("OpenAI API key", re.compile(r"\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{8,}T3BlbkFJ[A-Za-z0-9_-]{8,}")),
     ("npm token", re.compile(r"\bnpm_[A-Za-z0-9]{36}\b")),
     ("PyPI token", re.compile(r"\bpypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{50,}")),
 )
+# Tried only on windows that hold its fixed part: on a long run like "sk-sk-sk-..." the open
+# repeat in front of it would otherwise be retried from every start, for seconds per megabyte.
+OPENAI = ("T3BlbkFJ", re.compile(r"\bsk-(?:proj-|svcacct-|admin-)?[A-Za-z0-9_-]{8,}T3BlbkFJ[A-Za-z0-9_-]{8,}"))
 # Text that marks a sample rather than a live credential.
 SAMPLE = re.compile(r"(?i)example|x{6,}|0{10,}|your[_-]|dummy|redacted|placeholder")
-URL_CREDS = re.compile(r"\b[a-z][a-z0-9+.-]{1,20}://([^\s:/@'\"`<>]+):([^\s/@'\"`<>]+)@([^\s/'\"`<>?#]+)")
+# A line holding this is a documented sample: URL credentials, env values and .netrc passwords on
+# it are not reported. Private keys and provider tokens are reported whatever the line says.
+ALLOW = "hygiene:allow-secret"
+URL_CREDS = re.compile(r"\b[a-z][a-z0-9+.-]{1,20}://([^\s:/@'\"`<>]*):([^\s/@'\"`<>]+)@([^\s/'\"`<>?#]+)")
 PLACEHOLDER_PASSWORDS = {"password", "passwd", "pass", "pwd", "secret", "changeme", "user", "username", "test",
-                         "example", "dummy", "fake", "redacted", "token", "xxx", "admin"}
+                         "example", "dummy", "fake", "redacted", "token", "xxx", "admin", "tiger"}
 LOCAL_HOSTS = re.compile(r"(?i)^(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|[^:]*\.(?:example|test|local|invalid)"
                          r"|example\.(?:com|org|net))(?::\d+)?$")
-ENV_NAME = re.compile(r"(?:^|/)(?:\.env(?:\.[A-Za-z0-9_-]+)?|[A-Za-z0-9_.-]+\.env)$")
+ENV_NAME = re.compile(r"(?:^|/)(?:\.env(?:\.[A-Za-z0-9_-]+)*|\.envrc|[A-Za-z0-9_.-]+\.env)$")
 ENV_SAMPLE = re.compile(r"(?i)\.(?:example|sample|template|dist|defaults?|schema|tpl)$|\.env\.(?:example|sample|template|dist)")
 ENV_LINE = re.compile(r"^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*(.*?)\s*$")
 SECRET_KEY = re.compile(r"(?i)(?:secret|token|passw|pwd|private|credential|api_?key|access_?key|auth|dsn|database_url|"
                         r"signing|client_secret|webhook)")
+NETRC_NAME = re.compile(r"(?:^|/)[._]netrc$")
+NETRC_PASSWORD = re.compile(r"\bpassword[ \t]+(\S+)")
+CONFLICT_START = re.compile(r"<{7,}(?: |$)")
+CONFLICT_MIDDLE = re.compile(r"={7,}$")
+CONFLICT_END = re.compile(r">{7,}(?: |$)")
+LINE_ENDS = re.compile(r"\r\n|\r|\n")
+
+
+class Deadline(Exception):
+    """The run's deadline passed before this file was scanned to the end."""
+
+
+def _tick(deadline):
+    if deadline is not None and time.monotonic() > deadline:
+        raise Deadline()
 
 
 def _placeholder(value):
@@ -89,52 +137,96 @@ def _placeholder(value):
             or len(set(v)) <= 2 or v.lower().startswith(("change", "todo", "replace")))
 
 
-def _secret_hits(text):
+def _line_at(text, offset):
+    start = text.rfind("\n", 0, offset) + 1
+    end = text.find("\n", offset)
+    return text[start:end if end >= 0 else len(text)]
+
+
+def _base64_key(run):
+    """True when a base64 run decodes to a private key."""
+    run = run[:4000]
+    run = run[:len(run) - len(run) % 4]
+    try:
+        decoded = base64.b64decode(run).decode("utf-8", "replace")
+    except ValueError:
+        return False
+    return bool(PRIVATE_KEY.search(decoded))
+
+
+def _secret_hits(text, deadline=None):
     """[(offset, kind)] for the secrets in text, each found once."""
     seen, out = set(), []
+
+    def add(offset, kind):
+        if (offset, kind) not in seen:
+            seen.add((offset, kind))
+            out.append((offset, kind))
+
     step = WINDOW - OVERLAP
     for start in range(0, max(len(text), 1), step):
+        _tick(deadline)
         window = text[start:start + WINDOW]
-        for kind, pattern in SECRETS:
+        patterns = list(SECRETS) + ([("OpenAI API key", OPENAI[1])] if OPENAI[0] in window else [])
+        for kind, pattern in patterns:
             for m in pattern.finditer(window):
-                if not SAMPLE.search(m.group(0)) and (start + m.start(), kind) not in seen:
-                    seen.add((start + m.start(), kind))
-                    out.append((start + m.start(), kind))
+                if not SAMPLE.search(m.group(0)):
+                    add(start + m.start(), kind)
+        if "PRIVATE KEY" in window:
+            for m in PRIVATE_KEY.finditer(window):
+                add(start + m.start(), "private key")
+        if "LS0tLS1CRUdJTi" in window:
+            for m in BASE64_PEM.finditer(window):
+                if _base64_key(m.group(0)):
+                    add(start + m.start(), "private key (base64)")
+        if "PuTTY-User-Key-File-" in window:
+            for m in PUTTY_KEY.finditer(window):
+                add(start + m.start(), "PuTTY private key")
         for m in URL_CREDS.finditer(window):
-            if not _placeholder(m.group(2)) and not LOCAL_HOSTS.match(m.group(3)):
-                key = (start + m.start(), "credentials in a URL")
-                if key not in seen:
-                    seen.add(key)
-                    out.append(key)
+            if (not _placeholder(m.group(2)) and not LOCAL_HOSTS.match(m.group(3))
+                    and ALLOW not in _line_at(text, start + m.start())):
+                add(start + m.start(), "credentials in a URL")
         if start + WINDOW >= len(text):
             break
     return sorted(out)
 
 
-def scan_text(name, text, ignore_marker, secrets_only=False):
+def scan_text(name, text, ignore_marker, secrets_only=False, deadline=None):
     """[(level, line, col, rule, message)] for one file's text."""
     out = []
     lines = text.split("\n")
     starts = [0]
     for line in lines[:-1]:
         starts.append(starts[-1] + len(line) + 1)
-    for offset, kind in _secret_hits(text):
+    for offset, kind in _secret_hits(text, deadline):
         n = bisect.bisect_right(starts, offset)
         out.append(("HARD", n, offset - starts[n - 1] + 1, "secret", "%s; the value is not shown" % kind))
     if ENV_NAME.search(name) and not ENV_SAMPLE.search(name):
         for n, line in enumerate(lines, 1):
+            if n % 20000 == 0:
+                _tick(deadline)
             m = ENV_LINE.match(line[:WINDOW])
-            if m and not line.lstrip().startswith("#") and SECRET_KEY.search(m.group(1)) and not _placeholder(m.group(2)):
+            if (m and not line.lstrip().startswith("#") and SECRET_KEY.search(m.group(1))
+                    and not _placeholder(m.group(2)) and ALLOW not in line):
                 out.append(("HARD", n, 1, "secret", "env file gives %s a value; the value is not shown" % m.group(1)))
+    if NETRC_NAME.search(name):
+        for n, line in enumerate(lines, 1):
+            for m in NETRC_PASSWORD.finditer(line[:WINDOW]):
+                if not _placeholder(m.group(1)) and ALLOW not in line:
+                    out.append(("HARD", n, m.start() + 1, "secret", ".netrc password; the value is not shown"))
     if not ignore_marker and not secrets_only:
+        # Split on every line end here: a file with CR or CRLF line ends hides its markers from
+        # a split on LF alone.
         start = None
         middle = False
-        for n, line in enumerate(lines, 1):
-            if re.match(r"<{7}(?: |$)", line):
+        for n, line in enumerate(LINE_ENDS.split(text), 1):
+            if n % 20000 == 0:
+                _tick(deadline)
+            if CONFLICT_START.match(line):
                 start, middle = n, False
-            elif start and re.match(r"={7}$", line.rstrip("\r")):
+            elif start and CONFLICT_MIDDLE.match(line):
                 middle = True
-            elif start and middle and re.match(r">{7}(?: |$)", line):
+            elif start and middle and CONFLICT_END.match(line):
                 out.append(("HARD", start, 1, "conflict", "unresolved merge conflict markers (lines %d-%d)" % (start, n)))
                 start, middle = None, False
     seen, unique = set(), []
@@ -145,26 +237,68 @@ def scan_text(name, text, ignore_marker, secrets_only=False):
     return unique
 
 
-def scan_file(path, secrets_only=False):
-    """scan_text for a file. Binary files are scanned too: a key pasted into one is still a key."""
+def _decodings(data):
+    """The file's bytes as text: UTF-8 (undecodable bytes replaced), plus UTF-32 or UTF-16 when it
+    starts with that byte order mark or reads as UTF-16 without one. A key saved as UTF-16 is
+    still a key."""
+    texts = [data.decode("utf-8", "replace")]
+    for mark, codec in ((b"\xff\xfe\x00\x00", "utf-32"), (b"\x00\x00\xfe\xff", "utf-32"),
+                        (b"\xff\xfe", "utf-16"), (b"\xfe\xff", "utf-16")):
+        if data.startswith(mark):
+            texts.append(data.decode(codec, "replace"))
+            return texts
+    sample = data[:4096]
+    if len(sample) >= 8 and sample.count(0) * 3 > len(sample):
+        odd, even = sample[1::2], sample[0::2]
+        if odd.count(0) * 10 > len(odd) * 9:
+            texts.append(data.decode("utf-16-le", "replace"))
+        elif even.count(0) * 10 > len(even) * 9:
+            texts.append(data.decode("utf-16-be", "replace"))
+    return texts
+
+
+def scan_bytes(name, data, secrets_only=False, deadline=None):
+    """scan_text for a file's bytes, at most MAX_BYTES of them. Binary content is scanned too: a key
+    pasted into one is still a key. Past the deadline, one not-checked line, which blocks."""
+    found = []
+    try:
+        for text in _decodings(data[:MAX_BYTES]):
+            head = "\n".join(text.split("\n", 30)[:30])
+            found.extend(scan_text(name, text, MARKER in head, secrets_only, deadline))
+    except Deadline:
+        return [("HARD", 1, 1, "not-checked", "did not finish scanning before the deadline, so it was not checked")]
+    if len(data) > MAX_BYTES:
+        found.append(("warn", 1, 1, "scan-limit", "only the first %d MB were scanned for secrets" % (MAX_BYTES // 1_000_000)))
+    seen, unique = set(), []
+    for item in found:
+        if item[:4] not in seen:
+            seen.add(item[:4])
+            unique.append(item)
+    return unique
+
+
+def scan_file(path, secrets_only=False, deadline=None):
+    """scan_bytes for a file on disk."""
     try:
         with open(path, "rb") as fh:
             data = fh.read(MAX_BYTES + 1)
     except OSError:
         return []
-    text = data[:MAX_BYTES].decode("utf-8", "replace")
-    head = "\n".join(text.split("\n", 30)[:30])
-    found = scan_text(path, text, MARKER in head, secrets_only)
-    if len(data) > MAX_BYTES:
-        found.append(("warn", 1, 1, "scan-limit", "only the first %d MB were scanned for secrets" % (MAX_BYTES // 1_000_000)))
-    return found
+    return scan_bytes(str(path), data, secrets_only, deadline)
 
 
 # --- configuration ---------------------------------------------------------------------
 
+# The settings engine/gitsafe.py overrides, so that reading a repository chosen by someone else
+# runs no program its .git/config names (fsmonitor, gpg, an external diff).
+HARDEN = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "diff.external=",
+          "-c", "log.showSignature=false", "-c", "gpg.program=/usr/bin/false", "-c", "core.sshCommand=/usr/bin/false",
+          "-c", "protocol.allow=never", "-c", "core.pager=cat"]
+
+
 def _git(root, *args, binary=False):
     try:
-        r = subprocess.run(["git", "-C", str(root)] + list(args), capture_output=True, timeout=30,
+        r = subprocess.run(["git"] + HARDEN + ["-C", str(root)] + list(args), capture_output=True, timeout=30,
                            stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -208,6 +342,20 @@ def _read_config(root):
         return None
 
 
+def _tracked_harness(root):
+    """True when git tracks anything under .harness, under any spelling a case- or
+    Unicode-folding file system reads as the same folder (.HARNESS/Config.json is read as
+    .harness/config.json on macOS), or git cannot say."""
+    generate = _engine("generate")
+    if generate is not None:
+        try:
+            return bool(generate._tracked_any(Path(root), ".harness"))
+        except Exception:
+            pass
+    listed = _git(root, "ls-files", "-z", "--", ":(icase).harness")
+    return listed is None or bool(listed.strip("\0"))
+
+
 def load_config(root):
     """{rule: "block" | "warn"} for the rules a project may downgrade."""
     levels = {"conflict": "block", "security_review": "block"}
@@ -222,8 +370,7 @@ def load_config(root):
     if not isinstance(gate, dict):
         return levels
     trusted = _trusted(root)
-    tracked = _git(root, "ls-files", "--", ".harness/config.json")
-    if tracked and tracked.strip() and not trusted:
+    if not trusted and _tracked_harness(root):
         return levels
     for rule in levels:
         if gate.get(rule) in ("block", "warn") and (rule != "security_review" or trusted):
@@ -256,14 +403,16 @@ def review(root, levels, use_shared=True):
     engine/review.py, it is the reader instead (stamp_lines, or stamp_verdict in an older
     engine), so the gate and the review agents can never disagree on what a stamp says. Only the
     lines that explain a block are HARD; lower-severity findings and QC notes stay warnings."""
-    if not (Path(root) / ".harness").is_dir():
-        return []                         # no engine setup here, so no review tooling either
     shared = _engine("review") if use_shared else None
     if shared is not None and hasattr(shared, "stamp_lines"):
         try:
             block, lines = shared.stamp_lines(Path(root))
         except Exception:
             block, lines = False, [(False, "review stamp could not be read, so the security review counts as not run")]
+        if not os.path.lexists(os.path.join(str(root), ".harness")):
+            # No engine setup here: no "review not run" notes, but findings already on record
+            # (the review ledger in the git folder) still hold, whatever became of .harness.
+            lines = [(b, m) for b, m in lines or [] if b]
         hard = _level("security_review", levels)
         return [(hard if block and blocks else "warn", ".harness/reviews", 0, "security-review", _plain(m))
                 for blocks, m in lines or []]
@@ -274,6 +423,8 @@ def review(root, levels, use_shared=True):
             block, messages = False, ["review stamp could not be read, so the security review counts as not run"]
         level = _level("security_review", levels) if block else "warn"
         return [(level, ".harness/reviews", 0, "security-review", _plain(m)) for m in messages or []]
+    if not (Path(root) / ".harness").is_dir():
+        return []                         # no engine setup here, so no review tooling either
     fp = fingerprint(root)
     if fp is None:
         return []
@@ -343,14 +494,34 @@ def self_test():
     check("conflict markers opt out with the marker", rules("a.py", conflict, marker=True) == [])
     check("a heading underline alone does not", rules("a.rst", "Title\n" + "=" * 7 + "\n") == [])
     check("no secret value is printed", all("s3cr3t" not in r[4] for r in scan_text("a", url, False)))
+    check("a document naming only the key header does not", rules("a.md", "-----BEGIN " + "RSA PRIVATE KEY-----\n...\n") == [])
+    b64 = base64.b64encode(key.encode()).decode()
+    check("a base64 private key blocks", rules("s.yaml", "tls.key: " + b64 + "\n") == ["secret"])
+    cert = base64.b64encode(("-----BEGIN " + "CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIU\n").encode()).decode()
+    check("a base64 certificate does not", rules("s.yaml", "tls.crt: " + cert + "\n") == [])
+    check("an empty user name in a URL blocks", rules("a.yml", "redis://:" + "p4ssw0rdQ@cache.prod:6379\n") == ["secret"])
+    check("the allow marker covers a URL sample", rules("a.md", url + "  hygiene:allow-secret\n") == [])
+    check("the allow marker never covers a key", rules("id", key.replace("\n", " hygiene:allow-secret\n", 1)) == ["secret"])
+    check("env files with two suffixes and .envrc", rules(".env.production.local", env) == ["secret"]
+          and rules(".envrc", "export API_KEY=" + "q8Fj2kLm9Zx\n") == ["secret"])
+    check("a UTF-16 file is decoded", rules("a.ps1", ("k='" + "AKIA" + "Q3EGRIZ7XQJ4LMNB'\n").encode("utf-16").decode("latin-1"))
+          == [] and [r[3] for r in scan_bytes("a.ps1", ("k='" + "AKIA" + "Q3EGRIZ7XQJ4LMNB'\n").encode("utf-16"))] == ["secret"])
+    wide = "<" * 9 + " Updated upstream\na\n" + "=" * 9 + "\nb\n" + ">" * 9 + " Stashed\n"
+    check("longer markers (conflict-marker-size) block", rules("a.py", wide) == ["conflict"])
+    check("unlabelled CR-only markers block", rules("a.py", conflict.replace(" HEAD", "").replace("\n", "\r")) == ["conflict"])
+    started = time.monotonic()
+    rules("a.txt", "sk-" * 300000)
+    check("a long run of sk- scans quickly", time.monotonic() - started < 5)
+    check("the deadline reports a file as not checked",
+          [r[3] for r in scan_bytes("a.txt", b"x" * 100000, deadline=time.monotonic() - 1)] == ["not-checked"])
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
+        subprocess.run(["git", "init", "-q", str(root)], capture_output=True)
         (root / ".harness").mkdir()
         (root / ".harness" / "config.json").write_text(json.dumps({"commit_gate": {"conflict": "warn", "secrets": "warn"}}))
         levels = load_config(root)
         check("config downgrades conflict markers", _level("conflict", levels) == "warn")
         check("config cannot downgrade secrets", _level("secret", levels) == "HARD")
-        subprocess.run(["git", "init", "-q", str(root)], capture_output=True)
         (root / "f.txt").write_text("x\n")
         subprocess.run(["git", "-C", str(root), "add", "f.txt"], capture_output=True)
         check("no stamp warns and does not block", [r[0] for r in review(root, levels, use_shared=False)] == ["warn"])
@@ -376,12 +547,23 @@ def main(argv):
     if argv[:1] in (["-h"], ["--help"]):
         print(__doc__.strip())
         return 0
-    root, review_mode, secrets_only, files = None, False, False, []
+    root, review_mode, secrets_only, files, deadline = None, False, False, [], None
     i = 0
     while i < len(argv):
         a = argv[i]
         if a == "--root" and i + 1 < len(argv):
             root = argv[i + 1]
+            i += 2
+            continue
+        if a == "--deadline" and i + 1 < len(argv):
+            try:
+                seconds = float(argv[i + 1])
+            except ValueError:
+                seconds = 0
+            if not 0 < seconds <= 86400:
+                print("commit-gate: --deadline takes a number of seconds above 0 and at most 86400", file=sys.stderr)
+                return 2
+            deadline = time.monotonic() + seconds
             i += 2
             continue
         if a == "--review":
@@ -405,7 +587,7 @@ def main(argv):
     if review_mode:
         found = [(level, path, line, 1, rule, message) for level, path, line, rule, message in review(root, levels)]
     for path in files:
-        for level, line, col, rule, message in scan_file(path, secrets_only):
+        for level, line, col, rule, message in scan_file(path, secrets_only, deadline):
             found.append((level if level == "warn" else _level(rule, levels), path, line, col, rule, message))
     for level, path, line, col, rule, message in found:
         where = "%s:%d:%d" % (path, line, col) if line else path

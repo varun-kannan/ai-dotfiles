@@ -159,6 +159,10 @@ class Stamps(GateCase):
         ]
         for findings, blocked in cases:
             with self.subTest(findings=[(f["severity"], f["status"]) for f in findings]):
+                # Each case is a review of its own: the ledger keeps what an earlier case left open.
+                ledger = review.ledger_path(self.repo)
+                if ledger.exists():
+                    ledger.unlink()
                 self.write_stamp(stamp_for(self.fp(), findings))
                 block, messages = review.stamp_verdict(self.repo)
                 self.assertEqual(block, blocked)
@@ -212,6 +216,8 @@ class GitHookLine(GateCase):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("pre-commit: 1 open critical or high security finding", r.stderr)
         self.write_stamp(stamp_for(self.fp(), [finding("high", "accepted")]))
+        self.assertNotEqual(self.commit().returncode, 0, "the ledger keeps it open whatever the stamp says now")
+        self.assertEqual(len(review.accept(self.repo, ["S1"])), 1)
         self.assertEqual(self.commit().returncode, 0)
 
     def test_missing_stamp_warns_and_commits(self):
@@ -664,6 +670,9 @@ class NewestStamp(GateCase):
         later = stamp_for(self.fp())
         later["created"] = "2026-02-01T09:00:00Z"
         self.write_stamp(later)
+        # The engine learns which files a review covered when it sees the stamp for the staged
+        # changes (harness review --status, either hook).
+        self.assertFalse(review.stamp_verdict(self.repo)[0])
         self.restage("print(23)\n")
         self.assertFalse(review.stamp_verdict(self.repo)[0])
 
@@ -770,16 +779,16 @@ class Hardening(GateCase):
     def test_no_verify_is_held_while_findings_are_open(self):
         self.write_stamp(stamp_for(self.fp(), [finding("high", fid="S5")]))
         (self.repo / "extra.py").write_text("x = 1\n", encoding="utf-8")
-        fp = review.commit_fingerprint(self.repo, self.repo, adds=[(str(self.repo), ["extra.py"])])
-        self.write_stamp(stamp_for(fp), fp)
-        self.assertEqual(self.run_hook("git add extra.py && git commit -m x").returncode, 0,
-                         "a clean review of exactly what is committed")
         for command in ("git add extra.py && git commit --no-verify -m x", "git add extra.py && git commit -n -m x",
                         "git add extra.py && git commit -nm x"):
             with self.subTest(command=command):
                 r = self.run_hook(command)
                 self.assertEqual(r.returncode, 2)
                 self.assertIn("S5", r.stderr)
+        fp = review.commit_fingerprint(self.repo, self.repo, adds=[(str(self.repo), ["extra.py"])])
+        self.write_stamp(stamp_for(fp), fp)
+        self.assertEqual(self.run_hook("git add extra.py && git commit -m x").returncode, 0,
+                         "a clean review of exactly what is committed")
 
     def test_restaging_in_a_separate_call_still_holds_the_commit(self):
         self.write_stamp(stamp_for(self.fp(), [finding("high", fid="S6")]))
@@ -811,4 +820,8 @@ class Hardening(GateCase):
         self.assertTrue(review.stamp_verdict(self.repo)[0])
         self.assertEqual(self.run_hook("git commit -m x").returncode, 2)
         generate.trust(self.repo)
-        self.assertEqual(review.stamp_verdict(self.repo), (False, []), "in a repo you trust it is your own")
+        block, messages = review.stamp_verdict(self.repo)
+        self.assertTrue(block, "in a repo you trust it is your own, but it does not lift a finding on record")
+        self.assertTrue(all("not run" not in m for m in messages), "and the gate says nothing else")
+        review.accept(self.repo, everything=True)
+        self.assertEqual(review.stamp_verdict(self.repo), (False, []))
