@@ -41,7 +41,8 @@ class TypedAmPartners(Sandbox):
         hooks = repo / ".git" / "hooks"
         self.put_hook(hooks, "pre-applypatch", "pre-applypatch")
         self.put_hook(hooks, "pre-commit", "pre-commit")
-        result = self.am(repo, patch, AI_RULES_HOME=str(ROOT), AI_HYGIENE_STRICT="1")
+        self.link_shared()
+        result = self.am(repo, patch, AI_RULES_HOME=str(self.shared), AI_HYGIENE_STRICT="1")
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("ZERO WIDTH SPACE", result.stderr)
 

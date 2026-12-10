@@ -111,7 +111,12 @@ open only warns. In Claude Code, a separate hook runs the same checks, secrets a
 markers included, before any Bash command that may write a commit: `git commit` in any form
 (`--no-verify` and `-c core.hooksPath=` included), merges, cherry-picks, stash, `commit-tree`,
 `update-ref`, rebase, and anything it cannot read, such as `eval`, `sh -c "$x"` or a pipe into a
-shell. It holds the command only when a check would block. `harness review` runs only in a
+shell. It holds the command only when a check would block. Behind it, the git
+`reference-transaction` hook checks every branch update for secrets, conflict markers and
+open ledger findings, `--no-verify` included, and `pre-push` checks again before commits leave
+the machine; only `AI_GATE_BYPASS=1`, typed by you for one command, skips them. A program that
+runs as you can still turn local hooks off or write inside `.git`, so CI remains the backstop.
+`harness review` runs only in a
 repository you trust, without the repository's Claude Code settings, MCP servers or agents.
 
 `harness context QUERY|AREA|--full|--build|--eval` finds the `.harness/` sections a

@@ -1,12 +1,16 @@
 """QC round 1, commit policy (A2-1 to A2-13): the git pre-commit hook, bin/commit-gate, the review
 ledger and the Claude Code hook against repositories and commands chosen by someone else."""
 import base64
+import fcntl
 import json
 import os
+import pty
+import select
 import shutil
 import statistics
 import subprocess
 import sys
+import termios
 import time
 
 from helpers import ME, ROOT, commit_all, git, git_env, git_init, make
@@ -24,6 +28,51 @@ PEM = ("-----BEGIN " + "RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAq8Fj2kLm9Zxw9Fj2kL
 CONFLICT = "<" * 7 + " HEAD\na\n" + "=" * 7 + "\nb\n" + ">" * 7 + " other\n"
 ZWSP = chr(0x200B)
 CURLY = chr(0x201C) + "hi" + chr(0x201D)
+
+
+def owner_terminal_run(argv, answer, timeout=120):
+    """(exit code, output) of argv run on a new pseudo-terminal that is its controlling terminal,
+    the way the owner runs it, with answer typed into it and no Claude Code session variables."""
+    env = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE")}
+    master, slave = pty.openpty()
+    pid = os.fork()
+    if pid == 0:
+        try:
+            os.close(master)
+            os.setsid()
+            fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+            for target in (0, 1, 2):
+                os.dup2(slave, target)
+            if slave > 2:
+                os.close(slave)
+            os.execve(argv[0], argv, env)
+        finally:
+            os._exit(127)
+    os.close(slave)
+    fd = master
+    os.write(fd, answer)
+    out, end, status = b"", time.monotonic() + timeout, None
+    try:
+        while time.monotonic() < end:
+            ready, _, _ = select.select([fd], [], [], 0.5)
+            if not ready:
+                done, code = os.waitpid(pid, os.WNOHANG)
+                if done:
+                    status = code
+                    break
+                continue
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:                   # the terminal closes when the program ends
+                break
+            if not chunk:
+                break
+            out += chunk
+    finally:
+        os.close(fd)
+    if status is None:
+        _, status = os.waitpid(pid, 0)
+    return (os.WEXITSTATUS(status) if os.WIFEXITED(status) else -1), out
 
 
 class Base(GateCase):
@@ -289,16 +338,11 @@ class Ledger(Base):
         self.assertEqual(r.returncode, 2, r.stdout)
         self.assertIn("terminal", r.stdout)
         self.assertNotEqual(self.commit().returncode, 0)
-        master, slave = os.openpty()
-        try:
-            proc = subprocess.Popen([sys.executable, str(HARNESS), "review", "--accept", "S1", str(self.repo)],
-                                    stdin=slave, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=dict(os.environ))
-            os.write(master, b"yes\n")
-            out, err = proc.communicate(timeout=120)
-        finally:
-            os.close(slave)
-            os.close(master)
-        self.assertEqual(proc.returncode, 0, out + err)
+        # Round 2 (A4-8): the owner's terminal is the controlling terminal of the process, outside any
+        # Claude Code session, and the answer is read from it.
+        code, out = owner_terminal_run([sys.executable, str(HARNESS), "review", "--accept", "S1", str(self.repo)],
+                                       b"yes\n")
+        self.assertEqual(code, 0, out)
         self.assertIn(b"accepted 1 finding", out)
         self.assertEqual(self.commit().returncode, 0)
 
@@ -509,9 +553,14 @@ class Scanner(Base):
 
     def test_narrow_escapes_for_samples_and_unchanged_content(self):
         self.assertEqual(self.rules("doc.md", "Keys start with -----BEGIN " + "RSA PRIVATE KEY----- on a line.\n"), [])
-        self.assertEqual(self.rules("guide.md", "postgresql://scott:tiger@db.internal/app\n"), [])
-        self.assertEqual(self.rules("cfg.md", "url: postgres://app:s3cr3tPw9@db.prod.internal/app  "
+        # Round 2 (A4-17, A4-18): a placeholder password counts as a sample only on a local, example or
+        # one-word host, and hygiene:allow-secret covers sample values only.
+        self.assertEqual(self.rules("guide.md", "postgresql://scott:tiger@localhost/app\n"), [])
+        self.assertEqual(self.rules("guide2.md", "postgresql://scott:tiger@db.internal/app\n"), ["secret"])
+        self.assertEqual(self.rules("cfg.md", "url: postgres://app:password@db.prod.internal/app  "
                                               "<!-- hygiene:allow-secret -->\n"), [])
+        self.assertEqual(self.rules("cfg2.md", "url: postgres://app:s3cr3tPw9@db.prod.internal/app  "
+                                               "<!-- hygiene:allow-secret -->\n"), ["secret"])
         self.assertEqual(self.rules("id", PEM.replace("-----\n", "----- hygiene:allow-secret\n", 1)), ["secret"])
         self.assertEqual(self.rules("t.py", "T = '%s'  # hygiene:allow-secret\n" % GHT), ["secret"])
         make(self.repo, {"fixture.pem": PEM})

@@ -30,6 +30,47 @@ SHARED="${AI_RULES_HOME:-$HOME/.ai-rules}"
 [ -f "$SHARED/engine/review.py" ] || exit 0
 command -v python3 >/dev/null 2>&1 || exit 0
 
+# A quick look first, without Python: a command that names no git, no program that can run one
+# (a shell, an interpreter, a task runner, a terminal faker), no variable, glob or escape, and
+# nothing the owner decides, cannot commit or touch the gate's files, and runs at once. The
+# paths and ids around the command in the hook input are left out of the look.
+input="$(cat)"
+text="$(printf '%s' "$input" | sed -E -e 's/"(transcript_path|cwd|session_id|hook_event_name|permission_mode|tool_use_id|description|tool_name)"[[:space:]]*:[[:space:]]*"([^"\\]|\\.)*"//g' \
+  -e 's/"(timeout|run_in_background|dangerouslyDisableSandbox)"[[:space:]]*:[[:space:]]*[^,}]*//g')"
+case "$text" in
+  *git*|*commit*|*harness*|*allow-secret*|*ai-rules*|*ai-dotfiles*|*ledger*|*review*|*AI_GATE*|*AI_HYGIENE*|*GIT_*|*CDPATH*|\
+  *'$'*|*'`'*|*'~'*|*'*'*|*'?'*|*'['*|*'\\'*|*'<<'*|*eval*|*source*|*exec*|*xargs*|*parallel*|*hash*|*alias*|\
+  *python*|*pypy*|*node*|*deno*|*bun*|*perl*|*ruby*|*php*|*osascript*|*tclsh*|*lua*|*Rscript*|*awk*|*expect*|\
+  *swift*|*pwsh*|*groovy*|*script*|*unbuffer*|*tmux*|*screen*|*socat*|*pty*|*bash*|*zsh*|*dash*|*ksh*|*fish*|\
+  *'"sh '*|*' sh '*|*' sh"'*|*';sh'*|*'|sh'*|*'&sh'*|*'(sh'*|*'. '*|*'.sh'*|*env*|*sudo*|*doas*|*watch*|*entr*|\
+  *find*|*'fd '*|*xcrun*|*rlwrap*|*time*|*nice*|*timeout*)
+    quick=0 ;;
+  *) quick=1 ;;
+esac
+if [ "$quick" = 1 ]; then
+  # A task runner runs steps from a file in the folder; one whose file names git gets the full look.
+  case "$text" in
+    *make*|*npm*|*npx*|*pnpm*|*yarn*|*just*|*rake*|*cargo*|*tox*|*nox*|*invoke*|*poe*|*mise*|*task*)
+      cwd=""
+      if [[ "$input" =~ \"cwd\"[[:space:]]*:[[:space:]]*\"([^\"]*)\" ]]; then cwd="${BASH_REMATCH[1]}"; fi
+      for f in Makefile makefile GNUmakefile package.json justfile Justfile .justfile Rakefile Cargo.toml tox.ini \
+               noxfile.py tasks.py pyproject.toml .mise.toml Taskfile.yml Taskfile.yaml; do
+        if [ -n "$cwd" ] && [ -f "$cwd/$f" ] && grep -q git "$cwd/$f" 2>/dev/null; then quick=0; break; fi
+      done
+      [ -n "$cwd" ] || quick=0
+      # A runner pointed at another folder or file (make -C dir, npm --prefix) reads a file not checked here.
+      case "$text" in *' -C'*|*' -f'*|*--prefix*|*--dir*|*--cwd*|*--file*|*/*) quick=0 ;; esac ;;
+  esac
+fi
+# A git command that only reads (status, log, diff...), alone and in plain words, needs no look
+# either: git's own commands cannot be aliased, and nothing here writes a commit.
+if [ "$quick" = 0 ] && [[ "$text" =~ \"command\"[[:space:]]*:[[:space:]]*\"([^\"\\]*)\" ]]; then
+  if [[ "${BASH_REMATCH[1]}" =~ ^git[[:space:]]+(status|log|diff|show|blame|ls-files|ls-tree|rev-parse|shortlog|describe|grep|reflog|whatchanged|count-objects|branch[[:space:]]+(-v|-vv|-a|-r|--list|--show-current)|remote[[:space:]]+-v|stash[[:space:]]+list)([[:space:]]+[A-Za-z0-9_./:=@^~%+,-]+)*[[:space:]]*$ ]]; then
+    quick=1
+  fi
+fi
+[ "$quick" = 1 ] && exit 0
+
 # Hooks start in the project folder, which may hold look-alike programs and modules: leave it,
 # and run Python isolated (-I) so nothing is imported from there. The hook input stays on stdin.
 HOOK_CWD="$PWD"
@@ -49,6 +90,8 @@ except Exception:
         pass
     sys.exit(0)
 sys.exit(review.hook(sys.stdin, os.environ.get("HOOK_CWD")))
-' "$SHARED"
+' "$SHARED" <<EOF
+$input
+EOF
 [ $? -eq 2 ] && exit 2
 exit 0

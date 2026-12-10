@@ -7,7 +7,7 @@ SRC="$(cd "$AGENT_DIR/../.." && pwd)"
 PYTHON="${PYTHON:-$(command -v python3)}"
 
 mkdir -p "$HOME/.claude/hooks"
-for f in pre-write-guard.sh post-write-audit.sh prompt-route.py session-start.py project-lifecycle.py pre-commit-review.sh; do
+for f in pre-write-guard.sh post-write-audit.sh prompt-route.py session-start.py project-lifecycle.py pre-commit-review.sh review-guard.sh; do
   install -m 0755 "$AGENT_DIR/hooks/$f" "$HOME/.claude/hooks/$f"
 done
 
@@ -103,7 +103,8 @@ if isinstance(cfg.get("permissions"), dict) and "allow" in cfg["permissions"] an
     leave('"permissions.allow" is not a list')
 if "hooks" in cfg and not isinstance(cfg["hooks"], dict):
     leave('"hooks" is not an object')
-for event in ("PreToolUse", "PostToolUse", "UserPromptSubmit", "SessionStart", "PreCompact", "Stop", "SubagentStart"):
+for event in ("PreToolUse", "PostToolUse", "UserPromptSubmit", "SessionStart", "PreCompact", "Stop", "SubagentStart",
+              "SessionEnd"):
     if isinstance(cfg.get("hooks"), dict) and event in cfg["hooks"] and not isinstance(cfg["hooks"][event], list):
         leave('"hooks.%s" is not a list' % event)
 
@@ -148,6 +149,12 @@ for event, matcher, script, timeout in [
     ("PreCompact", None,                       "project-lifecycle.py", 5),
     ("Stop", None,                             "project-lifecycle.py", 5),
     ("SubagentStart", None,                    "project-lifecycle.py", 5),
+    # The commit gate's own files and records (engine/review.py event_hook).
+    ("PreToolUse",  "Write|Edit|NotebookEdit", "review-guard.sh",     10),
+    ("PostToolUse", "Write|Edit",              "review-guard.sh",     20),
+    ("SessionStart", None,                     "review-guard.sh",     20),
+    ("Stop", None,                             "review-guard.sh",     20),
+    ("SessionEnd", None,                       "review-guard.sh",     10),
 ]:
     script_path = os.path.join(dest, "hooks", script)
     # Python hooks run with the absolute interpreter, so a python3 planted in a repo

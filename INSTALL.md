@@ -395,7 +395,9 @@ only moved is not judged again, unless the move changes how it is judged (a new
   extension, a name that makes it a manifest such as `requirements.txt`, or a move into
   `.github/workflows/`). It also prints the hidden-text warnings (bidirectional
 controls, lookalikes, hidden instructions) without blocking. `AI_HYGIENE_SKIP=1 git commit`
-skips this hygiene scan only; `--no-verify` skips the whole hook.
+skips this hygiene scan only. `--no-verify` skips this hook, and with it the hygiene scan,
+but not the commit policy: the `reference-transaction` hook below checks the commit as the
+branch moves.
 
 It also runs `bin/commit-gate` on the same staged copies, whatever turned the hygiene scan
 off (`AI_HYGIENE_SKIP=1`, a `.harness-skip` of yours, a merge in progress, a missing
@@ -446,14 +448,57 @@ on three kinds:
 
 A command is held back only when the gate would block it; otherwise it runs, with any notes
 (a missing or stale review suggests /precommit). Skipping the git hook (`--no-verify`, `-n`,
-`-c core.hooksPath=...`, `AI_HYGIENE_SKIP=1`) changes nothing here, and a secret is never
-printed. It also holds back what only the owner decides: `harness review --accept`, the
-review ledger file, `harness trust`, `harness-exclude` and `harness.off`. Everything else
+`AI_HYGIENE_SKIP=1`) changes nothing here, and a secret is never printed. A command that sets
+`core.hooksPath` or another setting that names a program (with `-c`, `--config-env`,
+`GIT_CONFIG_*` or `git config`), or names `AI_GATE_BYPASS`, is held while the gate would block.
+Wrappers (`time`, `xcrun`, `nice`, `timeout`, `stdbuf`, `rlwrap`), a glob or `hash -p` name as the
+program, a link to git under another name, `make`, `npm` and other task runners whose file names
+git, and text that names a commit or `--no-verify` in an argument of a program it does not model
+(`awk` `system()`, `vim -c '!...'`) get the full gate. A command that writes files or changes the
+index (a redirection, `sed -i`, `cp`, `mv`, `stash pop`, `restore --staged`, `apply --cached`,
+`checkout <rev> -- path`, `read-tree`) and then commits without the pre-commit hook is held with
+"run the edit first, then commit". A `cd` to a folder it cannot work out (a variable, `CDPATH`, a
+folder that is not there) before such a commit is held: the current repository is never used in
+its place. One run has at most 20 seconds; past that, a command that may skip the git hook is
+held. Commands with no git, shell, interpreter, task runner or owner-only word in them are let
+through by a check in the shell script itself, without starting Python. It also holds back what
+only the owner decides: `harness review --accept` and `--repair-ledger`, the review ledger and
+the gate's files in `.git`, anything written under `~/.ai-rules` (globs and redirections
+included), `harness` run through a variable or a glob, programs that fake a terminal (`script`,
+`expect`, `unbuffer`), `harness trust`, `harness-exclude` and `harness.off`. Everything else
 (`git status`, `log`, `diff`, `add`, `echo git commit`, a commit message that mentions one)
 costs no more than reading the command: no git process starts. Excluded repos get no check; a
 `.harness-skip` of yours or `harness.off` keeps only the blocks. An error of its own lets a
 plain `git commit` run, since the git hook still sees it, and holds back a command that may
 commit without it; errors are logged to `~/.ai-rules/logs/pre-commit-review.log`.
+
+**`review-guard.sh`** is the Claude Code hook for the gate's own files. Before a Write, Edit or
+NotebookEdit it holds back a change to the review ledger or the gate's other files in `.git`,
+to `~/.ai-rules/harness-exclude`, `trusted`, `harness.off` and anything under
+`~/.ai-rules/data`. After a Write or Edit under `.harness/reviews` it records the stamp in the
+ledger at once. At SessionStart it records what `harness-exclude` and `trusted` hold, and it
+reads the stamps again at Stop; SessionEnd forgets the session. While a session is live, a line
+added to either file since it started does not count for the commit gate (a `harness trust`
+typed by you in a terminal does), and a `.harness/config.json` changed since then is not read.
+These are guardrails: a program run as you can still write the files.
+
+**`reference-transaction`** runs whenever git is about to move a ref, whatever moves it: a
+commit with or without `--no-verify`, merge, cherry-pick, rebase, reset, `update-ref`, a pull.
+For updates of branches (and of HEAD when it is detached), it judges only content that no
+branch, remote-tracking ref or HEAD already holds: secrets, conflict markers (as short as the
+path's `conflict-marker-size` attribute allows) and open findings in the review ledger. A
+commit the pre-commit hook has just passed goes through at once, and so does an update that
+brings no new file content (a rebase without conflicts, a fast-forward), without starting
+Python. Fetch, clone, checkout, a new branch at an existing commit and a pull of upstream
+commits from a remote on the network are never judged; a fetch or pull from a folder on this
+machine is, since a commit made without hooks could come in that way. If the check cannot run,
+the update is blocked with "files were not checked". `AI_GATE_BYPASS=1 git ...` skips it for
+one command, with a warning.
+
+**`pre-push`** scans the commits a push sends that no remote-tracking ref holds yet, for
+secrets, conflict markers and open ledger findings. Commit ids it has scanned are kept in
+`.git/ai-dotfiles-pushed-scanned`, so the next push reads only new commits.
+`AI_GATE_BYPASS=1 git push` skips it, with a warning.
 
 **`commit-msg`** removes, in any letter case: a `Co-authored-by`, `Co-developed-by`,
 `Assisted-by`, `Generated-by`, `Signed-off-by` or `Reviewed-by` trailer that carries an
@@ -499,8 +544,15 @@ sibling folders are checked. A path containing `..` gets no exemption.
 
 ## Limitations
 
-- **`--no-verify` bypasses it.** A guardrail, not a security control. In Claude Code the
-  PreToolUse hook still runs the secret, conflict and review checks first.
+- **`--no-verify` skips the hygiene scan, not the policy.** The `reference-transaction` hook
+  still checks secrets, conflict markers and review findings as the branch moves, and
+  `pre-push` checks again before commits leave the machine. Only `AI_GATE_BYPASS=1`, typed by
+  the owner for one command, skips them, with a warning.
+- **A program can still turn local hooks off.** An agent that runs arbitrary code as you can
+  disable hooks with a hooks-path override hidden inside a program, or write files inside
+  `.git` directly. No local hook can stop that; pre-push (unless `git push --no-verify`) and CI
+  are the backstop. The Claude Code hooks are guardrails against mistakes and the obvious
+  shapes, not a sandbox.
 - **Server-side commits skip it.** Cloud agents never touch a local hook.
 - **PR bodies are not covered.** Commit messages only. CI backstop:
 

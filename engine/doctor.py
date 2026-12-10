@@ -18,15 +18,18 @@ SYNCED = (("bin", "bin"), ("engine", "engine"), ("rules", "rules"), ("config", "
           ("shell", "shell"), ("agents/definitions", "agents/definitions"))
 IGNORED = {".DS_Store", "__pycache__"}
 HOOKS = ("session-start.py", "prompt-route.py", "pre-write-guard.sh", "post-write-audit.sh", "project-lifecycle.py",
-         "pre-commit-review.sh")
+         "pre-commit-review.sh", "review-guard.sh")
 # (event, script) as agents/claude-code/setup.sh registers them; a test keeps the two lists equal.
 REGISTRATIONS = (("PreToolUse", "pre-write-guard.sh"), ("PreToolUse", "pre-commit-review.sh"),
                  ("PostToolUse", "post-write-audit.sh"), ("UserPromptSubmit", "prompt-route.py"),
                  ("SessionStart", "session-start.py"), ("PostToolUse", "project-lifecycle.py"),
                  ("PreCompact", "project-lifecycle.py"), ("Stop", "project-lifecycle.py"),
-                 ("SubagentStart", "project-lifecycle.py"))
+                 ("SubagentStart", "project-lifecycle.py"), ("PreToolUse", "review-guard.sh"),
+                 ("PostToolUse", "review-guard.sh"), ("SessionStart", "review-guard.sh"), ("Stop", "review-guard.sh"),
+                 ("SessionEnd", "review-guard.sh"))
 IMPORT_RE = re.compile(r"(?m)^@(\S+)\s*$")
-GIT_HOOKS = ("pre-commit", "commit-msg", "pre-applypatch", "applypatch-msg", "post-checkout", "post-merge")
+GIT_HOOKS = ("pre-commit", "commit-msg", "pre-applypatch", "applypatch-msg", "post-checkout", "post-merge",
+             "reference-transaction", "pre-push")
 # The header lines install.sh's is_ours() recognises, this release's and older ones.
 OUR_HOOK = re.compile(r"(?m)^# (?:ai-dotfiles hook: |ai-dotfiles-hook:|strip-ai-attribution - git commit-msg hook"
                       r"|pre-commit - universal output-hygiene gate|Keeps the project harness current)")
@@ -566,7 +569,7 @@ def run(cwd):
         lines.append("  %-4s Claude Code hook %s%s" % ("ok" if not problem else "MISS", name, " (%s)" % problem if problem else ""))
     # The git and shell layers are reported, not failed on: you may have chosen to leave them out.
     template = Path.home() / ".git-templates" / "hooks"
-    missing = [h for h in ("pre-commit", "commit-msg", "pre-applypatch", "applypatch-msg", "post-checkout", "post-merge") if not os.access(template / h, os.X_OK)]
+    missing = [h for h in GIT_HOOKS if not os.access(template / h, os.X_OK)]
     note = " (missing in ~/.git-templates/hooks: %s; new repos get no hooks)" % ", ".join(missing) if missing else ""
     hooks_path = _git(Path.home(), "config", "--global", "--get", "core.hooksPath")
     if not missing and not _template_dir_set(template.parent):

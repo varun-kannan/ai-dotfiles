@@ -77,6 +77,11 @@ LEDGER_STATUSES = ("open", "accepted", "cleared")
 LEDGER_KEEP = 180 * 86400
 LEDGER_REVIEWS = 500
 LEDGER_BYTES = 8_000_000
+# Ledger matching: content read to compare (bytes per blob, blobs per commit), and how alike a
+# changed file must stay to the flagged content to still be held.
+NORM_LIMIT = 2_000_000
+NORM_BLOBS = 500
+SIMILAR = 0.5
 ACCEPT = "have the owner accept the risk in a terminal with `harness review --accept %s`"
 STATE_FILES = ("MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge/stopped-sha",
                "rebase-apply/original-commit")
@@ -107,6 +112,8 @@ def _git(cwd, *args, index=None, timeout=HOOK_GIT_TIMEOUT, raw=False):
     git = gitsafe.git_binary()
     if not git:
         return None
+    if timeout == HOOK_GIT_TIMEOUT:
+        timeout = _budget(timeout)
     try:
         return subprocess.run([git] + gitsafe.HARDEN + ["-C", str(cwd)] + list(args), capture_output=True,
                               text=not raw, timeout=timeout, env=_env(index), cwd="/", stdin=subprocess.DEVNULL)
@@ -197,10 +204,13 @@ def _with_commit_index(top, cwd, options, adds, use, timeout=HOOK_GIT_TIMEOUT):
     call use(path) on it, or use(None) when it cannot be built: a filter in the repository's own
     config, or git failing or too slow. Returns what use returns."""
     take_all, paths = options.get("all"), options.get("paths") or []
+    WHY.clear()
     if repo_filters(top, timeout=timeout):
+        WHY.append("this repository's git config names a filter program, which the gate does not run")
         return use(None)
     r = _git(top, "rev-parse", "--git-path", "index", timeout=timeout)
     if r is None or r.returncode != 0:
+        WHY.append("git did not answer in time" if r is None else "git could not find the index")
         return use(None)
     real = Path(r.stdout.strip())
     real = real if real.is_absolute() else Path(top) / real
@@ -222,8 +232,14 @@ def _with_commit_index(top, cwd, options, adds, use, timeout=HOOK_GIT_TIMEOUT):
         for folder, args in steps:
             r = _git(folder, *args, index=index, timeout=timeout)
             if r is None or r.returncode != 0:
+                WHY.append("git did not answer in time" if r is None else
+                           "`git %s` fails before the command runs; a file it names may not exist yet"
+                           % _plain(" ".join(args), 120))
                 return use(None)
         return use(index)
+
+
+WHY = []                                  # why _with_commit_index could not build the index
 
 
 def staged_diff(top, timeout=CLI_GIT_TIMEOUT):
@@ -426,6 +442,9 @@ def validate(data, fp):
         if not isinstance(findings, list):
             errors.append("security.findings is not a list")
             findings = []
+        ids = [f.get("id") for f in findings if isinstance(f, dict) and isinstance(f.get("id"), str)]
+        if len(ids) != len(set(ids)):
+            errors.append("security.findings has two findings with the same id")
         for n, f in enumerate(findings):
             where = "security.findings[%d]" % n
             if not isinstance(f, dict):
@@ -473,7 +492,7 @@ def blocking(data, accepted=()):
     """The open critical or high findings of a valid stamp, less those the owner accepted in the
     ledger (accepted: ledger keys)."""
     return [f for f in data["security"]["findings"] if f["severity"] in BLOCKING and f["status"] == "open"
-            and _key(data["fingerprint"], f["id"]) not in accepted]
+            and _finding_key(data["fingerprint"], f) not in accepted]
 
 
 def _plain(text, limit=200):
@@ -532,21 +551,26 @@ def _reviews(root):
     return Path(root) / ".harness" / "reviews"
 
 
-def stamps(root):
+def stamps(root, since=0, with_mtime=False):
     """[(fingerprint, data)] for the valid stamps in .harness/reviews/, newest first: by created,
     then by file time. A stamp dated more than a day ahead is left out, or it would stay the
-    newest for good."""
+    newest for good. since: only files changed at or after that time are read. with_mtime adds
+    each file's time as a third item."""
     found = []
     limit = time.time() + FUTURE_SLACK
     for name, st in safefs.list_dir(root, _reviews(root), limit=5000):
         fp = name[:-5]
         if not name.endswith(".json") or not FINGERPRINT.match(fp) or not stat.S_ISREG(st.st_mode):
             continue
+        if st.st_mtime < since:
+            continue
         state, data = load_stamp(root, fp)
         created = _created(data) if state == "ok" else None
         if created is not None and created <= limit:
             found.append((created, st.st_mtime, fp, data))
     found.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    if with_mtime:
+        return [(fp, data, mtime) for _, mtime, fp, data in found]
     return [(fp, data) for _, _, fp, data in found]
 
 
@@ -595,8 +619,14 @@ def _tracked_stamps(top):
 
 # --- review ledger -----------------------------------------------------------------------
 
-def _key(fp, fid):
-    return "%s:%s" % (fp[:16], _plain(fid, 40))
+def _key(fp, fid, file="", line=0):
+    """A finding's ledger key: its review, id, file and line, so two findings that share an id
+    (S1 in two files) never share an entry."""
+    return "%s:%s:%s:%d" % (fp[:16], _plain(fid, 40), _plain(file, 200), line if _is_int(line) else 0)
+
+
+def _finding_key(fp, f):
+    return _key(fp, f["id"], f["file"], f["line"])
 
 
 def _norm_file(top, name):
@@ -632,6 +662,18 @@ def ledger_path(top):
     return None if common is None else common / LEDGER
 
 
+def mirror_path(ledger):
+    """The copy of a ledger under ~/.ai-rules/data/ledgers, named by its git folder's real path.
+    Nothing in a repository can reach it, so a ledger deleted or edited in .git is noticed."""
+    # The git folder's inode too: a repository deleted and made again at the same path is a new one.
+    try:
+        inode = os.stat(str(ledger.parent)).st_ino
+    except OSError:
+        inode = 0
+    key = hashlib.sha256(("%s:%d" % (ledger.parent, inode)).encode("utf-8", "surrogateescape")).hexdigest()[:32]
+    return SHARED / "data" / "ledgers" / (key + ".json")
+
+
 def _empty_ledger():
     return {"version": 1, "entries": {}, "reviews": {}}
 
@@ -650,130 +692,376 @@ def _ledger_problem(data):
         if (not isinstance(e, dict) or e.get("status") not in LEDGER_STATUSES
                 or not all(isinstance(e.get(k), str) for k in ("stamp", "id", "severity", "title", "file"))
                 or not _number(e.get("created")) or not _number(e.get("seen")) or not _is_int(e.get("line"))
-                or not isinstance(e.get("blobs"), list) or not all(isinstance(b, str) for b in e["blobs"])):
+                or not isinstance(e.get("blobs"), list) or not all(isinstance(b, str) for b in e["blobs"])
+                or not isinstance(e.get("norm", ""), str) or not isinstance(e.get("head", ""), str)):
             return "has an entry that is not in the ledger format"
     for r in reviews.values():
         if (not isinstance(r, dict) or not _number(r.get("created")) or not _number(r.get("recorded"))
-                or not isinstance(r.get("paths"), list) or not all(isinstance(p, str) for p in r["paths"])):
+                or not isinstance(r.get("paths"), list) or not all(isinstance(p, str) for p in r["paths"])
+                or not isinstance(r.get("open_files", []), list)):
             return "has a review that is not in the ledger format"
     return None
 
 
-def load_ledger(top):
-    """(path, ledger, problem). problem says why a ledger file there could not be used; the
-    ledger is then empty and is filled again from the stamps."""
-    path = ledger_path(top)
-    if path is None:
-        return None, _empty_ledger(), None
-    raw = safefs.read_text(path.parent, path, limit=LEDGER_BYTES)
+def _read_ledger(root, path):
+    """(data, problem): data None when there is no file or it cannot be used, problem says why."""
+    raw = safefs.read_text(root, path, limit=LEDGER_BYTES)
     if raw is None:
-        if safefs.exists(path.parent, path):
-            return path, _empty_ledger(), "cannot be read (not a regular UTF-8 file, or too big)"
-        return path, _empty_ledger(), None
+        if safefs.exists(root, path):
+            return None, "cannot be read (not a regular UTF-8 file, or too big)"
+        return None, None
     try:
         data = json.loads(raw)
     except (ValueError, RecursionError):
-        return path, _empty_ledger(), "is not valid JSON"
+        return None, "is not valid JSON"
     problem = _ledger_problem(data)
-    return (path, _empty_ledger(), problem) if problem else (path, data, None)
+    if problem:
+        return None, problem
+    # Keys from before round 2 named only the review and the id.
+    for key in [k for k in data["entries"] if k.count(":") == 1]:
+        e = data["entries"].pop(key)
+        data["entries"].setdefault(_key(e["stamp"], e["id"], e["file"], e["line"]), e)
+    return data, None
+
+
+def _open_keys(data):
+    return {k for k, e in (data or _empty_ledger())["entries"].items() if e["status"] == "open"}
+
+
+def _merge(a, b):
+    """The union of two ledgers. An entry open in either stays open: merging never lifts a block."""
+    out = _empty_ledger()
+    for data in (a, b):
+        for k, e in (data or _empty_ledger())["entries"].items():
+            have = out["entries"].get(k)
+            if have is None or (e["status"] == "open" and have["status"] != "open"):
+                out["entries"][k] = dict(e)
+        out["reviews"].update((data or _empty_ledger())["reviews"])
+        out["scanned"] = max(out.get("scanned", 0), (data or {}).get("scanned", 0))
+    return out
+
+
+TAMPERED = ("the review ledger %s and its copy under ~/.ai-rules disagree on which findings are open, or one of "
+            "them is missing or unreadable, so the ledger was changed outside the engine. Commits that the "
+            "ledger could hold are blocked until the owner runs `harness review --repair-ledger` in a terminal, "
+            "which keeps every finding either copy has open")
+
+
+def load_ledger(top):
+    """(path, ledger, problem). problem says why a ledger file there could not be used. A ledger
+    that is missing, unreadable or disagrees with its copy under ~/.ai-rules on what is open
+    gives the union of both and ledger["tampered"] = True: the owner repairs it."""
+    path = ledger_path(top)
+    if path is None:
+        return None, _empty_ledger(), None
+    data, problem = _read_ledger(path.parent, path)
+    mirror = mirror_path(path)
+    copy, copy_problem = _read_ledger(SHARED, mirror)
+    if copy is None and copy_problem is None:
+        # No copy yet (an install from before the copy existed, or a new ledger): the next save writes it.
+        ledger = data or _empty_ledger()
+        ledger["unmirrored"] = data is not None
+        return path, ledger, problem
+    if data is not None and copy is not None and _open_keys(data) == _open_keys(copy):
+        return path, _merge(data, copy), None
+    if data is None and problem is None and copy is not None and not _open_keys(copy):
+        return path, copy, None
+    merged = _merge(data, copy)
+    merged["tampered"] = True
+    return path, merged, problem or copy_problem or "disagrees with its copy"
 
 
 def save_ledger(path, ledger):
-    """Write the ledger, without what has been closed for half a year."""
+    """Write the ledger and its copy under ~/.ai-rules, without what has been closed for half a year."""
     cutoff = time.time() - LEDGER_KEEP
     entries = {k: e for k, e in ledger["entries"].items()
                if e["status"] == "open" or (e.get("closed") or e["seen"]) >= cutoff}
     reviews = dict(sorted(ledger["reviews"].items(), key=lambda kv: kv[1]["recorded"])[-LEDGER_REVIEWS:])
-    data = {"version": 1, "entries": entries, "reviews": reviews}
-    safefs.write_text(path.parent, path, json.dumps(data, indent=1, sort_keys=True) + "\n")
+    data = {"version": 1, "entries": entries, "reviews": reviews, "scanned": ledger.get("scanned", 0)}
+    text = json.dumps(data, indent=1, sort_keys=True) + "\n"
+    safefs.write_text(path.parent, path, text)
+    mirror = mirror_path(path)
+    try:
+        (SHARED / "data").mkdir(parents=True, exist_ok=True)
+        safefs.write_text(SHARED, mirror, text)
+    except (safefs.Unsafe, OSError):
+        pass
+
+
+class _LedgerLock:
+    """An exclusive lock for one ledger's read, change and write, so two hooks at once cannot leave
+    the ledger and its copy disagreeing. Best effort: without a lock the check still runs."""
+
+    def __init__(self, path):
+        self.path = None if path is None else mirror_path(path).with_suffix(".lock")
+        self.fd = None
+
+    def __enter__(self):
+        if self.path is None:
+            return self
+        try:
+            import fcntl
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            self.fd = os.open(str(self.path), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+            deadline = time.monotonic() + 5
+            while True:
+                try:
+                    fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError:
+                    if time.monotonic() > deadline:
+                        break
+                    time.sleep(0.05)
+        except (OSError, ImportError):
+            self.fd = None
+        return self
+
+    def __exit__(self, *exc):
+        if self.fd is not None:
+            os.close(self.fd)
+        return False
+
+
+def _norm_hash(data):
+    """The content with all white space taken out, hashed: a flagged file reformatted, re-indented
+    or given other line ends hashes the same."""
+    if not data:
+        return ""
+    return hashlib.sha256(re.sub(rb"\s+", b"", data[:NORM_LIMIT])).hexdigest()
+
+
+def _similarity(a, b):
+    """How much two contents share, 0 to 1: the share of lines they have in common (each line
+    counted as often as it appears in both), as git judges a rename."""
+    if a == b:
+        return 1.0
+    if max(len(a), len(b)) <= 4096:
+        import difflib
+        return difflib.SequenceMatcher(None, a, b, autojunk=False).ratio()
+    la = [l.strip() for l in a.splitlines() if l.strip()]
+    lb = [l.strip() for l in b.splitlines() if l.strip()]
+    if not la or not lb:
+        return 0.0
+    from collections import Counter
+    common = sum((Counter(la) & Counter(lb)).values())
+    return 2.0 * common / (len(la) + len(lb))
+
+
+def _head(top):
+    r = _git(top, "rev-parse", "-q", "--verify", "HEAD")
+    return r.stdout.strip() if r is not None and r.returncode == 0 else ""
 
 
 def _record(top, ledger, found, fp, staged, tracked):
     """Put the open critical or high findings of the stamps in found into the ledger, record
     which files the stamp for fp (the changes being checked, staged) reviewed, and clear what a
-    newer review of other changes covered. True when the ledger changed."""
+    newer finished security review of those files no longer lists open. Stamps that git tracks
+    came with the repository and feed nothing. True when the ledger changed."""
     now = time.time()
     entries, reviews = ledger["entries"], ledger["reviews"]
-    changed = False
+    changed = bool(ledger.get("unmirrored"))
+    recorded, head, contents = [], None, {}
     for sfp, data in found:
+        if tracked is not None and sfp + ".json" in tracked:
+            continue
         created = _created(data) or int(now)
         current = sfp == fp and staged is not None
         for f in blocking(data):
-            key = _key(sfp, f["id"])
+            key = _finding_key(sfp, f)
             entry = entries.get(key)
             if entry is None:
+                if head is None:
+                    head = _head(top)
                 entry = entries[key] = {"stamp": sfp, "id": _plain(f["id"], 40), "severity": f["severity"],
                                         "title": _plain(f["title"]), "file": _norm_file(top, f["file"]),
                                         "line": f["line"], "created": created, "seen": now, "status": "open",
-                                        "blobs": [], "closed": None, "by": ""}
+                                        "blobs": [], "norm": "", "head": head, "closed": None, "by": ""}
                 changed = True
             if current and not entry["blobs"]:
                 blob = (staged.get(entry["file"]) or (None, None, None))[1]
                 if blob and not _zero(blob):
+                    if blob not in contents:
+                        contents.update(_cat_blobs(top, [blob], NORM_LIMIT))
                     entry["blobs"] = [blob]
+                    entry["norm"] = _norm_hash(contents.get(blob, b""))
                     changed = True
-        if current and sfp not in reviews and tracked is not None and sfp + ".json" not in tracked:
-            reviews[sfp] = {"created": created, "recorded": now, "paths": sorted(staged)}
+        if current and sfp not in reviews and tracked is not None:
+            reviews[sfp] = {"created": created, "recorded": now, "paths": sorted(staged),
+                            "status": data["security"]["status"],
+                            "open_files": sorted({_norm_file(top, f["file"]) for f in blocking(data)})}
+            recorded.append(sfp)
             changed = True
-    for entry in entries.values():
-        if entry["status"] != "open":
+    # A finding stays open until a later review that finished its security part covered its file
+    # and does not list a blocking finding on that file again.
+    for rfp in recorded:
+        r = reviews[rfp]
+        if r.get("status") != "done":
             continue
-        for rfp, r in reviews.items():
-            if (rfp != entry["stamp"] and r["created"] >= entry["created"] and r["recorded"] >= entry["seen"]
-                    and (not entry["file"] or entry["file"] in r["paths"])):
+        for entry in entries.values():
+            if entry["status"] != "open" or entry["stamp"] == rfp or r["created"] < entry["created"]:
+                continue
+            name = entry["file"]
+            if (name and name in r["paths"] and name not in r["open_files"]) or (not name and not r["open_files"]):
                 entry.update(status="cleared", closed=now, by=rfp[:12])
-                changed = True
-                break
     return changed
 
 
-def _ledger_hits(ledger, staged, skip):
-    """The open ledger entries a commit of staged holds: on a file it adds or changes, or with
-    content it carries under any name. With staged None (git could not list it) every one."""
-    live = {p: v[1] for p, v in (staged or {}).items() if not _zero(v[1])}
+def _ledger_hits(top, ledger, staged, skip):
+    """(hits, unsure) for a commit of staged ({path: (old blob, new blob, mode)}): hits are the open
+    ledger entries that hold it, unsure those whose file it changes into something different
+    enough that it needs a new review, but not a block.
+
+    An entry holds a commit that carries the flagged blob under any name, the flagged content
+    with only white space changed, or its file still much like the flagged content (a rename
+    that follows the file too). A change to the file that leaves little of the flagged content
+    (the owner's own rewrite) is unsure. An entry made on another line of history (its HEAD at
+    review time is not behind this HEAD: another branch, another worktree) only holds by
+    content. With staged None (git could not list it) every entry holds."""
+    open_entries = [e for k, e in sorted(ledger["entries"].items(), key=lambda kv: (kv[1]["created"], kv[0]))
+                    if e["status"] == "open" and k not in skip]
+    if not open_entries:
+        return [], []
+    if staged is None:
+        return open_entries, []
+    live = {p: v[1] for p, v in staged.items() if not _zero(v[1])}
+    added = {p for p, v in staged.items() if not _zero(v[1]) and _zero(v[0])}
+    gone = {p for p, v in staged.items() if _zero(v[1])}
     blobs = set(live.values())
-    hits = []
-    for key, e in sorted(ledger["entries"].items(), key=lambda kv: (kv[1]["created"], kv[0])):
-        if e["status"] != "open" or key in skip:
-            continue
-        if staged is None or not e["file"] or e["file"] in live or blobs.intersection(e["blobs"]):
+    cache = {}
+
+    def content(shas):
+        want = [s for s in shas if s not in cache]
+        if want:
+            got = _cat_blobs(top, want, NORM_LIMIT)
+            for s in want:
+                cache[s] = got.get(s)
+        return [cache[s] for s in shas]
+
+    norms = None
+    lineage = {}
+    current = None
+    hits, unsure = [], []
+    for e in open_entries:
+        if blobs.intersection(e["blobs"]):
             hits.append(e)
-    return hits
+            continue
+        if e.get("norm"):
+            if norms is None:
+                small = [b for b in blobs][:NORM_BLOBS]
+                norms = {_norm_hash(c) for c in content(small) if c}
+            if e["norm"] in norms:
+                hits.append(e)
+                continue
+        name = e["file"]
+        if not name:
+            if not e["blobs"]:
+                hits.append(e)        # neither file nor content known: every commit with changes
+            continue
+        candidates = [name] if name in live else []
+        if name in gone:
+            candidates += sorted(added)
+        if not candidates:
+            continue
+        if e.get("head"):
+            if current is None:
+                current = _head(top)
+            if e["head"] not in lineage:
+                r = _git(top, "merge-base", "--is-ancestor", e["head"], current) if current else None
+                lineage[e["head"]] = r is None or r.returncode != 1
+            if not lineage[e["head"]]:
+                continue
+        if not e["blobs"]:
+            if name in live:
+                hits.append(e)
+            continue
+        flagged = content(e["blobs"][:1])[0]
+        if flagged is None:
+            hits.append(e) if name in live else None
+            continue
+        best = max(_similarity(flagged, c or b"") for c in content([live[p] for p in candidates]))
+        if best >= SIMILAR:
+            hits.append(e)
+        elif name in live:
+            unsure.append(e)
+    return hits, unsure
+
+
+def repair_ledger(top):
+    """Write the union of the ledger and its copy to both: the owner's repair, which keeps every
+    finding open that either copy has open. Returns the number of open findings."""
+    path = ledger_path(top)
+    if path is None:
+        return None
+    with _LedgerLock(path):
+        data, _ = _read_ledger(path.parent, path)
+        copy, _ = _read_ledger(SHARED, mirror_path(path))
+        merged = _merge(data, copy)
+        save_ledger(path, merged)
+    return len(_open_keys(merged))
+
+
+def ledger_repair_needed(top):
+    """The message for a ledger that was changed outside the engine, else None."""
+    path, ledger, _ = load_ledger(top)
+    return TAMPERED % path if ledger.get("tampered") else None
 
 
 def review_check(top, fp, staged, quiet=False):
     """(state, info, [(blocks, message)]) from the review stamps and the ledger for a commit of
     staged (staged_blobs) in top. fp is its fingerprint, None when it could not be read. state
     and info are load_stamp's for fp ("unread" without fp, "unsafe" when the review folder
-    cannot be read safely). quiet: blocking lines only."""
+    cannot be read safely, "tracked" when git tracks the stamp, so it came with the repository).
+    quiet: blocking lines only."""
+    with _LedgerLock(ledger_path(top)):
+        return _review_check(top, fp, staged, quiet)
+
+
+def _review_check(top, fp, staged, quiet):
     path, ledger, problem = load_ledger(top)
     lines = []
-    if problem and not quiet:
+    tampered = bool(ledger.get("tampered"))
+    if tampered:
+        lines.append((True, TAMPERED % path))
+    elif problem and not quiet:
         lines.append((False, "the review ledger %s %s; open findings are read again from the stamps" % (path, problem)))
     folder = _reviews_state(top)
-    found = stamps(top) if folder == "ok" else []
+    # Only stamps written since the last check are read again; the exact stamp always is.
+    since = 0 if (problem or tampered) else ledger.get("scanned", 0) - 2
+    listed = stamps(top, since=since, with_mtime=True) if folder == "ok" else []
+    found = [(f, d) for f, d, _ in listed]
+    newest = max([m for _, _, m in listed] or [0])
     if fp is None:
         state, info = "unread", None
     elif folder == "unsafe":
         state, info = "unsafe", None
     else:
         state, info = load_stamp(top, fp)
+    tracked = _tracked_stamps(top) if (found or state == "ok") else set()
+    if state == "ok" and tracked is not None and fp + ".json" in tracked:
+        state, info = "tracked", None
     if state == "ok" and not any(f == fp for f, _ in found):
         found.insert(0, (fp, info))
-    tracked = _tracked_stamps(top) if found else set()
     changed = _record(top, ledger, found, fp, staged, tracked)
+    if newest > ledger.get("scanned", 0):
+        ledger["scanned"] = newest
+        changed = True
     accepted = {k for k, e in ledger["entries"].items() if e["status"] == "accepted"}
     shown = set()
     if state == "ok":
         lines.extend(_verdict_lines(info, accepted))
-        shown = {_key(fp, f["id"]) for f in blocking(info, accepted)}
-    hits = _ledger_hits(ledger, staged, shown)
+        shown = {_finding_key(fp, f) for f in blocking(info, accepted)}
+    hits, unsure = _ledger_hits(top, ledger, staged, shown)
     if hits:
         lines.append((True, "%d open critical or high security finding%s from an earlier review, on files or content "
                             "staged now (the review ledger in the git folder):" % (len(hits), _plural(len(hits)))))
         lines.extend((True, "  %s (review %s)" % (_finding(e), e["stamp"][:12])) for e in hits)
         lines.append((True, "the staged changes are not the ones reviewed: " + AGAIN + " (or `harness review` in a "
                             "terminal), or " + _accept_hint([e["id"] for e in hits])))
+    if unsure and not quiet:
+        lines.append((False, "needs review: %s changed a lot since a review flagged %s there, so it is not held; "
+                             "review the new version with /precommit" % (
+                                 ", ".join(sorted({_plain(e["file"]) for e in unsure})),
+                                 ", ".join(sorted({_plain(e["id"], 40) for e in unsure})))))
     if folder == "unsafe":
         # A stamp written through the link (os.path follows it) means a review was attempted.
         attempted = fp is not None and os.path.exists(str(stamp_path(top, fp)))
@@ -783,7 +1071,7 @@ def review_check(top, fp, staged, quiet=False):
             lines.append((True, text))
         elif not quiet:
             lines.append((False, text))
-    if changed and path is not None:
+    if changed and path is not None and not tampered:
         try:
             save_ledger(path, ledger)
         except (safefs.Unsafe, OSError) as exc:
@@ -792,26 +1080,242 @@ def review_check(top, fp, staged, quiet=False):
     return state, info, lines
 
 
+class OwnerOnly(Exception):
+    """An owner's decision attempted from somewhere that is not the owner's own terminal."""
+
+
+def _owner_tty():
+    """Open the process's controlling terminal. Some sandboxes deny the /dev/tty alias while
+    allowing the same terminal device by its ttyname, so try that name only after verifying stdin
+    is a terminal in this process's foreground process group."""
+    try:
+        return os.open("/dev/tty", os.O_RDWR)
+    except OSError:
+        try:
+            if not os.isatty(0) or os.tcgetpgrp(0) != os.getpgrp():
+                return None
+            return os.open(os.ttyname(0), os.O_RDWR | os.O_NOCTTY)
+        except OSError:
+            return None
+
+
+def owner_terminal():
+    """(True, "") when this process runs in the foreground of a real terminal and not inside a
+    Claude Code session, else (False, why). Accepting a finding or repairing the ledger needs it.
+    A guardrail: a program that fakes a terminal (script, expect) and clears the session
+    variables gets past it, and the Claude Code hook holds those commands."""
+    for var in ("CLAUDECODE", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_ENTRYPOINT"):
+        if os.environ.get(var):
+            return False, "it runs inside a Claude Code session (%s is set)" % var
+    fd = _owner_tty()
+    if fd is None:
+        return False, "it has no terminal"
+    try:
+        if os.tcgetpgrp(fd) != os.getpgrp():
+            return False, "it does not run in the foreground of its terminal"
+    except OSError:
+        return False, "it has no terminal"
+    finally:
+        os.close(fd)
+    return True, ""
+
+
 def accept(top, ids=(), everything=False, dry_run=False):
     """Mark the open ledger findings with these ids (a finding id such as S1, or a ledger key)
-    accepted, or every open one. Records what the stamps hold first. Returns [(key, entry)]."""
+    accepted, or every open one. Records what the stamps hold first. Returns [(key, entry)].
+    Raises OwnerOnly unless it runs in the owner's own terminal (owner_terminal); a dry run
+    only lists."""
+    if not dry_run:
+        ok, why = owner_terminal()
+        if not ok:
+            raise OwnerOnly(why)
     fp = fingerprint(top, timeout=CLI_GIT_TIMEOUT)
     review_check(top, fp, staged_blobs(top, timeout=CLI_GIT_TIMEOUT))
-    path, ledger, _ = load_ledger(top)
+    path = ledger_path(top)
     if path is None:
         return []
-    wanted = {i.strip().lower() for i in ids if i.strip()}
-    done = [(k, e) for k, e in sorted(ledger["entries"].items())
-            if e["status"] == "open" and (everything or e["id"].lower() in wanted or k.lower() in wanted)]
-    if done and not dry_run:
-        now = time.time()
-        for _, e in done:
-            e.update(status="accepted", closed=now, by="owner")
-        save_ledger(path, ledger)
+    with _LedgerLock(path):
+        path, ledger, _ = load_ledger(top)
+        wanted = {i.strip().lower() for i in ids if i.strip()}
+        done = [(k, e) for k, e in sorted(ledger["entries"].items())
+                if e["status"] == "open" and (everything or e["id"].lower() in wanted or k.lower() in wanted)]
+        if done and not dry_run and not ledger.get("tampered"):
+            now = time.time()
+            for _, e in done:
+                e.update(status="accepted", closed=now, by="owner")
+            save_ledger(path, ledger)
     return done
 
 
+def transaction_lines(top, blobs):
+    """[(blocks, message)] for new commits the reference-transaction or pre-push hook checks:
+    review stamps written since the last check go into the ledger first, then the open ledger
+    findings on the blobs the commits bring (blobs: [(blob, path)]) block, and so does a ledger
+    that was deleted or changed by hand."""
+    if not ledger_path(top).exists() and not mirror_path(ledger_path(top)).exists() and \
+            not (Path(top) / ".harness" / "reviews").is_dir():
+        return []
+    staged = {p: ("0" * 40, sha, "100644") for sha, p in blobs}
+    _, _, lines = review_check(top, None, staged, quiet=True)
+    return [(b, m.replace("on files or content staged now", "on files or content in these commits")
+             .replace("the staged changes are not the ones reviewed: ", "")) for b, m in lines if b]
+
+
 # --- the git hook ---------------------------------------------------------------------------
+
+# --- what the owner decided, as the gate reads it --------------------------------------------
+#
+# harness-exclude, trusted and a repository's .harness/config.json turn the gate down. A Claude
+# Code session can write them (a Write tool call, a program), so the gate reads them as they were
+# when the session started: SessionStart records the lines of harness-exclude and trusted in
+# ~/.ai-rules/data/sessions/<id>.json (Stop keeps the record fresh, SessionEnd removes it). While
+# any session is live, a line added since the oldest live session started does not count for the
+# gate unless the owner confirmed it with a terminal command (harness trust); a config.json
+# changed since then is not read. Its time of change (ctime) cannot be set back by a program.
+
+SESSION_LIVE = 24 * 3600
+
+
+def _sessions_dir():
+    return SHARED / "data" / "sessions"
+
+
+def _owner_lines(name):
+    try:
+        return (SHARED / name).read_text(encoding="utf-8").split("\n")
+    except (OSError, UnicodeDecodeError):
+        return []
+
+
+def session_start(session_id, cwd=None):
+    """Record what harness-exclude and trusted hold as a Claude Code session starts."""
+    if not isinstance(session_id, str) or not re.match(r"^[A-Za-z0-9_-]{1,128}$", session_id):
+        return
+    folder = _sessions_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    data = {"start": time.time(), "harness-exclude": _owner_lines("harness-exclude"),
+            "trusted": _owner_lines("trusted")}
+    path = folder / (session_id + ".json")
+    if path.exists():
+        return
+    safefs.write_text(SHARED, path, json.dumps(data))
+
+
+def session_touch(session_id):
+    if isinstance(session_id, str) and re.match(r"^[A-Za-z0-9_-]{1,128}$", session_id):
+        try:
+            os.utime(str(_sessions_dir() / (session_id + ".json")))
+        except OSError:
+            pass
+
+
+def session_end(session_id):
+    if isinstance(session_id, str) and re.match(r"^[A-Za-z0-9_-]{1,128}$", session_id):
+        try:
+            os.remove(str(_sessions_dir() / (session_id + ".json")))
+        except OSError:
+            pass
+
+
+def _live_sessions():
+    """[(start, record)] of the Claude Code sessions that are live (seen in the last day)."""
+    out = []
+    cutoff = time.time() - SESSION_LIVE
+    try:
+        names = os.listdir(str(_sessions_dir()))
+    except OSError:
+        return out
+    for name in names:
+        path = _sessions_dir() / name
+        try:
+            if not name.endswith(".json") or path.is_symlink() or path.stat().st_mtime < cutoff:
+                continue
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            continue
+        if isinstance(data, dict) and _number(data.get("start")):
+            out.append((data["start"], data))
+    return out
+
+
+def changed_in_session(path):
+    """True when the file at path changed since the oldest live Claude Code session started."""
+    live = _live_sessions()
+    if not live:
+        return False
+    try:
+        return os.stat(str(path)).st_ctime >= min(start for start, _ in live) - 1
+    except OSError:
+        return False
+
+
+def owner_confirm(name, line):
+    """Record that the owner, in a terminal, added this line to harness-exclude or trusted."""
+    path = SHARED / "data" / "owner-confirmed.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        data = {}
+    data = data if isinstance(data, dict) else {}
+    data.setdefault(name, [])
+    if line not in data[name]:
+        data[name].append(line)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    safefs.write_text(SHARED, path, json.dumps(data))
+
+
+def confirmed_lines(name):
+    """The lines of ~/.ai-rules/<name> (harness-exclude or trusted) the gate honours: all of them,
+    unless the file changed during a live Claude Code session; then only those every live session
+    saw at its start, and those the owner confirmed in a terminal."""
+    lines = _owner_lines(name)
+    if not changed_in_session(SHARED / name):
+        return lines
+    seen = None
+    for _, data in _live_sessions():
+        have = set(data.get(name) or []) if isinstance(data.get(name), list) else set()
+        seen = have if seen is None else seen & have
+    try:
+        confirmed = json.loads((SHARED / "data" / "owner-confirmed.json").read_text(encoding="utf-8")).get(name) or []
+    except (OSError, ValueError, UnicodeDecodeError, AttributeError):
+        confirmed = []
+    allowed = (seen or set()) | {c for c in confirmed if isinstance(c, str)}
+    return [l for l in lines if l in allowed or not l.strip() or l.lstrip().startswith("#")]
+
+
+def unconfirmed(name):
+    """The lines of ~/.ai-rules/<name> the gate does not honour yet (confirmed_lines)."""
+    kept = set(confirmed_lines(name))
+    return [l for l in _owner_lines(name) if l.strip() and not l.lstrip().startswith("#") and l not in kept]
+
+
+def _gate_excludes():
+    out = []
+    for line in confirmed_lines("harness-exclude"):
+        line = line.strip()
+        if line and not line.startswith("#"):
+            out.append(str(project.canonical(os.path.expanduser(line))) if not any(c in line for c in "*?[")
+                       else project._canonical_glob(line))
+    return out
+
+
+def gate_trusted(root):
+    """generate.is_trusted as the gate reads it: a trust line added during a live Claude Code
+    session counts only once the owner confirms it with `harness trust` in a terminal."""
+    from . import generate
+    if not changed_in_session(SHARED / "trusted"):
+        return generate.is_trusted(Path(root))
+    with tempfile.TemporaryDirectory(prefix="gate-trust-") as tmp:
+        path = Path(tmp) / "trusted"
+        path.write_text("\n".join(confirmed_lines("trusted")) + "\n", encoding="utf-8")
+        return project.is_trusted(Path(root), project.load_trusted(path))
+
+
+def gate_config_ok(top):
+    """True when the gate may read .harness/config.json in top: it did not change during a live
+    Claude Code session."""
+    return not changed_in_session(Path(top) / ".harness" / "config.json")
+
 
 def skip_file_counts(root):
     """True when a .harness-skip at root keeps the engine out: it is yours, so untracked, or in a
@@ -819,16 +1323,30 @@ def skip_file_counts(root):
     if not os.path.lexists(os.path.join(str(root), ".harness-skip")):
         return False
     from . import generate
-    return generate.is_trusted(Path(root)) or not generate._tracked_any(Path(root), ".harness-skip")
+    return gate_trusted(Path(root)) or not generate._tracked_any(Path(root), ".harness-skip")
+
+
+def _clone_source(top):
+    """The folder on this machine a repository was cloned from (remote.origin.url as a path), or None."""
+    r = _git(top, "config", "--get", "remote.origin.url")
+    url = r.stdout.strip() if r is not None and r.returncode == 0 else ""
+    if url.startswith("file://"):
+        url = url[len("file://"):]
+    if not url or "://" in url or (":" in url.split("/", 1)[0] and not url.startswith("/")):
+        return None
+    path = url if os.path.isabs(url) else os.path.join(str(top), url)
+    return Path(path) if os.path.isdir(path) else None
 
 
 def gate_exclusion(top):
-    """"listed" (the repo, or the project it belongs to, is in ~/.ai-rules/harness-exclude),
-    "skip" (a .harness-skip that counts) or "none"."""
-    patterns = project.load_excludes(SHARED / "harness-exclude")
+    """"listed" (the repo, the project it belongs to, or the repository on this machine it was
+    cloned from, is in ~/.ai-rules/harness-exclude), "skip" (a .harness-skip that counts) or
+    "none". A line added during a live Claude Code session does not count (confirmed_lines)."""
+    patterns = _gate_excludes()
     root, _ = project.locate(top)
     folders = [Path(top)] + ([root] if root is not None and root != Path(top) else [])
-    if any(project.is_excluded(f, patterns, skip_file=False) for f in folders):
+    source = _clone_source(top) if patterns else None
+    if any(project.is_excluded(f, patterns, skip_file=False) for f in folders + ([source] if source else [])):
         return "listed"
     return "skip" if any(skip_file_counts(f) for f in folders) else "none"
 
@@ -859,6 +1377,9 @@ def _state_note(top, fp, state, info):
             stamp_path(top, fp).relative_to(top), _plain("; ".join(info), 400))
     if state == "unsafe":
         return None
+    if state == "tracked":
+        return ("the review stamp for these changes is tracked by git, so it came with the repository and does "
+                "not count; " + NOT_RUN + "; " + FIX)
     return NOT_RUN + "; " + FIX
 
 
@@ -924,23 +1445,33 @@ def _levels(top, gate):
         return {"conflict": "block", "security_review": "block"}
 
 
-def _scan_into(gate, levels, name, data, deadline, out):
-    for level, line, col, rule, message in gate.scan_bytes(name, data, deadline=deadline):
+def _scan_into(gate, levels, name, data, deadline, out, sizes=None):
+    marker = 7
+    if sizes is not None and b"<<<" in data and b"===" in data and b">>>" in data:
+        # Markers shorter than seven come only from a conflict-marker-size attribute: read it
+        # only for a file that could hold them.
+        if "map" not in sizes:
+            sizes["map"] = gate.marker_sizes(sizes["top"], sizes["paths"], sizes["extra"])
+        marker = sizes["map"].get(name, sizes["map"].get(None, 7))
+    for level, line, col, rule, message in gate.scan_bytes(name, data, deadline=deadline, marker=marker):
         blocks = level == "HARD" and (rule != "conflict" or levels.get("conflict", "block") == "block")
         out.append((blocks, "%s  %s:%d:%d  %s" % (rule, _plain(name), line, col, message)))
 
 
-def content_check(top, index=None, staged=None, worktree=None, budget=CONTENT_BUDGET):
+def content_check(top, index=None, staged=None, worktree=None, budget=CONTENT_BUDGET, named=()):
     """(lines, gaps): lines are [(blocks, message)] for secrets and conflict markers in what a
     commit from this index records: the staged blobs that differ from HEAD (a mode change alone
     is not new content) and from what a merge, cherry-pick or rebase in progress brings. With
-    worktree "tracked" also changed tracked files on disk, with "all" untracked ones as well.
-    gaps says what could not be checked. Secret values are never part of a message."""
+    worktree "tracked" also changed tracked files on disk, with "all" also the untracked files
+    the command names (named: its words). In a repository whose own config names a filter
+    program, git is never asked what changed (that can run the filter): the tracked files are
+    read from disk as they are. gaps says what could not be checked. Secret values are never
+    part of a message."""
     gate = _commit_gate()
     if gate is None:
         return [], ["the secret and conflict scan (bin/commit-gate) is not installed"]
     levels = _levels(top, gate)
-    deadline = time.monotonic() + budget
+    deadline = time.monotonic() + _budget(budget)
     out, gaps = [], []
     if staged is None:
         staged = staged_blobs(top, index)
@@ -950,26 +1481,81 @@ def content_check(top, index=None, staged=None, worktree=None, budget=CONTENT_BU
     items = [(p, new) for p, (old, new, mode) in sorted(staged.items())
              if mode not in ("120000", "160000") and not _zero(new) and new != old and new not in known]
     data = _cat_blobs(top, [sha for _, sha in items], gate.MAX_BYTES + 1)
+    sizes = None
+    if hasattr(gate, "marker_sizes"):
+        sizes = {"top": top, "paths": sorted(staged), "extra": [
+            data[sha].decode("utf-8", "replace") for name, sha in items
+            if os.path.basename(name) == ".gitattributes" and sha in data]}
     for name, sha in items:
         if sha not in data:
             gaps.append("%s could not be read from git" % _plain(name))
             continue
-        _scan_into(gate, levels, name, data[sha], deadline, out)
+        _scan_into(gate, levels, name, data[sha], deadline, out, sizes)
     if worktree:
         if repo_filters(top):
-            gaps.append("this repository's git config names a filter program, so the working tree was not read")
-            return out, gaps
-        changed = worktree_changes(top, untracked=worktree == "all")
+            # ls-files reads only the index: no file is hashed, so no filter runs.
+            r = _git(top, "ls-files", "-z", *(["-c", "-o", "--exclude-standard"] if worktree == "all" else []),
+                     timeout=_budget(HOOK_GIT_TIMEOUT), raw=True)
+            changed = None if r is None or r.returncode != 0 else sorted(
+                p.decode("utf-8", "surrogateescape") for p in r.stdout.split(b"\0") if p)
+        else:
+            changed = worktree_changes(top, untracked=worktree == "all", timeout=_budget(HOOK_GIT_TIMEOUT))
+        if changed is not None and worktree in ("named", "all"):
+            changed = sorted(set(changed) | set(_named_files(top, named)))
         if changed is None:
             gaps.append("git could not list the changed files in the working tree")
         elif len(changed) > MAX_WORKTREE_FILES:
             gaps.append("more than %d changed or untracked files in the working tree" % MAX_WORKTREE_FILES)
         else:
+            if sizes is not None:
+                sizes = {"top": top, "paths": sorted(set(sizes["paths"]) | set(changed)), "extra": sizes["extra"]}
             for name in changed:
+                if time.monotonic() > deadline:
+                    gaps.append("the scan ran out of time")
+                    break
                 blob = safefs.read_bytes(top, Path(top) / name, gate.MAX_BYTES + 1)
                 if blob is not None:          # a symlink, a folder or something else that is not a file
-                    _scan_into(gate, levels, name, blob, deadline, out)
+                    _scan_into(gate, levels, name, blob, deadline, out, sizes)
     return out, gaps
+
+
+def _named_files(top, words):
+    """The words of a command that name a file inside top, as paths relative to top. The ignored
+    ones too: a command that names a file means to use it."""
+    out = []
+    base = os.path.realpath(str(top))
+    for word in words or ():
+        if len(word) > 4096 or any(c in word for c in "*?[$`"):
+            continue
+        for folder in (str(top),):
+            path = os.path.realpath(os.path.join(folder, os.path.expanduser(word)))
+            if path.startswith(base + "/") and os.path.isfile(path):
+                out.append(os.path.relpath(path, base))
+    return out[:MAX_WORKTREE_FILES]
+
+
+_DEADLINE = []
+
+
+def _budget(default):
+    """Seconds a step may take: its own limit, cut to what is left of the hook's one deadline."""
+    if not _DEADLINE:
+        return default
+    return max(0.2, min(default, _DEADLINE[0] - time.monotonic()))
+
+
+class OutOfTime(Exception):
+    """The Claude Code hook's deadline passed."""
+
+
+def text_check(text):
+    """[message] for secrets in the text of a command (a value it writes to a file and commits)."""
+    gate = _commit_gate()
+    if gate is None or not text:
+        return []
+    return ["%s  (the command text)  %s" % (rule, message)
+            for level, line, col, rule, message in gate.scan_bytes("command", text.encode("utf-8", "replace"),
+                                                                   secrets_only=True) if level == "HARD"]
 
 
 def patch_check(files, folder):
@@ -992,13 +1578,15 @@ def patch_check(files, folder):
     return out
 
 
-def gate_check(top, index, fp, mode, worktree=None):
+def gate_check(top, index, fp, mode, worktree=None, named=()):
     """Everything that blocks a commit from this index of top: review findings (the stamp for fp
     and the ledger), secrets and conflict markers. {"held", "notes", "gaps", "state", "info"};
     held and notes are messages, gaps what could not be checked."""
+    if _DEADLINE and time.monotonic() > _DEADLINE[0]:
+        raise OutOfTime()
     staged = staged_blobs(top, index)
     state, info, lines = review_check(top, fp, staged, quiet=mode == "quiet")
-    content, gaps = content_check(top, index, staged, worktree)
+    content, gaps = content_check(top, index, staged, worktree, named=named)
     gate = _commit_gate()
     levels = _levels(top, gate) if gate is not None else {}
     review_warn = levels.get("security_review") == "warn"
@@ -1019,13 +1607,50 @@ REDIRECTS = {"<", ">", ">>", ">&", "<&", "&>", "&>>", ">|", "<<", "<<<", "<>", "
 KEYWORDS = {"if", "then", "else", "elif", "do", "while", "until", "!", "{", "}", "time", "done", "fi"}
 # Programs that run the command after them. The words up to the next command the hook knows
 # (git, a shell, eval, an interpreter...) are their own options.
-WRAPPERS = {"command", "exec", "nohup", "builtin", "nice", "sudo", "doas", "timeout", "stdbuf", "ionice", "chronic",
-            "caffeinate", "unbuffer", "setsid", "flock", "nocorrect", "noglob", "function", "coproc", "arch"}
+WRAPPERS = {"command", "exec", "nohup", "builtin", "nice", "sudo", "doas", "timeout", "gtimeout", "stdbuf", "ionice",
+            "chronic", "caffeinate", "unbuffer", "setsid", "flock", "nocorrect", "noglob", "function", "coproc", "arch",
+            "time", "xcrun", "rlwrap", "torsocks", "proxychains", "proxychains4", "chrt", "taskset", "nsenter",
+            "firejail", "sandbox-exec", "with-contenv", "dotenv", "direnv"}
 # Programs that run a command whose arguments they make up: what they run cannot be read here.
-RUNNERS = {"xargs", "parallel", "find", "watch", "entr", "fd", "script"}
+RUNNERS = {"xargs", "parallel", "find", "watch", "entr", "fd", "script", "flatpak-spawn"}
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "mksh", "fish", "busybox", "ash", "csh", "tcsh"}
 INTERPRETER = re.compile(r"^(?:python[0-9.]*|pypy[0-9.]*|node|nodejs|deno|bun|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|"
-                         r"osascript|tclsh|lua[0-9.]*|Rscript|awk|gawk)$")
+                         r"osascript|tclsh|lua[0-9.]*|Rscript|awk|gawk|expect|wish|swift|groovy|jshell|pwsh)$")
+# Programs that run steps from a file in the folder (a Makefile, package.json scripts...): what they
+# run is read from that file, and one that names git is unreadable here.
+TASK_RUNNERS = {"make": ("Makefile", "makefile", "GNUmakefile"), "gmake": ("Makefile", "makefile", "GNUmakefile"),
+                "npm": ("package.json",), "pnpm": ("package.json",), "yarn": ("package.json",), "npx": ("package.json",),
+                "bun": ("package.json",), "just": ("justfile", "Justfile", ".justfile"), "rake": ("Rakefile",),
+                "task": ("Taskfile.yml", "Taskfile.yaml"), "tox": ("tox.ini",), "nox": ("noxfile.py",),
+                "invoke": ("tasks.py",), "poe": ("pyproject.toml",), "cargo": ("Cargo.toml",), "mise": (".mise.toml",)}
+# Programs that write files: run before a commit that skips the git hook, what they write cannot
+# be seen in advance.
+FILE_WRITERS = {"cp", "mv", "tee", "dd", "truncate", "install", "rsync", "ln", "patch", "unzip", "tar", "curl", "wget",
+                "base64", "openssl", "printf", "sponge"}
+# git config keys whose value is a program git runs, or that change which config or hooks apply.
+PROGRAM_KEY = re.compile(r"(?i)^(?:core\.fsmonitor|core\.hookspath|core\.editor|core\.pager|core\.sshcommand|"
+                         r"core\.askpass|core\.gitproxy|core\.worktree|sequence\.editor|diff\.external|"
+                         r"diff\..+\.(?:command|textconv)|filter\..+|merge\..+\.driver|credential\..*helper|"
+                         r"gpg\..*program|alias\..+|include\..+|includeif\..+|uploadpack\..+|receive\..+|"
+                         r"remote\..+\.(?:uploadpack|receivepack|vcs)|protocol\..+|ssh\.variant|init\.templatedir)$")
+# Text that names a commit made without the git hook, for a command where no commit could be read.
+SKIP_TEXT = re.compile(r"(?s)commit.*(?:--no-verify|\s-[A-Za-z]*n\b|hookspath|AI_HYGIENE_SKIP|AI_GATE_BYPASS)|"
+                       r"(?:--no-verify|hookspath|AI_HYGIENE_SKIP|AI_GATE_BYPASS).*commit", re.I)
+# Text that runs git to write a commit or skip its hook, in an argument of a program this hook
+# does not model (awk system(), vim -c "!...", a tool's own option): the command gets the full gate.
+RAW_GIT = re.compile(r"(?is)\bgit\b.*\b(?:commit|merge|cherry-pick|rebase|am|update-ref|commit-tree|pull|reset|stash|"
+                     r"revert|push)\b|--no-verify|hookspath|AI_HYGIENE_SKIP")
+# Programs that only print or match their arguments: text in them is data.
+TEXT_SAFE = {"echo", "printf", "grep", "egrep", "fgrep", "rg", "ag", "ack", "cat", "less", "more", "head", "tail",
+             "wc", "sort", "uniq", "man", "which", "type", "test", "[", "true", "false", "ls", "jq", "cut", "tr",
+             "column", "diff", "cmp", "file", "stat", "pwd", "date", "basename", "dirname", "realpath", "read",
+             "export", "local", "declare", "set", "unset", "shift", "return", "exit", "cd", "pushd", "popd", "wait"}
+# Text that takes untracked files into a commit: with it, an unreadable command's check covers them.
+UNTRACKED_TEXT = re.compile(r"\badd\b[^;&|]*(?:\s-[A-Za-z]*[Af]|\s--all|\s--force|\s\.(?:\s|$|/)|\s:/|\s\*)|"
+                            r"\bstash\b[^;&|]*(?:\s-[A-Za-z]*[ua]\b|--include-untracked|--all)")
+# Programs that fake a terminal, the way to answer the owner's prompts.
+PTY_PROGRAMS = {"script", "expect", "unbuffer", "pty", "empty", "socat", "ptyrun", "zpty", "tmux", "screen",
+                "autoexpect", "dtach", "abduco"}
 CODE_FLAGS = {"-c", "-e", "-E", "--eval", "-r", "-p", "--print"}
 # Inline code that may start git: the hook treats it as unreadable.
 CODE_SIGNAL = re.compile(r"(?i)git|commit|subprocess|system|exec|spawn|popen|child_process|shell|`")
@@ -1052,8 +1677,13 @@ ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 VARIABLE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
 # What only the owner decides, in a terminal: accepting a finding, the ledger itself, and the
 # switches that turn the gate down for a repository.
-OWNER_ONLY = re.compile(r"(?is)\breview\b.*--accept|review-ledger|harness-exclude|harness\.off|\.ai-rules/trusted"
-                        r"|\bharness\s+trust\b")
+OWNER_ONLY = re.compile(r"(?is)\breview\b.*--(?:accept|repair)|review-ledger|repair-ledger|harness-exclude|harness\.off"
+                        r"|\.ai-rules/trusted|\bharness\s+(?:un)?trust\b|ai-dotfiles-(?:approved|pushed)|AI_GATE_BYPASS"
+                        r"|\bopenpty\b|\bforkpty\b|\bimport\s+pty\b|\bpty\.spawn\b|\bnode-pty\b")
+# A write of any kind: a redirection into a file, or a program or flag that changes files.
+WRITE_WORD = re.compile(r"(?:^|[\s;&|(])(?:rm|rmdir|mv|cp|ln|tee|touch|truncate|dd|install|chmod|chown|chflags|xattr|"
+                        r"unlink|shred|sed|perl|ruby|python[0-9.]*|node|awk|gawk|vi|vim|nano|ed|ex|"
+                        r"rsync|tar|unzip|curl|wget|open|osascript|sh|bash|zsh)\b|>")
 _MISSING = object()
 
 
@@ -1159,9 +1789,12 @@ def _writes(sub, args, folder):
     if sub in ("push", "fetch"):
         return bool(plain) and plain[0] in (".", "./")
     if sub == "config":
-        text = " ".join(args).lower()
-        return (any(k in text for k in ("alias.", "hookspath", "include", "core.worktree"))
-                and not any(a in ("--get", "--get-all", "--get-regexp", "--list", "-l", "--show-origin") for a in args))
+        if any(a in ("--get", "--get-all", "--get-regexp", "--list", "-l", "--show-origin", "--show-scope", "--get-urlmatch")
+               for a in args) or (args[:1] and args[0] in ("get", "list")):
+            return False
+        keys = [a.split("=", 1)[0] for a in args if not a.startswith("-")]
+        return any(PROGRAM_KEY.match(k) for k in keys) or any(k in " ".join(args).lower()
+                                                              for k in ("alias.", "hookspath", "include"))
     return False
 
 
@@ -1185,6 +1818,11 @@ class _Reader:
         self.other = []
         self.moved = False
         self.functions = set()
+        self.hashed = {}
+        self.wrote = False
+        self.unreadable = False
+        self.created = []
+        self.words = []
 
     def expand(self, word):
         """word with $NAME and ${NAME} filled in from what the command set, or None when it holds
@@ -1196,7 +1834,8 @@ class _Reader:
         out = VARIABLE.sub(lambda m: self.vars.get(m.group(1) or m.group(2), "\0"), word)
         return None if "\0" in out or "$" in out else out
 
-    def opaque(self, folder=_MISSING):
+    def opaque(self, folder=_MISSING, narrow=False):
+        self.unreadable = self.unreadable or not narrow
         self.actions.append({"kind": "opaque", "folder": self.folder if folder is _MISSING else folder, "env": {}})
 
     def run(self, command, depth=0):
@@ -1215,6 +1854,11 @@ class _Reader:
                 self.simple(words, redirs, depth)
 
     def simple(self, words, redirs, depth):
+        self.words.extend(words)
+        self.words.extend(t for op, t in redirs if op in (">", ">>", ">|", "&>", "&>>", "<>"))
+        if any(op in (">", ">>", ">|", "&>", "&>>", "<>") and target not in ("/dev/null", "/dev/stderr", "/dev/stdout")
+               and not target.isdigit() and target != "-" for op, target in redirs):
+            self.wrote = True
         env, i = {}, 0
         while i < len(words) and ASSIGNMENT.match(words[i]):
             name, _, value = words[i].partition("=")
@@ -1226,7 +1870,7 @@ class _Reader:
                     self.vars.pop(name, None)
                 else:
                     self.vars[name] = value
-                if name.startswith("GIT_"):
+                if name.startswith("GIT_") or name == "CDPATH":
                     self.exported[name] = value
             return
         self.command(words[i:], env, redirs, depth)
@@ -1261,10 +1905,33 @@ class _Reader:
             self.opaque()
             return
         first = self.expand(words[0])
-        if first is None:
-            self.opaque()                 # the program is a variable or a command substitution
+        if first is None or any(c in first for c in "*?["):
+            self.opaque()                 # the program is a variable, a command substitution or a glob
             return
+        if first in self.hashed:
+            first = self.hashed[first]
         name, rest = os.path.basename(first), words[1:]
+        if name == "hash" and "-p" in rest:
+            at = rest.index("-p")
+            if at + 2 < len(rest):
+                self.hashed[rest[at + 2]] = rest[at + 1]
+            self.opaque()
+            return
+        if name in FILE_WRITERS or (name in ("sed", "gsed", "perl", "ruby") and any(
+                a.startswith("-i") or a.startswith("--in-place") or (a.startswith("-") and not a.startswith("--")
+                                                                     and "i" in a[1:] and name != "sed")
+                for a in rest)) or (name in ("sed", "gsed") and any(a.startswith("-") and "i" in a[1:]
+                                                                    and not a.startswith("--") for a in rest)):
+            self.wrote = True
+        if name not in TEXT_SAFE and name not in SHELLS and name not in WRAPPERS and not GIT_NAME.match(name) \
+                and name not in RUNNERS and name not in TASK_RUNNERS and name != "eval" \
+                and any(RAW_GIT.search(w) for w in rest):
+            self.opaque()
+            return
+        if name not in SHELLS and name not in WRAPPERS and not GIT_NAME.match(name) and not INTERPRETER.match(name):
+            real = self.real_program(first)
+            if real and GIT_NAME.match(os.path.basename(real)):
+                name = os.path.basename(real)
         if name in ("export", "declare", "typeset", "local", "readonly"):
             for word in rest:
                 if ASSIGNMENT.match(word):
@@ -1279,8 +1946,15 @@ class _Reader:
                 self.folder = self.vars["HOME"]
             else:
                 target = self.expand(args[0])
-                self.folder = None if target is None or self.folder is None else os.path.join(
-                    self.folder, os.path.expanduser(target))
+                cdpath = "CDPATH" in env or "CDPATH" in self.exported or "CDPATH" in self.vars or os.environ.get("CDPATH")
+                if target is not None and cdpath and not target.startswith(("/", "./", "../", "~")) \
+                        and target not in (".", ".."):
+                    target = None             # CDPATH may send it anywhere
+                self.folder = None if target is None or self.folder is None else os.path.normpath(os.path.join(
+                    self.folder, os.path.expanduser(target)))
+                if self.folder is not None and os.path.isdir(self.cwd) and not os.path.isdir(self.folder) and not any(
+                        self.folder == c or self.folder.startswith(c.rstrip("/") + "/") for c in self.created):
+                    self.folder = None        # a folder that is not there (yet): which repository is unknown
             return
         if name == "eval":
             if any(self.expand(w) is None for w in rest):
@@ -1288,10 +1962,12 @@ class _Reader:
             else:
                 self.run(" ".join(rest), depth + 1)
             return
-        if name in ("source", ".", "alias") or name in RUNNERS:
+        if name in ("source", ".", "alias", "hash") or name in RUNNERS:
             if name in ("source", ".") or any(GIT_NAME.match(os.path.basename(w)) or "$" in w or "`" in w
                                               or os.path.basename(w) in SHELLS or w == "eval" for w in rest):
-                self.opaque()
+                # xargs git add: what it adds comes from its input, not from anything untracked.
+                self.opaque(narrow=name in RUNNERS and not any(os.path.basename(w) in SHELLS or w == "eval"
+                                                               or "$" in w or "`" in w for w in rest))
             return
         if name == "env":
             self.env_command(rest, env, redirs, depth)
@@ -1331,15 +2007,36 @@ class _Reader:
                 if a[:2] in CODE_FLAGS and len(a) > 2 and not a.startswith("--"):
                     code = a[2:]
                     break
+            files = [a for a in rest if not a.startswith("-")]
             if code is not None and CODE_SIGNAL.search(code):
                 self.opaque()
-            elif code is None and not [a for a in rest if not a.startswith("-")] and name not in ("awk", "gawk"):
+            elif code is None and not files and name not in ("awk", "gawk"):
                 self.opaque()             # code from stdin
+            elif code is None and files and name not in ("awk", "gawk"):
+                self.script(files[0], shell=True)
+            return
+        if name in TASK_RUNNERS:
+            base = self.folder or self.cwd
+            named = [rest[j + 1] for j, a in enumerate(rest[:-1]) if a in ("-f", "--file", "--makefile")]
+            for found in named or TASK_RUNNERS[name]:
+                self.script(os.path.join(base, found) if not os.path.isabs(found) else found, shell=True)
             return
         if "/" in first:
             self.script(first)
         if GIT_NAME.match(name):
             self.git(name, rest, env, redirs, depth)
+
+    def real_program(self, word):
+        """The real path of the program a word runs (a link followed), or None."""
+        try:
+            if "/" in word:
+                path = os.path.join(self.folder or self.cwd, os.path.expanduser(word))
+            else:
+                safe = os.pathsep.join(p for p in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(p))
+                path = shutil.which(word, path=safe or "/usr/bin:/bin")
+            return os.path.realpath(path) if path and os.path.lexists(path) else None
+        except (OSError, ValueError):
+            return None
 
     def env_command(self, rest, env, redirs, depth):
         env = dict(env)
@@ -1393,7 +2090,9 @@ class _Reader:
         env = dict(self.exported, **env)
         folder, git_dir, work_tree = self.folder, None, None
         inline, unknown_aliases = {}, False
-        skips = "AI_HYGIENE_SKIP" in env or any(k.startswith("GIT_CONFIG") for k in env)
+        skips = "AI_HYGIENE_SKIP" in env or "AI_GATE_BYPASS" in env or any(k.startswith("GIT_CONFIG") for k in env)
+        program = any(k.startswith(("GIT_CONFIG", "GIT_EXEC_PATH", "GIT_SSH", "GIT_EDITOR", "GIT_SEQUENCE_EDITOR",
+                                    "GIT_PAGER", "GIT_ASKPASS", "GIT_EXTERNAL_DIFF", "GIT_TEMPLATE_DIR")) for k in env)
         if any(k.startswith(("GIT_CONFIG", "GIT_EXEC_PATH")) for k in env):
             unknown_aliases = True
         if any(v is None for k, v in env.items() if k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")):
@@ -1425,6 +2124,8 @@ class _Reader:
                         continue
                     key, _, setting = value.partition("=")
                     key = key.lower()
+                    if PROGRAM_KEY.match(key):
+                        program = True
                     if key.startswith("alias."):
                         inline[key[len("alias."):]] = setting if opt == "-c" else None
                     if "hookspath" in key:
@@ -1468,10 +2169,21 @@ class _Reader:
             self.opaque(folder)           # an alias chain that does not end
             return
         target = {"folder": folder, "git_dir": git_dir, "work_tree": work_tree, "env": env, "skips": skips}
+        if program:
+            # A setting that names a program git runs (an fsmonitor, a filter, an editor, hooks
+            # elsewhere), on any git command: it runs what this hook cannot see.
+            self.actions.append(dict(target, kind="write", sub="config", untracked=False))
+        if _changes_index(sub, subargs):
+            self.wrote = True             # the index a later commit records is not the one here now
+        if sub == "worktree" and "add" in subargs:
+            plain = [a for a in subargs[subargs.index("add") + 1:] if not a.startswith("-")]
+            if plain:
+                self.created.append(os.path.normpath(os.path.join(folder or self.cwd, os.path.expanduser(plain[0]))))
         if sub == "commit":
             options = _commit_options(subargs)
             self.actions.append(dict(target, kind="commit", options=options, adds=list(self.adds),
-                                     other=list(self.other), opaque=options["from_file"] or self.adds_opaque))
+                                     other=list(self.other), opaque=options["from_file"] or self.adds_opaque,
+                                     after_write=self.wrote))
         elif sub in ("add", "stage"):
             if any(a.startswith("--pathspec-from-file") for a in subargs):
                 self.adds_opaque = True
@@ -1486,10 +2198,31 @@ class _Reader:
             self.other.append((folder, sub))
 
 
+def _changes_index(sub, args):
+    """True for git commands that change the index or tracked files in ways a commit later in the
+    same command records and this hook cannot replay in advance."""
+    if sub == "stash":
+        return any(a in ("pop", "apply", "branch") for a in args[:1])
+    if sub == "restore":
+        return any(a in ("-S", "--staged") or a.startswith(("--source", "-s")) for a in args)
+    if sub == "apply":
+        return any(a in ("--cached", "--index") for a in args)
+    if sub == "checkout":
+        return "--" in args and args.index("--") > 0 and not args[0].startswith("-")
+    return sub in ("read-tree", "update-index", "mv", "checkout-index")
+
+
 def analyze(command, cwd, aliases=None):
     """(actions, moved) for a shell command: see _Reader. moved: it changes folder on the way."""
     reader = _Reader(cwd, aliases)
     reader.run(command)
+    named = [w for w in reader.words if w and not w.startswith("-") and "\0" not in w]
+    wide = reader.unreadable or bool(UNTRACKED_TEXT.search(command))
+    for action in reader.actions:
+        action.setdefault("named", named)
+        action.setdefault("wide", wide)
+        if action.get("after_write"):
+            action.setdefault("text", command[:200_000])
     return reader.actions, reader.moved
 
 
@@ -1516,21 +2249,100 @@ def repo_aliases(folder):
     return out
 
 
-def owner_only(command):
-    """The hold-back message for a command that takes a decision only the owner makes, else None."""
-    words = " ".join(w for ws in (_simple_commands(command) or []) for w in ws)
-    if not (OWNER_ONLY.search(command) or OWNER_ONLY.search(words)):
+def _owner_paths():
+    """Real paths of what only the owner changes: the shared folder, which holds harness-exclude,
+    trusted, harness.off and the ledger copies."""
+    return [os.path.realpath(str(SHARED))]
+
+
+def _glob_targets(word, folder):
+    """The existing paths a word with a glob, ~ or a variable reaches, read the way the shell would."""
+    import glob
+    text = os.path.expandvars(os.path.expanduser(word))
+    if not text:
+        return []
+    base = text if os.path.isabs(text) else os.path.join(folder or "/", text)
+    if not any(c in text for c in "*?["):
+        return [base]
+    try:
+        return glob.glob(base)[:50]
+    except (OSError, ValueError, re.error):
+        return []
+
+
+def owner_only(command, cwd=None):
+    """The hold-back message for a command that takes a decision only the owner makes, else None:
+    accepting findings, the ledger, harness trust, harness-exclude, harness.off, a write to
+    anything under ~/.ai-rules (by name, glob or redirection), a program that fakes a terminal
+    (script, expect...), or harness run through a variable or a glob."""
+    parsed = _parse(command) or []
+    words = " ".join(w for ws, _ in parsed for w in ws)
+    hit = OWNER_ONLY.search(command) or OWNER_ONLY.search(words)
+    if not hit:
+        programs = []
+        for ws, redirs in parsed:
+            ws = [w for w in ws if not ASSIGNMENT.match(w)]
+            i = 0
+            while i < len(ws) and (ws[i] in KEYWORDS or os.path.basename(ws[i]) in WRAPPERS or ws[i].startswith("-")):
+                i += 1
+            if i < len(ws):
+                programs.append((os.path.basename(ws[i]), ws[i], ws[i + 1:]))
+        owner = _owner_paths()
+        writes = bool(WRITE_WORD.search(command))
+        for name, word, args in programs:
+            if name in PTY_PROGRAMS:
+                hit = True
+            elif (name == "harness" or "harness" in word) and any(re.search(r"[$`*?\[]", a) for a in args):
+                hit = True
+            elif re.search(r"[$`*?\[]", word) and "harness" in command:
+                hit = True                # h=harness; $h trust
+        if not hit and writes and re.search(r"ai-rules|ai-dotfiles-|[*?\[]", command):
+            for ws, redirs in parsed:
+                for word in list(ws) + [t for _, t in redirs]:
+                    if ("ai-rules" in word and word[:1] in ("~", "/", "$")) or "ai-dotfiles-" in os.path.basename(word):
+                        hit = True
+                        break
+                    if not re.search(r"[*?\[$~]|ai-rules|ai-dotfiles-", word):
+                        continue
+                    for target in _glob_targets(word, cwd):
+                        real = os.path.realpath(target)
+                        if (any(real == o or real.startswith(o + "/") for o in owner)
+                                or os.path.basename(real).startswith("ai-dotfiles-")):
+                            hit = True
+                            break
+                    if hit:
+                        break
+                if hit:
+                    break
+    if not hit:
         return None
-    return ("Held back: this command accepts review findings, changes the review ledger, or changes which "
-            "repositories the commit gate trusts or leaves out (harness review --accept, harness trust, "
-            "harness-exclude, harness.off). Those are the owner's decisions: ask them to run it themselves in a "
-            "terminal. To lift a block yourself, fix the finding and review again with /precommit.")
+    return ("Held back: this command accepts review findings, changes the review ledger, writes under ~/.ai-rules, "
+            "fakes a terminal, or changes which repositories the commit gate trusts or leaves out (harness review "
+            "--accept, harness trust, harness-exclude, harness.off, AI_GATE_BYPASS). Those are the owner's decisions: "
+            "ask them to run it themselves in a terminal. To lift a block yourself, fix the finding and review again "
+            "with /precommit.")
 
 
 # --- the Claude Code hook: checking what a command commits -----------------------------------
 
 def _held(top, messages):
-    return "Commit held back in %s by the pre-commit gate.\n%s" % (top, "\n".join(messages))
+    return "Commit held back in %s by the pre-commit gate.\n%s%s" % (top, "\n".join(messages), _pending_note(top))
+
+
+def _pending_note(top):
+    """A line for a repository that a harness-exclude line added during a live Claude Code
+    session would leave out: such a line does not count for the gate until the owner confirms."""
+    try:
+        pending = [l.strip() for l in unconfirmed("harness-exclude")]
+        if not pending:
+            return ""
+        patterns = [str(project.canonical(os.path.expanduser(l))) for l in pending if not any(c in l for c in "*?[")]
+        if project.is_excluded(Path(top), patterns, skip_file=False):
+            return ("\nA harness-exclude line for this repository was added during a live Claude Code session, so the "
+                    "gate does not honour it yet: it counts once every session that was open then has ended.")
+    except Exception:
+        pass
+    return ""
 
 
 def _commit_notes(top, fp, current, result):
@@ -1564,20 +2376,30 @@ def check_commit(commit):
     folder, options = commit["folder"], commit["options"]
     if options["dry_run"]:
         return None
-    top = toplevel(folder)
+    skips = options.get("no_verify") or commit.get("skips")
+    top, failed = _top(folder)
     if top is None:
+        if failed and skips:
+            return True, _held(folder, [_gaps_message(folder, ["git did not answer whether this is a repository"])])
         return None
     mode = gate_mode(top)
     if mode == "off":
         return None
     if mode == "on":
         prune(top)
-    skips = options.get("no_verify") or commit.get("skips")
+    if commit.get("after_write") and skips:
+        # Files written earlier in the same command are not on disk yet: what the command itself
+        # says is read for secrets, and the commit is checked as one the hook cannot read.
+        found = text_check(commit.get("text") or "")
+        return True, _held(top, found + [
+            "this command changes files or the index and then commits without the git pre-commit hook, so what it "
+            "commits cannot be checked in advance (the reference-transaction hook checks it as the branch moves). Run "
+            "the edit first, then commit in a command of its own."])
     current = fingerprint(top)
     same = [x for f, x in commit.get("other", []) if toplevel(f) == top]
     adds = [(f, args) for f, args in commit.get("adds", []) if toplevel(f) == top]
     if same or commit.get("opaque"):
-        result = gate_check(top, None, current, mode, worktree="all")
+        result = gate_check(top, None, current, mode, worktree=_scope(commit), named=commit.get("named") or ())
         if result["held"]:
             return True, _held(top, result["held"])
         if result["gaps"] and skips:
@@ -1600,17 +2422,17 @@ def check_commit(commit):
         _with_commit_index(top, folder, options, adds, judge)
         if out[0] is None:
             log({"event": "no-fingerprint", "folder": str(folder)})
-            result = gate_check(top, None, current, mode, worktree="all")
+            result = gate_check(top, None, current, mode, worktree=_scope(commit), named=commit.get("named") or ())
             if result["held"]:
                 return True, _held(top, result["held"])
+            why = WHY[0] if WHY else "git could not build the index"
             if skips:
-                return True, _held(top, [_gaps_message(top, ["a filter in this repository's git config, or git was "
-                                                             "too slow, so what this commit records is unknown"])])
+                return True, _held(top, [_gaps_message(top, [why + ", so what this commit records is unknown"])])
             if mode == "quiet":
                 return None
-            return False, ("Review gate note for %s: the gate could not work out what this commit records (a filter "
-                           "in this repository's git config, or git was too slow), so it was not checked. Stage the "
-                           "changes on their own first, then /precommit." % top)
+            return False, ("Review gate note for %s: the gate could not work out in advance what this commit records: "
+                           "%s. The git pre-commit hook checks it when it runs. To have it reviewed first, stage the "
+                           "changes on their own, then /precommit." % (top, why))
         fp, result = out[0]
     else:
         fp = current
@@ -1629,6 +2451,26 @@ def check_commit(commit):
         return (False, "\n".join(result["notes"])) if result["notes"] else None
     notes = _commit_notes(top, fp, current, result)
     return (False, "\n".join(notes)) if notes else None
+
+
+def _scope(action):
+    """How much of the working tree an unreadable command may take: "all" (untracked files too)
+    when it says so (add -A, stash -u) or cannot be read at all, else "named" (tracked files and
+    the files it names)."""
+    return "all" if action.get("wide", True) else "named"
+
+
+def _top(folder):
+    """(top, failed): the repository holding folder, or None; failed when git did not answer (too
+    slow, or missing), which is not the same as "not a repository"."""
+    if not os.path.isdir(str(folder)):
+        return None, False
+    r = _git(folder, "rev-parse", "--show-toplevel")
+    if r is None:
+        return None, True
+    if r.returncode != 0 or not r.stdout.strip():
+        return None, False
+    return Path(r.stdout.strip()), False
 
 
 def _resolve(action, cwd):
@@ -1667,7 +2509,7 @@ def run_checks(actions, cwd, moved=False):
     """(held, notes): the messages for what the actions of one shell command may commit."""
     held, notes = [], []
     plans = {}                            # top -> {"worktree": level, "indexes": set(), "skips": bool}
-    rank = {None: 0, "tracked": 1, "all": 2}
+    rank = {None: 0, "tracked": 1, "named": 2, "all": 3}
     cwd_top, committed = [], set()
 
     def at_cwd():
@@ -1675,29 +2517,44 @@ def run_checks(actions, cwd, moved=False):
             cwd_top.append(toplevel(cwd))
         return cwd_top[0]
 
-    def plan(top, level, skips, index=None):
-        p = plans.setdefault(top, {"worktree": None, "indexes": set(), "skips": False})
+    def plan(top, level, skips, index=None, named=()):
+        p = plans.setdefault(top, {"worktree": None, "indexes": set(), "skips": False, "named": []})
+        p["named"].extend(n for n in named or () if n not in p["named"])
         if rank[level] > rank[p["worktree"]]:
             p["worktree"] = level
         p["skips"] = p["skips"] or skips
         if index:
             p["indexes"].add(index)
 
+    unknown_repo = []
     for action in actions:
+        if _DEADLINE and time.monotonic() > _DEADLINE[0]:
+            raise OutOfTime()
+        kind = action["kind"]
+        may_skip = kind != "commit" or action["options"].get("no_verify") or action.get("skips")
+        if action.get("folder") is None and may_skip and kind != "patch":
+            # cd to a variable, a command substitution, a CDPATH name or a folder that is not there:
+            # which repository this works in is unknown, and the cwd repository is no stand-in.
+            unknown_repo.append(action)
+            continue
         folder, index, unknown = _resolve(action, cwd)
-        top = toplevel(folder)
+        top, failed = _top(folder)
+        if top is None and failed and may_skip:
+            held.append(_held(folder, [_gaps_message(folder, ["git did not answer whether this is a repository"])]))
+            continue
         if top is None:
             # Not a repository yet (`git worktree add ../wt && cd ../wt`), or a folder the hook
             # could not work out: the files it can take come from here.
             top, unknown = at_cwd(), True
         if top is None:
             continue
-        kind = action["kind"]
         if kind == "commit" and not unknown and index is None:
             committed.add(top)
             commit = dict(action, folder=folder)
             try:
                 result = check_commit(commit)
+            except OutOfTime:
+                raise
             except Exception:
                 log({"event": "error", "error": traceback.format_exc()})
                 result = _failed(top, commit["options"].get("no_verify") or action.get("skips"))
@@ -1709,10 +2566,16 @@ def run_checks(actions, cwd, moved=False):
             if found:
                 held.append(_held(top, [m for _, m in found]))
             continue
-        level = "all" if (kind == "opaque" or unknown or action.get("opaque") or action.get("untracked")) else "tracked"
+        level = _scope(action) if (kind == "opaque" or unknown or action.get("opaque")) else \
+            "all" if action.get("untracked") else "tracked"
         if kind == "commit":
-            level = "all" if unknown else None
-        plan(top, level, True, index)
+            level = _scope(action) if unknown else None
+        plan(top, level, True, index, action.get("named"))
+    if unknown_repo:
+        held.append("Held back: this command changes to a folder the hook cannot work out (a variable, a command "
+                    "substitution, CDPATH, or a folder that is not there yet) and then runs git in a way that may "
+                    "commit without the git pre-commit hook, so the commit gate cannot tell which repository to check. "
+                    "cd to the repository by its path first, then run the git commands directly.")
     if moved and at_cwd() is not None and at_cwd() not in committed:
         # A cd inside a subshell ends with it; the commands after it run here again.
         plan(at_cwd(), None, True)
@@ -1723,7 +2586,7 @@ def run_checks(actions, cwd, moved=False):
                 continue
             checks = [(None, p["worktree"])] + [(index, None) for index in sorted(p["indexes"])]
             for index, level in checks:
-                result = gate_check(top, index, fingerprint(top, index=index), mode, worktree=level)
+                result = gate_check(top, index, fingerprint(top, index=index), mode, worktree=level, named=p["named"])
                 if result["held"] or result["gaps"]:
                     lines = list(result["held"]) + ([_gaps_message(top, result["gaps"])] if result["gaps"] else [])
                     held.append("Held back in %s: this command may write a commit without the git pre-commit hook "
@@ -1732,6 +2595,8 @@ def run_checks(actions, cwd, moved=False):
                                 + "\nRun the git commands directly (plain git add and git commit), after fixing what "
                                   "is listed.")
                     break
+        except OutOfTime:
+            raise
         except Exception:
             log({"event": "error", "error": traceback.format_exc()})
             held.append(_failed(top, True)[1])
@@ -1762,6 +2627,42 @@ def log(record):
         pass
 
 
+HOOK_DEADLINE = 20
+
+
+class _HookClock:
+    """One deadline for every check of one Claude Code hook run (the hook itself may take 30 s,
+    and Claude Code lets a command run when a hook times out). Past it, OutOfTime, raised between
+    steps and, through a timer, in the middle of one."""
+
+    def __init__(self, seconds):
+        self.seconds = seconds
+        self.armed = False
+
+    def __enter__(self):
+        _DEADLINE[:] = [time.monotonic() + self.seconds]
+        if threading.current_thread() is threading.main_thread():
+            import signal
+
+            def fire(signum, frame):
+                raise OutOfTime()
+            try:
+                self.old = signal.signal(signal.SIGALRM, fire)
+                signal.setitimer(signal.ITIMER_REAL, self.seconds + 0.5)
+                self.armed = True
+            except (ValueError, OSError):
+                pass
+        return self
+
+    def __exit__(self, *exc):
+        _DEADLINE[:] = []
+        if self.armed:
+            import signal
+            signal.setitimer(signal.ITIMER_REAL, 0)
+            signal.signal(signal.SIGALRM, self.old)
+        return False
+
+
 def hook(stdin, default_cwd=None):
     """PreToolUse on Bash. 2 with the reason on stderr holds the command back; 0 lets it run, with
     any warning as a systemMessage on stdout.
@@ -1783,7 +2684,7 @@ def hook(stdin, default_cwd=None):
             return 0
         cwd = payload.get("cwd")
         cwd = cwd if isinstance(cwd, str) and cwd.startswith("/") else default_cwd or os.getcwd()
-        refused = owner_only(command)
+        refused = owner_only(command, cwd)
         if refused:
             sys.stderr.write(refused + "\n")
             return 2
@@ -1792,18 +2693,132 @@ def hook(stdin, default_cwd=None):
         except Exception:
             log({"event": "error", "error": traceback.format_exc()})
             actions, moved = ([{"kind": "opaque", "folder": cwd, "env": {}}] if "git" in command else []), False
+        marker = _allow_note(command)
         if not actions:
+            if marker:
+                print(json.dumps({"systemMessage": marker}))
             return 0
-        held, notes = run_checks(actions, cwd, moved)
+        try:
+            with _HookClock(HOOK_DEADLINE):
+                held, notes = run_checks(actions, cwd, moved)
+        except OutOfTime:
+            log({"event": "deadline", "command": command[:200]})
+            may_skip = any(a["kind"] != "commit" or a["options"].get("no_verify") or a.get("skips") for a in actions)
+            if may_skip:
+                sys.stderr.write("Held back: the commit gate ran out of time (%d s) checking this command, which may "
+                                 "commit without the git pre-commit hook. Run the git commands directly, one at a time; "
+                                 "the git hooks check them.\n" % HOOK_DEADLINE)
+                return 2
+            print(json.dumps({"systemMessage": "The commit gate ran out of time checking this command; the git hooks "
+                                               "still check the commit."}))
+            return 0
         if held:
             sys.stderr.write("\n\n".join(held) + "\n")
             return 2
+        notes += [marker] if marker else []
         if notes:
             print(json.dumps({"systemMessage": "\n\n".join(notes)}))
         return 0
     except Exception:
         log({"event": "error", "error": traceback.format_exc()})
         return 0
+
+
+ALLOW_TEXT = "hygiene:allow-secret"
+
+
+def _allow_note(command):
+    """A note when a command writes the allow-secret marker: the owner should know where it went."""
+    if ALLOW_TEXT not in command:
+        return ""
+    targets = re.findall(r">>?\|?\s*([^\s;&|<>]+)", command)
+    try:
+        words = shlex.split(command, posix=True)
+    except ValueError:
+        words = []
+    for i, w in enumerate(words):
+        if w in ("tee", "sed", "gsed", "perl") or w.startswith("-i"):
+            targets.extend(x for x in words[i + 1:i + 4] if not x.startswith("-") and ALLOW_TEXT not in x
+                           and ("/" in x or "." in x))
+    names = sorted({_plain(t, 120) for t in targets if ALLOW_TEXT not in t})[:5]
+    return ("Review gate note: this command writes a %s marker%s. The gate honours it only on the same line, for a "
+            "local host or a sample value, and warns at every commit that uses it; the owner should check it."
+            % (ALLOW_TEXT, " into %s" % ", ".join(names) if names else ""))
+
+
+# --- the Claude Code guard and recorder hook ----------------------------------------------------
+
+OWNER_FILES = ("harness-exclude", "trusted", "harness.off")
+GIT_DIR_FILES = (LEDGER, "ai-dotfiles-approved-tree", "ai-dotfiles-pushed-scanned")
+
+
+def owner_file(path):
+    """True for a file only the owner changes: harness-exclude, trusted and harness.off in
+    ~/.ai-rules, anything under ~/.ai-rules/data (the ledger copies, session records), and the
+    gate's files in a git folder (the review ledger, the approved tree). Links are followed."""
+    try:
+        real = os.path.realpath(os.path.expanduser(str(path)))
+    except (OSError, ValueError):
+        return True
+    shared = os.path.realpath(str(SHARED))
+    if any(real == os.path.join(shared, n) for n in OWNER_FILES) or real.startswith(os.path.join(shared, "data") + "/"):
+        return True
+    name = os.path.basename(real)
+    return name in GIT_DIR_FILES or name.startswith("ai-dotfiles-approved")
+
+
+def _record_here(cwd):
+    """Read the review stamps of the repository holding cwd into the ledger now."""
+    top = toplevel(cwd) if cwd else None
+    if top is None or gate_mode(top) == "off" or _reviews_state(top) != "ok":
+        return
+    review_check(top, fingerprint(top), staged_blobs(top), quiet=True)
+
+
+def event_hook(stdin):
+    """The Claude Code hook for Write and Edit, SessionStart, Stop and SessionEnd. Before a Write
+    or Edit: hold back one on a file only the owner changes (owner_file); no Bash hook sees those
+    tools. After one under .harness/reviews: record the stamp in the ledger at once. At session
+    start: record what harness-exclude and trusted hold (confirmed_lines) and read the stamps;
+    at each stop the same, at session end forget the session. Exit 2 holds the tool call."""
+    try:
+        payload = json.load(stdin)
+    except (ValueError, UnicodeDecodeError):
+        return 0
+    if not isinstance(payload, dict):
+        return 0
+    event = payload.get("hook_event_name")
+    tool = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
+    cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
+    sid = payload.get("session_id")
+    try:
+        if event == "PreToolUse":
+            for key in ("file_path", "notebook_path", "path"):
+                value = tool.get(key)
+                if isinstance(value, str) and value and owner_file(value if os.path.isabs(value)
+                                                                  else os.path.join(cwd or "/", value)):
+                    sys.stderr.write("Held back: %s is a file only the owner changes (the review ledger, the commit "
+                                     "gate's files, harness-exclude, trusted, harness.off, or ~/.ai-rules/data). Ask the "
+                                     "owner to make this change in a terminal. To lift a block yourself, fix the finding "
+                                     "and review again with /precommit.\n" % _plain(value, 300))
+                    return 2
+            return 0
+        if event == "PostToolUse":
+            value = tool.get("file_path")
+            if isinstance(value, str) and "/.harness/reviews/" in value.replace("\\", "/") and value.endswith(".json"):
+                _record_here(os.path.dirname(value))
+            return 0
+        if event == "SessionStart":
+            session_start(sid, cwd)
+            _record_here(cwd)
+        elif event == "Stop":
+            session_touch(sid)
+            _record_here(cwd)
+        elif event == "SessionEnd":
+            session_end(sid)
+    except Exception:
+        log({"event": "error", "error": traceback.format_exc()})
+    return 0
 
 
 # --- harness review --------------------------------------------------------------------
@@ -1885,9 +2900,10 @@ def _status_lines(top, fp):
 
 def _accept_cli(top, ids, everything, out):
     """`harness review --accept ID[,ID...]` or `--accept-all`: the owner's decision, typed in a terminal."""
-    if not sys.stdin.isatty():
+    ok, why = owner_terminal()
+    if not ok:
         out("harness review --accept records your decision, as the owner, to accept the risk of a finding. Run it "
-            "yourself in a terminal; it asks you to confirm.")
+            "yourself in a terminal, outside Claude Code; it asks you to confirm (not run here: %s)." % why)
         return 2
     pending = accept(top, ids, everything, dry_run=True)
     if not pending:
@@ -1898,16 +2914,40 @@ def _accept_cli(top, ids, everything, out):
         out("  %s  %s (review %s)" % (key, _finding(e), e["stamp"][:12]))
     out("Accept the risk of %s as the owner? Type yes to confirm: " % (
         "this finding" if len(pending) == 1 else "these %d findings" % len(pending)))
+    # The answer comes from the terminal itself, never from a pipe into stdin.
     try:
-        answer = sys.stdin.readline()
+        fd = _owner_tty()
+        if fd is None:
+            raise OSError("no controlling terminal")
+        with os.fdopen(fd, "r") as tty:
+            answer = tty.readline()
     except (OSError, KeyboardInterrupt):
         answer = ""
     if answer.strip().lower() != "yes":
         out("review: nothing accepted")
         return 1
-    done = accept(top, [k for k, _ in pending])
+    try:
+        done = accept(top, [k for k, _ in pending])
+    except OwnerOnly as exc:
+        out("review: nothing accepted (%s)" % exc)
+        return 2
     out("review: accepted %d finding%s; commits that stage those files are no longer held by them" % (
         len(done), _plural(len(done))))
+    return 0
+
+
+def _repair_cli(top, out):
+    """`harness review --repair-ledger`: the owner puts the ledger and its copy back in step."""
+    ok, why = owner_terminal()
+    if not ok:
+        out("harness review --repair-ledger is the owner's to run, in a terminal outside Claude Code (not run "
+            "here: %s)." % why)
+        return 2
+    count = repair_ledger(top)
+    if count is None:
+        out("harness review: %s has no git folder for a ledger" % top)
+        return 1
+    out("review: the review ledger of %s and its copy agree again; %d finding%s open" % (top, count, _plural(count)))
     return 0
 
 
@@ -1921,7 +2961,7 @@ def _reject(top, fp):
         pass
 
 
-def cli(target, status_only=False, out=print, accept_ids=None, accept_all=False):
+def cli(target, status_only=False, out=print, accept_ids=None, accept_all=False, repair=False):
     """`harness review [--status | --accept ID[,ID...] | --accept-all] [DIR]`. Exit 0 done or
     nothing to do, 1 the stamp or the ledger blocks the commit, the review did not produce a valid
     stamp, or nothing was accepted, 2 Claude Code cannot run the review or may not (a repository
@@ -1932,6 +2972,8 @@ def cli(target, status_only=False, out=print, accept_ids=None, accept_all=False)
         return 3
     if accept_ids is not None or accept_all:
         return _accept_cli(top, accept_ids or [], accept_all, out)
+    if repair:
+        return _repair_cli(top, out)
     if excluded(top):
         out("review: %s is excluded from the engine (harness-exclude, .harness-skip or harness.off); nothing to do" % top)
         return 0
