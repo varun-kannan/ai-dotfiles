@@ -179,6 +179,7 @@ class Full(Sandbox):
         born_here(root)
         with open(root / ".harness" / "decisions.md", "a") as fh:
             fh.write("## Auth\n#42 use pg over mysql\n2026-11-18 use SQLite\n- keep REST\n")
+        generate.note_tool_write(root / ".harness" / "decisions.md")     # written through Claude Code's Edit tool
         git_init(root)
         r = generate.auto(root, "session")
         self.assertEqual(r["mode"], "full")

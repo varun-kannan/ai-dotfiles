@@ -39,14 +39,17 @@ IFS="$_ifs"; PATH="${_p:-/usr/bin:/bin}"; export PATH
 input="$(cat)"
 if [ -x "$0.local" ]; then printf '%s\n' "$input" | "$0.local" "$@" || exit $?; fi
 [ "${1:-}" = prepared ] || exit 0
-# Most updates in a rebase move HEAD alone: end those without starting another program.
-case "$input" in *" refs/heads/"*|*" refs/tags/"*|*" refs/replace/"*) ;; *) exit 0 ;; esac
+# Most updates in a rebase move HEAD alone: end those without starting another program. Updates
+# of remote-tracking refs are not judged; the gate only records the tips a real fetch wrote, which
+# pre-push takes as what that remote holds.
+case "$input" in *" refs/heads/"*|*" refs/tags/"*|*" refs/replace/"*|*" refs/remotes/"*) ;; *) exit 0 ;; esac
 
 # The updates that are judged: a new value (not a symbolic ref, not a deletion) for a branch, a
 # tag or a replace ref. One filter over the whole input, however many refs it names.
 want="$(printf '%s\n' "$input" | awk '$2 ~ /^[0-9a-f]+$/ && $2 ~ /[1-9a-f]/ &&
   ($3 ~ /^refs\/heads\// || $3 ~ /^refs\/tags\// || $3 ~ /^refs\/replace\//) { print }')"
-[ -n "$want" ] || exit 0
+remote="$(printf '%s\n' "$input" | awk '$2 ~ /^[0-9a-f]+$/ && $2 ~ /[1-9a-f]/ && $3 ~ /^refs\/remotes\// { print }')"
+[ -n "$want$remote" ] || exit 0
 
 if [ "${AI_GATE_BYPASS:-0}" = "1" ]; then
   echo "reference-transaction: AI_GATE_BYPASS=1, so the commit gate did not check this update" >&2
@@ -90,7 +93,7 @@ heads="$($G for-each-ref --format='%(objectname) %(objecttype) %(*objectname) %(
 # already hold (a rebase or cherry-pick without conflicts, a fast-forward, a branch moved to
 # another existing commit), and whose new messages hold nothing that looks like a secret, have
 # nothing to judge. A few git processes, no Python. Replace refs are left to the full check.
-case "$want" in *refs/replace/*) ;; *)
+case "$want" in "") ;; *refs/replace/*) ;; *)
   if [ -n "$heads" ] && [ "$heads" != unknown ]; then
     news="$(printf '%s\n' "$want" | awk '{ print $2 }')"
     # The tip trees are left out by name: rev-list leaves out an excluded commit's tree only when
@@ -116,4 +119,4 @@ case "$want" in *refs/replace/*) ;; *)
   ;;
 esac
 
-printf '%s\n' "$want" | GATE_GIT_PID="$PPID" python3 -I "$GATE" --transaction
+printf '%s\n%s\n' "$want" "$remote" | GATE_GIT_PID="$PPID" python3 -I "$GATE" --transaction

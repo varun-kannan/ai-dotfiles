@@ -11,8 +11,9 @@ IFS="$_ifs"; PATH="${_p:-/usr/bin:/bin}"; export PATH
 # The commits a push sends that the remote does not hold yet are scanned for secrets (in files
 # and in commit and tag messages), conflict markers and files with an open critical or high
 # review finding (bin/commit-gate --push). What the remote holds is read from what it reported
-# for the refs pushed to and from the remote-tracking refs of that remote only, plus the
-# branches and tags a clone started from. A commit that got past the other hooks (written by a
+# for the refs pushed to and from the remote-tracking tips that a fetch of that remote wrote (a
+# tip moved any other way counts for nothing), plus the branches and tags a clone started from
+# and the commits the reference-transaction hook already judged. A commit that got past the other hooks (written by a
 # program that turned the hooks off, or by a hand edit inside .git) is stopped here. Commit ids
 # already scanned at an earlier push are kept in the git folder, so a push of one new commit
 # reads only that commit.

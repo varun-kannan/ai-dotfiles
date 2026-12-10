@@ -211,6 +211,15 @@ class _watchdog:
             pass
         return self
 
+    def extend(self, deadline):
+        """Move the deadline later (a long first pull gets time in proportion to what it brings)."""
+        if deadline is None or self.deadline is None or deadline <= self.deadline:
+            return self.deadline
+        self.deadline = deadline
+        if self.armed:
+            signal.setitimer(signal.ITIMER_REAL, max(deadline - time.monotonic(), 0.001))
+        return deadline
+
     def __exit__(self, *exc):
         if self.armed:
             signal.setitimer(signal.ITIMER_REAL, 0)
@@ -678,10 +687,14 @@ GLOBAL_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config
 JUDGED_REFS = ("refs/heads/", "refs/tags/", "refs/replace/")
 TRANSACTION_DEADLINE = 60
 PUSH_DEADLINE = 120
+PER_OBJECT = 0.004          # seconds a long history gets per new object, over the fixed deadline
+MAX_DEADLINE = 900
 SCANNED = "ai-dotfiles-pushed-scanned"
 JUDGED = "ai-dotfiles-scanned-commits"
 JUDGED_KEEP = 2000
 BASELINE = "ai-dotfiles-clone-baseline"
+FETCHED = "ai-dotfiles-fetched-refs"
+FETCHED_KEEP = 5000
 
 
 class NotChecked(Exception):
@@ -731,7 +744,7 @@ def _existing(root, shas, kind="commit"):
     return [s for s in shas if s in have]
 
 
-def new_objects(root, positives, negatives, tree_commits=()):
+def new_objects(root, positives, negatives, tree_commits=(), listed_out=None):
     """(blobs, others): blobs [(blob, path)] and others [(sha, type)] for the commits and annotated
     tags reachable from positives and not from negatives (object ids, or rev-list words such as
     --branches). The trees of tree_commits are left out by name too: rev-list leaves out what an
@@ -748,6 +761,8 @@ def new_objects(root, positives, negatives, tree_commits=()):
         sha, _, path = line.partition(" ")
         if OID.match(sha) and sha not in names:
             names[sha] = path
+    if listed_out is not None:
+        listed_out.update(names)
     # rev-list lists a tag only by what it points to: the new tags themselves are added here.
     for p in positives:
         if OID.match(p):
@@ -875,18 +890,33 @@ def judge_blobs(root, blobs, levels, deadline):
     return found
 
 
-def judge_commits(root, positives, levels=None, deadline=None, negatives=None, tree_commits=None, use_cache=True):
+def scaled_deadline(deadline, started, count):
+    """The deadline for judging count new objects: the fixed one, or more for a long history (a
+    first pull or push), at PER_OBJECT seconds each, up to MAX_DEADLINE after started."""
+    return min(max(deadline, started + count * PER_OBJECT), started + MAX_DEADLINE)
+
+
+def judge_commits(root, positives, levels=None, deadline=None, negatives=None, tree_commits=None, use_cache=True,
+                  watchdog=None, walked=None):
     """[(level, path, line, col, rule, message)] for the content positives (commit or tag ids)
     bring that refs/heads/* and refs/tags/* do not hold yet: secrets and conflict markers in new
     files, secrets in new commit and tag messages, and the review ledger's open findings. The
-    commits in the judged cache are left out too. Raises NotChecked or Deadline."""
+    commits in the judged cache are left out too. With a watchdog, its deadline grows with the
+    number of new objects (scaled_deadline). walked, a list, receives the new commits and tags that
+    rev-list walked. Raises NotChecked or Deadline."""
     levels = load_config(root) if levels is None else levels
-    deadline = time.monotonic() + TRANSACTION_DEADLINE if deadline is None else deadline
+    started = time.monotonic()
+    deadline = started + TRANSACTION_DEADLINE if deadline is None else deadline
     if negatives is None:
         objects, commits = _tips(root)
         negatives = objects + (_existing(root, _read_scanned(_judged_path(root))) if use_cache else [])
         tree_commits = commits
-    blobs, others = new_objects(root, list(dict.fromkeys(positives)), negatives, tree_commits or ())
+    listed = set()
+    blobs, others = new_objects(root, list(dict.fromkeys(positives)), negatives, tree_commits or (), listed)
+    if watchdog is not None:
+        deadline = watchdog.extend(scaled_deadline(deadline, started, len(blobs) + len(others))) or deadline
+    if walked is not None:
+        walked.extend(sha for sha, _ in others if sha in listed)
     found = judge_blobs(root, blobs, levels, deadline) if blobs else []
     found += [f for f in _repair_lines(root) if f[5] not in {g[5] for g in found}]
     found += judge_messages(root, others, deadline)
@@ -932,19 +962,24 @@ def _argv(pid):
     return [a.decode("utf-8", "surrogateescape") for a in rest.split(b"\0")[:argc]]
 
 
-def _git_subcommand(argv):
-    """The git subcommand an exact argument list runs, or None."""
+def _subcommand_at(argv):
+    """(subcommand, index of its first argument) for an exact git argument list, or (None, 0)."""
     if not argv:
-        return None
+        return None, 0
     name = os.path.basename(argv[0])
     if name.startswith("git-"):
-        return name[4:]
+        return name[4:], 1
     if name != "git":
-        return None
+        return None, 0
     i = 1
     while i < len(argv) and argv[i].startswith("-"):
         i += 2 if argv[i] in GLOBAL_VALUE else 1
-    return argv[i] if i < len(argv) else None
+    return (argv[i], i + 1) if i < len(argv) else (None, 0)
+
+
+def _git_subcommand(argv):
+    """The git subcommand an exact argument list runs, or None."""
+    return _subcommand_at(argv)[0]
 
 
 def _is_clone(pid):
@@ -978,16 +1013,38 @@ BYPASS_NOTE = ("Fix what is listed and commit again. Content brought in from ano
                "finding.")
 
 
+def _recovery_note(root, git_pid=None):
+    """How to get back when a blocked ref update leaves work half done: a rebase or merge still in
+    progress, or files git already changed to the blocked commits (a fast-forward, a checkout of
+    a new branch, a reset)."""
+    try:
+        gitdir = _run(root, ["rev-parse", "--absolute-git-dir"]).decode().strip()
+    except NotChecked:
+        return ""
+    if os.path.isdir(os.path.join(gitdir, "rebase-merge")) or os.path.isdir(os.path.join(gitdir, "rebase-apply")):
+        return " To abandon this operation, run: git rebase --abort."
+    if os.path.isfile(os.path.join(gitdir, "MERGE_HEAD")):
+        return " To abandon this operation, run: git merge --abort."
+    if _git_subcommand(_argv(git_pid or os.getppid())) in ("merge", "pull", "checkout", "switch", "reset"):
+        return (" Git may already have changed your files to match the blocked commits; to put them back and "
+                "keep your own uncommitted edits, run: git reset --merge.")
+    return ""
+
+
 def transaction(root, lines, git_pid=None):
     """The reference-transaction check: lines are "old new ref" of the updates git is about to make.
     Exit 0 lets them through, 1 aborts the whole transaction."""
-    positives = []
+    positives, fetched = [], []
     for line in lines:
         parts = line.split()
         if len(parts) != 3 or not OID.match(parts[1]) or ZERO.match(parts[1]):
             continue
         if parts[2].startswith(JUDGED_REFS):
             positives.append(parts[1])
+        elif parts[2].startswith("refs/remotes/"):
+            fetched.append((parts[2], parts[1]))
+    if fetched:
+        _record_fetched(root, fetched, _argv(git_pid or os.getppid()))
     if not positives:
         return 0
     deadline = time.monotonic() + TRANSACTION_DEADLINE
@@ -1001,8 +1058,8 @@ def transaction(root, lines, git_pid=None):
             _write_scanned(root, _baseline_path(root), [], _existing(root, positives), JUDGED_KEEP)
             return 0
         done = _existing(root, _read_scanned(cache))
-        with _watchdog(deadline):
-            found = judge_commits(root, positives, levels, deadline, objects + done, commits)
+        with _watchdog(deadline) as dog:
+            found = judge_commits(root, positives, levels, deadline, objects + done, commits, watchdog=dog)
     except (NotChecked, Deadline) as exc:
         detail = str(exc) or "the deadline passed"
         found = [("HARD", "(new commits)", 0, 0, "not-checked", "files were not checked: %s" % _plain(detail, 300))]
@@ -1012,7 +1069,7 @@ def transaction(root, lines, git_pid=None):
     if _excluded(root):
         return 0
     return _report("Branch update blocked by the commit gate (reference-transaction hook): the new commits hold "
-                   "what a commit may not.", found, BYPASS_NOTE)
+                   "what a commit may not.", found, BYPASS_NOTE + _recovery_note(root, git_pid))
 
 
 def _repair_lines(root):
@@ -1033,9 +1090,9 @@ def _run_ok(root, args):
 
 def push(root, lines, remote=None):
     """The pre-push check: lines are "local-ref local-sha remote-ref remote-sha". Commits that the
-    remote does not hold yet (by what it reported for the refs pushed to, and by the
-    remote-tracking refs of that remote alone) and that were not scanned at an earlier push are
-    judged."""
+    remote does not hold yet (by what it reported for the refs pushed to) and that were not
+    judged at a branch update or scanned at an earlier push are judged. Mutable local
+    remote-tracking refs are never evidence of what the remote holds."""
     positives, negatives = [], []
     for line in lines:
         parts = line.split()
@@ -1048,19 +1105,19 @@ def push(root, lines, remote=None):
         return 0
     cache = _scanned_path(root)
     done = _read_scanned(cache)
-    positives = [p for p in dict.fromkeys(positives) if p not in done]
+    judged = _read_scanned(_judged_path(root))
+    positives = [p for p in dict.fromkeys(positives) if p not in done and p not in judged]
     if not positives:
         return 0
     deadline = time.monotonic() + PUSH_DEADLINE
     levels = load_config(root)
+    walked = []
     try:
-        tips, commits = [], []
-        if remote and re.match(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$", remote) and ".." not in remote:
-            tips, commits = _tips(root, ("refs/remotes/%s/" % remote,))
-        negatives = _existing(root, negatives + done + _read_scanned(_baseline_path(root)), "commit") + tips
-        with _watchdog(deadline):
+        negatives = _existing(root, negatives + done + judged + _read_scanned(_baseline_path(root))
+                              + _fetched_tips(root, remote), "commit")
+        with _watchdog(deadline) as dog:
             found = judge_commits(root, positives, levels, deadline, negatives,
-                                  commits + _existing(root, negatives, "commit"))
+                                  _existing(root, negatives, "commit"), watchdog=dog, walked=walked)
     except (NotChecked, Deadline) as exc:
         detail = str(exc) or "the deadline passed"
         found = [("HARD", "(commits to push)", 0, 0, "not-checked", "files were not checked: %s" % _plain(detail, 300))]
@@ -1068,8 +1125,75 @@ def push(root, lines, remote=None):
         return _report("Push blocked by the commit gate (pre-push hook): commits that are not on the remote yet "
                        "hold what a commit may not.", found, BYPASS_NOTE.replace("commit again", "amend or rebase "
                                                                                      "the commits, then push"))
-    _write_scanned(root, cache, done, positives)
+    # Only what was read: a commit left out because the remote, a fetch or a cache already held
+    # it is no evidence for a push to another remote.
+    _write_scanned(root, cache, done, [p for p in positives if p in set(walked)])
     return _report("", found, "")
+
+
+def _record_fetched(root, updates, argv):
+    """Keep the remote-tracking values a real fetch (or clone) writes: what that remote held. The
+    process is read by its exact arguments; a fetch from a path, a URL or "." (which can write any
+    local commit into refs/remotes) records nothing, nor does one naming a remote other than the
+    refs' own."""
+    sub, i = _subcommand_at(argv)
+    if sub not in ("fetch", "clone"):
+        return
+    keep = updates
+    if sub == "fetch":
+        try:
+            names = set(_run(root, ["remote"]).decode("utf-8", "replace").split())
+        except NotChecked:
+            return
+        words, multiple = [], False
+        while i < len(argv):
+            a = argv[i]
+            if a == "--":
+                words.extend(argv[i + 1:])
+                break
+            if a in ("--multiple", "--all"):
+                multiple = True
+            elif a in ("--upload-pack", "--depth", "--deepen", "--shallow-since", "--shallow-exclude", "--jobs",
+                       "-j", "--negotiation-tip", "--server-option", "-o", "--recurse-submodules-default",
+                       "--submodule-prefix", "--filter", "--refmap"):
+                i += 1
+            elif a.startswith("--upload-pack="):
+                return              # another program answered: no evidence of what the remote holds
+            elif not a.startswith("-"):
+                words.append(a)
+            i += 1
+        allowed = set(words if multiple else words[:1]) or names
+        if not allowed <= names:
+            return
+        keep = [(ref, sha) for ref, sha in updates if ref.split("/")[2:3] and ref.split("/")[2] in allowed]
+    path = _common_dir(root)
+    safefs = _engine("safefs")
+    if not keep or path is None or safefs is None:
+        return
+    old = (safefs.read_small(path / FETCHED, 1 << 20) or b"").decode("ascii", "replace").splitlines()
+    lines = list(dict.fromkeys(old + ["%s %s" % (ref, sha) for ref, sha in keep if OID.match(sha)]))[-FETCHED_KEEP:]
+    try:
+        safefs.write_text(path, path / FETCHED, "".join(l + "\n" for l in lines))
+    except Exception:
+        pass
+
+
+def _fetched_tips(root, remote):
+    """The current remote-tracking tips of remote whose value a fetch of that remote wrote
+    (_record_fetched). A tip moved by update-ref or anything else is not one."""
+    if not remote or not re.match(r"^[A-Za-z0-9][A-Za-z0-9._-]*$", remote):
+        return []
+    path = _common_dir(root)
+    safefs = _engine("safefs")
+    if path is None or safefs is None:
+        return []
+    recorded = set((safefs.read_small(path / FETCHED, 1 << 20) or b"").decode("ascii", "replace").splitlines())
+    try:
+        out = _run(root, ["for-each-ref", "--format=%(refname) %(objectname)", "refs/remotes/%s/" % remote])
+    except NotChecked:
+        return []
+    return [line.split()[1] for line in out.decode("utf-8", "replace").splitlines()
+            if line in recorded and len(line.split()) == 2]
 
 
 def _common_dir(root):

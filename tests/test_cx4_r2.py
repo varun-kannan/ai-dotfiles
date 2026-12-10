@@ -347,6 +347,7 @@ class LateArrival(Base):
         root = self.born()
         state = state_of(root)
         state.pop("memory_present")
+        state.pop("owned_harness_hashes")         # a state that old has no record of .harness content either
         generate._state_path(root).write_text(json.dumps(state))
         make(root / ".harness" / "memory" / "bank", {"04-decisions.md": "# Decisions\n"})
         generate.auto(root, "session")

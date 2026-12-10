@@ -1781,7 +1781,7 @@ BUILTINS = INDEX_COMMANDS | {
 # Git commands that write commits or move branches without the pre-commit hook.
 WRITERS = {"merge", "pull", "cherry-pick", "revert", "rebase", "am", "commit-tree", "update-ref", "write-tree",
            "mktree", "read-tree", "update-index", "replace", "filter-branch", "fast-import", "symbolic-ref",
-           "filter-repo", "subtree"}
+           "filter-repo", "subtree", "push"}
 ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 VARIABLE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
 # What only the owner decides, in a terminal: accepting a finding, the ledger itself, and the
@@ -1803,7 +1803,33 @@ OWNER_TEXT = re.compile(r"(?i)ai-rules|ai-dotfiles-|\.claude/(?:settings|hooks)|
                         r"\.config/git\b|\.git/+(?:config|hooks|info)\b|\bcd\s+\S*\.git(?:/|\s|$|;|&)")
 # Settings that move git's hooks or the templates new repositories get them from: held whatever
 # the rest of the command does. A commit's own --template (a message template) is not one.
-HOOK_SETTING = re.compile(r"(?i)hookspath|init\.templatedir|GIT_TEMPLATE_DIR|(?<!\S)--template(?:=|\s|$)")
+# Config includes and every config-file environment variable (GIT_CONFIG, _GLOBAL, _SYSTEM, the
+# numbered _COUNT/_KEY_n/_VALUE_n form, _PARAMETERS) can name a file that sets core.hooksPath.
+HOOK_SETTING = re.compile(
+    r"(?i)hookspath|init\.templatedir|include(?:if\.[^\s=]*)?\.path|GIT_TEMPLATE_DIR|GIT_CONFIG\w*|"
+    r"(?<!\S)--template(?:=|\s|$)"
+)
+# HOME and XDG_CONFIG_HOME pick the global git config file, so setting them for git (or for a
+# program that may run git) chooses which hooks path applies.
+CONFIG_HOME = re.compile(r"(?:^|[\s;&|(])(?:HOME|XDG_CONFIG_HOME)=")
+# Environment set from a substitution where it can change a variable's name: export, declare,
+# env and the like with a word that starts with $ or holds a command substitution, and set -a,
+# which exports whatever a sourced file names. A literal NAME=$value prefix cannot rename itself.
+DYNAMIC_ENV = re.compile(r"(?:^|[\s;&|(])(?:export|declare|typeset|readonly|local|env)(?=\s)[^;&|\n]*?"
+                         r"(?:\s[\"']*(?:\$|`)|\$\(|`)|(?:^|[\s;&|(])set\s+(?:-[A-Za-z]*a\b|-o\s+allexport\b)")
+# Words that start git or a program that may run it, for the two checks above.
+MAY_RUN_GIT = re.compile(r"(?:^|[\s;&|(`])(?:git|python[0-9.]*|pypy[0-9.]*|node|nodejs|deno|bun|perl|ruby|php|sh|"
+                         r"bash|zsh|dash|ksh|fish|eval|source|exec|make|npm|npx|pnpm|yarn|xargs|\.)(?=\s|$)")
+# git accepts any unambiguous prefix of a long option: --no-verif, --no-ver.
+PUSH_SKIP = re.compile(r"(?is)\bgit\b[^;&|\n]*\bpush\b[^;&|\n]*--no-ve|"
+                       r"\bgit\b[^;&|\n]*--no-ve[^;&|\n]*\bpush\b")
+# One command that only prints the hooks path setting or searches text for the word: free, so
+# hook managers can be debugged. Nothing that runs another command (a substitution, a pipe, a
+# redirection, a separator or a new line) can ride along.
+READ_HOOK_SETTING = re.compile(
+    r"(?i)^\s*(?:(?:echo|grep|egrep)\s[^><;&|$`\\\n\r(){}]*hookspath[^><;&|$`\\\n\r(){}]*|"
+    r"git\s+config\s+(?:get\s+)?(?:--(?:get|get-all|global|local|system|worktree|show-origin|show-scope|includes)\s+)*"
+    r"core\.hookspath)\s*$")
 # Programs that open a terminal window, where a command passes the owner's own-terminal check.
 TERMINAL_APPS = re.compile(r"(?i)^(?:terminal|iterm2?|warp|alacritty|kitty|wezterm|ghostty|hyper|tabby|"
                            r"com\.apple\.terminal|com\.googlecode\.iterm2|dev\.warp\.warp-stable)(?:\.app)?/?$")
@@ -1883,7 +1909,7 @@ def _commit_options(args):
                 include = True
             elif name == "--dry-run":
                 dry_run = True
-            elif name == "--no-verify":
+            elif len(name) >= 7 and "--no-verify".startswith(name):     # git takes any unambiguous prefix
                 no_verify = True
             elif name == "--pathspec-from-file":
                 from_file = True
@@ -1956,6 +1982,34 @@ def _targets(sub, args):
     (update-ref's new value, reset's commit, merge's and cherry-pick's commits, rebase's upstream
     and --onto, checkout -B's and branch -f's start point): [] when it brings nothing new, None
     when the command does not move a branch to known commits (the index is judged instead)."""
+    if sub == "push":
+        # What a push sends: the source side of each refspec, judged like update-ref's new value.
+        if any(a in ("--all", "--mirror", "--delete", "-d", "--branches") for a in args):
+            return None
+        plain, i = [], 0
+        while i < len(args):
+            a = args[i]
+            if a == "--":
+                plain.extend(args[i + 1:])
+                break
+            if a in ("-o", "--push-option", "--repo", "--receive-pack", "--exec"):
+                i += 1
+            elif not a.startswith("-"):
+                plain.append(a)
+            i += 1
+        # The command reader splits "+a:b" and "HEAD^{}" at their punctuation: glue them back.
+        refspecs = []
+        for word in plain[1:]:
+            if refspecs and (refspecs[-1][-1:] in "+:^@{~" or word[:1] in "+:^@{}~"):
+                refspecs[-1] += word
+            else:
+                refspecs.append(word)
+        if not refspecs:
+            return ["HEAD"]
+        sources = [r.split(":", 1)[0].lstrip("+") for r in refspecs]
+        if refspecs[:1] == ["tag"] or any(s.startswith("^") or "*" in s for s in sources):
+            return None
+        return [s for s in sources if s]
     if sub not in TARGET_VALUE:
         return None
     values = TARGET_VALUE[sub]
@@ -2526,10 +2580,14 @@ def owner_only(command, cwd=None):
     records, a program that fakes a terminal (script, expect...) or opens a real one (open of a
     .command file or a terminal app, osascript naming a terminal), or harness run through a
     variable or a glob."""
+    if READ_HOOK_SETTING.match(command):
+        return None
     parsed = _parse(command) or []
     words = " ".join(w for ws, _ in parsed for w in ws)
-    hooks = HOOK_SETTING.search(re.sub(r"\bcommit\b[^;&|\n]*?\s--template(?:=|\s+)\S+", "", command))
-    hit = OWNER_ONLY.search(command) or OWNER_ONLY.search(words) or hooks
+    strip = lambda text: re.sub(r"\bcommit\b[^;&|\n]*?\s--template(?:=|\s+)\S+", "", text)
+    hooks = HOOK_SETTING.search(strip(command)) or HOOK_SETTING.search(strip(words))
+    hit = (OWNER_ONLY.search(command) or OWNER_ONLY.search(words) or hooks or PUSH_SKIP.search(command)
+           or PUSH_SKIP.search(words))
     if not hit:
         programs = []
         for ws, redirs in parsed:
@@ -2564,8 +2622,8 @@ def owner_only(command, cwd=None):
                     break
     if not hit:
         return None
-    return ("Held back: this command accepts review findings, changes the review ledger, moves git's hooks "
-            "(core.hooksPath, --template, init.templateDir), writes to the owner's setup (~/.ai-rules, Claude Code's "
+    return ("Held back: this command accepts review findings, changes the review ledger, moves or skips git's hooks "
+            "(core.hooksPath, a config include, GIT_CONFIG_*, --template, init.templateDir, git push --no-verify), writes to the owner's setup (~/.ai-rules, Claude Code's "
             "settings and hooks, ~/.git-templates, the global git config) or to a git folder's config, hooks or gate "
             "records, fakes or opens a terminal, or changes which repositories the commit gate trusts or leaves out "
             "(harness review --accept, harness trust, harness-exclude, harness.off, AI_GATE_BYPASS). Those are the "
@@ -2776,7 +2834,7 @@ def run_checks(actions, cwd, moved=False):
         if index:
             p["indexes"].add(index)
 
-    unknown_repo = []
+    unknown_repo, hooks_gap = [], {}
     for action in actions:
         if _DEADLINE and time.monotonic() > _DEADLINE[0]:
             raise OutOfTime()
@@ -2791,6 +2849,15 @@ def run_checks(actions, cwd, moved=False):
         top, failed = _top(folder)
         if top is None and failed and may_skip:
             held.append(_held(folder, [_gaps_message(folder, ["git did not answer whether this is a repository"])]))
+            continue
+        if top is not None and top not in hooks_gap:
+            hooks_gap[top] = _unexpected_hooks_path(top)
+            if hooks_gap[top]:
+                held.append("Held back in %s: core.hooksPath (from the repository, global or included git config) "
+                            "names hooks that do not run the commit gate's pre-commit, so a commit or branch update "
+                            "here would not be checked. Ask the owner to restore the hook path, or to call "
+                            "~/.git-templates/hooks/pre-commit from the hook manager's pre-commit." % top)
+        if top is not None and hooks_gap.get(top):
             continue
         if top is None:
             # Not a repository yet (`git worktree add ../wt && cd ../wt`), or a folder the hook
@@ -2991,6 +3058,18 @@ def hook(stdin, default_cwd=None):
         except Exception:
             log({"event": "error", "error": traceback.format_exc()})
             actions, moved = ([{"kind": "opaque", "folder": cwd, "env": {}}] if "git" in command else []), False
+        may_run_git = bool(actions) or bool(MAY_RUN_GIT.search(command))
+        if may_run_git and DYNAMIC_ENV.search(command):
+            sys.stderr.write("Held back: this command sets environment variables whose names or values come from a "
+                             "substitution (export $(...), export ${v}..., env \"$v=1\", X=$(...)) and then runs git or a "
+                             "program the hook cannot read. Set variables with plain names and values, or ask the owner "
+                             "to run it in a terminal.\n")
+            return 2
+        if may_run_git and CONFIG_HOME.search(command):
+            sys.stderr.write("Held back: this command sets HOME or XDG_CONFIG_HOME for git or a program that may run "
+                             "git, which picks another global git config and so another hooks path. Run it without "
+                             "that setting, or ask the owner to run it in a terminal.\n")
+            return 2
         marker = _allow_note(command)
         if not actions:
             if marker:
@@ -3022,6 +3101,21 @@ def hook(stdin, default_cwd=None):
         return 0
 
 
+def _unexpected_hooks_path(top):
+    """True when the effective core.hooksPath (includes and global config counted) names hooks whose
+    pre-commit is not the engine's and does not call it. git that does not answer counts as True."""
+    # Not hardened: the hardening sets core.hooksPath itself and would hide the value asked about.
+    r = gitsafe.run(top, "config", "--get", "core.hooksPath", harden=False, timeout=_budget(HOOK_GIT_TIMEOUT))
+    if r is None:
+        return True
+    if r.returncode == 1 or (r.returncode == 0 and not r.stdout.strip()):
+        return False
+    if r.returncode != 0:
+        return True
+    from . import doctor
+    return doctor.hooks_path_gap(top) is not None
+
+
 ALLOW_TEXT = "hygiene:allow-secret"
 
 
@@ -3046,6 +3140,10 @@ def _allow_note(command):
 
 # --- the Claude Code guard and recorder hook ----------------------------------------------------
 
+# Git config syntax that moves hooks: a hooksPath key (after a [core] header on the same line or
+# on its own line) or an [include] / [includeIf "..."] section, any letter case. A .gitmodules or
+# TOML `path = ...` outside such a section is not one.
+CONFIG_HOOK_TEXT = re.compile(r"(?im)^[ \t]*(?:\[[^\]\n]*\][ \t]*)?hookspath[ \t]*(?:=|$)|^[ \t]*\[[ \t]*include(?:if)?\b")
 OWNER_FILES = ("harness-exclude", "trusted", "harness.off")
 GIT_DIR_FILES = (LEDGER, "ai-dotfiles-approved-tree", "ai-dotfiles-pushed-scanned", "ai-dotfiles-scanned-commits",
                  "ai-dotfiles-clone-baseline")
@@ -3112,15 +3210,37 @@ def owner_file(path):
     folders, files, claude = _home_owner_paths()
     # The path as written too: a link inside ~/.ai-rules (bin to a release) is still the owner's.
     home_folders = [os.path.abspath(os.path.expanduser(p)) for p in ("~/.ai-rules", "~/.git-templates")]
-    for p in (real, written):
-        if p in files or any(p == f or p.startswith(f.rstrip("/") + "/") for f in folders + home_folders):
+    def same(a, b):
+        if a.casefold() == b.casefold():
             return True
-    if os.path.dirname(real) == claude and re.match(r"^settings.*\.json$", os.path.basename(real)):
+        try:
+            return os.path.samefile(a, b)
+        except OSError:
+            return False
+
+    def below(a, b):
+        return a.casefold().startswith(b.rstrip("/").casefold() + "/")
+
+    for p in (real, written):
+        if any(same(p, f) for f in files) or any(same(p, f) or below(p, f) for f in folders + home_folders):
+            return True
+    if same(os.path.dirname(real), claude) and re.match(r"(?i)^settings.*\.json$", os.path.basename(real)):
         return True
-    name = os.path.basename(real)
-    if name in GIT_DIR_FILES or name.startswith("ai-dotfiles-"):
+    try:
+        linked = os.stat(real).st_nlink > 1
+    except OSError:
+        linked = False
+    if linked:
+        # A second hard link to Claude Code's settings is the same file under another name.
+        import glob
+        if any(same(real, f) for f in glob.glob(os.path.join(claude, "settings*.json"))):
+            return True
+    # Letter case is ignored throughout: on a case-insensitive volume .Git/Config is .git/config.
+    name = os.path.basename(real).casefold()
+    if name in {f.casefold() for f in GIT_DIR_FILES} or name.startswith("ai-dotfiles-"):
         return True
     inner = _git_dir_part(real)
+    inner = inner.casefold() if inner is not None else None
     return inner is not None and (inner in ("config", "config.worktree") or inner.startswith("hooks/")
                                   or inner == "hooks" or inner.startswith("ai-dotfiles-"))
 
@@ -3151,6 +3271,13 @@ def event_hook(stdin):
     sid = payload.get("session_id")
     try:
         if event == "PreToolUse":
+            texts = [tool.get(k) for k in ("content", "new_string", "new_source")]
+            texts += [e.get("new_string") for e in tool.get("edits") or () if isinstance(e, dict)]
+            if any(isinstance(t, str) and CONFIG_HOOK_TEXT.search(t) for t in texts):
+                sys.stderr.write("Held back: the new text sets core.hooksPath or a config include ([include] or "
+                                 "[includeIf]) in git config syntax, which a git config setting could then load to "
+                                 "change which hooks git runs. Only the owner makes that change, in a terminal.\n")
+                return 2
             for key in ("file_path", "notebook_path", "path"):
                 value = tool.get(key)
                 if isinstance(value, str) and value and owner_file(value if os.path.isabs(value)

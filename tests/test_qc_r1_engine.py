@@ -158,6 +158,8 @@ class DownloadIntoAFolderSeenEmpty(Base):
     def test_many_files_at_once_are_a_download(self):
         root = self.seen_empty("app3")
         make(root, dict({"package.json": "{}"}, **{"src/f%02d.js" % i: "x\n" for i in range(60)}))
+        for f in (root / "src").iterdir():
+            os.utime(f, (1500000000, 1500000000))         # tar and unzip keep the archive's times
         generate.auto(root, "session")
         self.assertFalse((root / ".harness" / ".born").exists())
 

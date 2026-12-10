@@ -127,12 +127,17 @@ class Cx10Round3Tests(Sandbox):
         self.assertFalse(generate._load_state(root).get("seen_empty"))
         self.assertFalse(generate.is_trusted(root))
 
-    def test_burst_counts_files_created_together_not_one_by_one(self):
+    def test_burst_counts_files_unpacked_together_not_fresh_or_one_by_one(self):
         root = make(self.docs / "burst", {"src/m%02d.py" % n: "x\n" for n in range(60)})
-        for gap, expected in ((60.0, False), (0.1, True)):
+        # (seconds between files, seconds the modification time lies before the change, arrival)
+        for gap, kept, expected in ((60.0, 86400, False), (0.1, 86400, True), (0.1, 0, False)):
             clock = iter(1000.0 + n * gap for n in range(1000))
-            with mock.patch("os.lstat", lambda path: types.SimpleNamespace(st_ctime=next(clock), st_mode=0o100644)):
-                self.assertEqual(generate._burst(root, 0), expected, gap)
+
+            def fake(path, kept=kept):
+                changed = next(clock)
+                return types.SimpleNamespace(st_ctime=changed, st_mtime=changed - kept, st_mode=0o100644)
+            with mock.patch("os.lstat", fake):
+                self.assertEqual(generate._burst(root, 0), expected, (gap, kept))
 
     def test_born_folder_with_a_few_new_files_is_still_trusted_at_git_init(self):
         root = self.born("grown")
@@ -149,6 +154,10 @@ class Cx10Round3Tests(Sandbox):
         files[".harness/architecture/overview.md"] = "# Overview\n"
         files[".claude/settings.local.json"] = "{}\n"
         make(root, files)
+        # Agents write the profile and architecture through Claude Code's Write tool, whose
+        # lifecycle hook records them.
+        for rel in (".harness/profile.md", ".harness/architecture/overview.md"):
+            self.assertTrue(generate.note_tool_write(root / rel))
         agents = root / "AGENTS.md"
         agents.write_text("# My notes\n\nUse tabs.\n\n" + agents.read_text(encoding="utf-8"), encoding="utf-8")
         generate.auto(root, "session")

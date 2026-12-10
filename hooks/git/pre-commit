@@ -166,6 +166,13 @@ if [ "$in_merge" = 1 ] || [ "$in_rebase" = 1 ]; then
   known_refs="HEAD$known_refs"
 fi
 [ "$in_merge" = 1 ] && hygiene=0
+recovery_hint() {
+  if [ "$in_rebase" = 1 ] || [ -d "$gitdir/rebase-apply" ]; then
+    echo "To abandon this operation, run: git rebase --abort"
+  elif [ -f "$gitdir/MERGE_HEAD" ]; then
+    echo "To abandon this operation, run: git merge --abort"
+  fi
+}
 
 # Added, copied and modified files, and renamed ones whose content changed. A file that was
 # only moved is not judged again. NUL-delimited for odd names: with -z a rename or copy is
@@ -245,7 +252,7 @@ review_gate() {  # say what the review stamp holds; with "exit", block on an ope
   review_read
   review_hard="$(printf '%s\n' "$review_out" | grep '^HARD ' || true)"
   review_warn="$(printf '%s\n' "$review_out" | grep '^warn ' || true)"
-  [ -n "$review_warn" ] && printf '\nNot blocking: %s\n\n' "$review_warn" >&2
+  [ -n "$review_warn" ] && [ "$in_rebase" != 1 ] && printf '\nNot blocking: %s\n\n' "$review_warn" >&2
   if [ -n "$review_hard" ]; then
     {
       echo
@@ -255,6 +262,7 @@ review_gate() {  # say what the review stamp holds; with "exit", block on an ope
       echo
       echo "Fix them and review again (harness review, or /precommit in Claude Code), or accept the risk as"
       echo "the owner, in a terminal: harness review --accept ID. Editing or deleting the stamp lifts nothing."
+      recovery_hint
       echo
     } >&2
     [ "${1:-}" = exit ] && exit 1
@@ -409,6 +417,16 @@ elif [ -x "$GATE" ] && [ ${#gatescan[@]} -gt 0 ]; then
   gate_pid=$!
   gate_kind=files
 fi
+# The hygiene scan starts now too, beside the gate and the `harness excluded` query (most of its
+# time is the scanner starting up); its result is read only if the scan is still on once that
+# query has answered.
+hyg_pid=""
+if [ "$hygiene" = 1 ] && [ -x "$HYGIENE" ] && [ ${#scan[@]} -gt 0 ]; then
+  ( cd "$tmp" && printf '%s\0' "${scan[@]}" | xargs -0 -n 200 "$HYGIENE" --security --deadline 60 -- 2>/dev/null \
+      | sed -E 's#^(HARD|warn)( +)[0-9]+/#\1\2#' > .hyg.out
+    echo $? > .hyg.rc ) &          # pipefail is on: the scanner's exit, not sed's
+  hyg_pid=$!
+fi
 excluded_wait
 hygiene_ready
 if [ ${#scan[@]} -eq 0 ] && [ ${#gatescan[@]} -eq 0 ] && [ -z "$notchecked" ]; then
@@ -441,10 +459,11 @@ fi
 # the secret and conflict scan is not.
 all=""
 status=0
-if [ "$hygiene" = 1 ] && [ ${#scan[@]} -gt 0 ]; then
-  all="$(cd "$tmp" && printf '%s\0' "${scan[@]}" | xargs -0 -n 200 "$HYGIENE" --security --deadline 60 -- 2>/dev/null \
-    | sed -E 's#^(HARD|warn)( +)[0-9]+/#\1\2#')"
-  status=$?          # pipefail is on: the scanner's exit, not sed's
+[ -n "$hyg_pid" ] && wait "$hyg_pid" 2>/dev/null
+if [ "$hygiene" = 1 ] && [ -n "$hyg_pid" ]; then
+  all="$(cat "$tmp/.hyg.out" 2>/dev/null)"
+  status="$(cat "$tmp/.hyg.rc" 2>/dev/null)"
+  [ -n "$status" ] || status=2          # no exit status recorded: treated as a failed scan below
 fi
 gate_collect
 # The scanner exits 1 when it found something that blocks, and prints it. Any other failure, or
@@ -507,6 +526,7 @@ if [ -n "$gate_report" ]; then
     if printf '%s\n' "$gate_report" | grep -q '  not-checked  '; then
       echo "  not-checked  the file did not finish scanning in time, so it was not checked."
     fi
+    recovery_hint
     echo
   } >&2
 fi

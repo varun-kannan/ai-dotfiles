@@ -12,7 +12,18 @@ if [ -x "$0.local" ] && [ "${AI_HYGIENE_AM:-0}" != "1" ]; then "$0.local" "$@" |
 # One Python start: a secret in the message blocks the commit (exit 1); a repository kept out by
 # ~/.ai-rules/harness-exclude or a .harness-skip keeps its message as written (exit 3).
 GATE="${AI_RULES_HOME:-$HOME/.ai-rules}/bin/commit-gate"
-if [ -x "$GATE" ] && [ -f "${1:-}" ] && command -v python3 >/dev/null 2>&1; then
+gitdir="$(git rev-parse --git-dir 2>/dev/null)" || gitdir=""
+plain_approved=0
+if [ -n "$gitdir" ] && [ -f "$gitdir/ai-dotfiles-approved-tree" ] && [ -f "${1:-}" ]; then
+  # pre-commit has already established that this is a checked, non-excluded commit. A message
+  # with no token, key, credential or secret-name signal cannot match the full scanner.
+  if ! LC_ALL=C grep -a -qE \
+    'AKIA|ASIA|ABIA|ACCA|gh[pousr]_|github_pat_|glpat-|xox[abposr]-|hooks\.slack\.com|[sr]k_live_|AIza|sk-ant-|npm_|pypi-|SG\.|hf_|SK[0-9a-fA-F]{32}|AccountKey=|SharedAccessKey=|PRIVATE|LS0tLS1CRUdJTi|PuTTY|T3BlbkFJ|[Aa][Cc][Cc][Ee][Ss][Ss]_?[Kk][Ee][Yy]|[Aa][Pp][Ii]_?[Kk][Ee][Yy]|[Ss][Ee][Cc][Rr][Ee][Tt]_?[Kk][Ee][Yy]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|"auth"|://[^[:space:]/@]*:[^[:space:]/@]+@' \
+    "$1"; then
+    plain_approved=1
+  fi
+fi
+if [ "$plain_approved" != 1 ] && [ -x "$GATE" ] && [ -f "${1:-}" ] && command -v python3 >/dev/null 2>&1; then
   python3 -I "$GATE" --message "$1"
   case $? in
     1) exit 1 ;;

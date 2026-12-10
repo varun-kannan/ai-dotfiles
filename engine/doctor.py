@@ -272,6 +272,13 @@ def repo_hook_manager_warning(repo):
     None. The text is fixed: the hooks path and hook contents come from the repo."""
     if not _our_hook(safefs.read_small(Path.home() / ".git-templates" / "hooks" / "pre-commit", 1_000_000)):
         return None
+    return hooks_path_gap(repo)
+
+
+def hooks_path_gap(repo):
+    """repo_hook_manager_warning's line without its check that the engine's template hook is
+    installed: the Claude Code hook holds commands that may commit while this is not None and
+    core.hooksPath is set."""
     r = gitsafe.run(repo, "config", "--get", "core.hooksPath", harden=False)
     value = r.stdout.strip() if r is not None and r.returncode == 0 else ""
     folder = repo_hooks_dir(repo) if not value else None

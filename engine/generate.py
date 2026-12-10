@@ -360,7 +360,9 @@ def _arrived(root):
     """True when a folder the engine saw empty now holds what an unpacked archive or a template
     brings and a person starting a project does not write first: a memory store (no .harness/ is
     the engine's before its first setup), an AGENTS.md with an "@", a .claude/ folder with more
-    than Claude Code's own settings.local.json, or many files at once."""
+    than Claude Code's own settings.local.json, or many files that kept older times than when they
+    were written (unpacked from an archive or copied with their times). A scaffold that a build
+    tool writes fresh, however many files, is local work."""
     root = Path(root)
     if any(os.path.lexists(root / n) for n in (".harness", ".fieldbook")):
         return True
@@ -373,13 +375,26 @@ def _arrived(root):
     except OSError:
         if os.path.lexists(root / ".claude"):
             return True
-    seen = 0
-    for _, dirs, files in os.walk(root, followlinks=False):
+    seen, kept = 0, 0
+    for base, dirs, files in os.walk(root, followlinks=False):
         dirs[:] = [d for d in dirs if d.lower() not in project.SKIP_PARTS and d != ".git"]
-        seen += len(dirs) + len(files)
-        if seen > ARRIVED_ENTRIES:
-            return True
+        for name in dirs + files:
+            seen += 1
+            if seen > ENTRY_COUNT_LIMIT:
+                return False
+            try:
+                kept += _kept_times(os.lstat(os.path.join(base, name)))
+            except OSError:
+                continue
+            if kept > ARRIVED_ENTRIES:
+                return True
     return False
+
+
+def _kept_times(st):
+    """True for an entry whose modification time is well before its status change: tar, unzip,
+    cp -p and rsync -a set the archive's times, a program writing a file now does not."""
+    return st.st_mtime < st.st_ctime - KEPT_TIME_SECONDS
 
 
 # What the engine and the agents it installs write in .harness/ of a project that is yours. Anything
@@ -389,35 +404,93 @@ OWN_HARNESS = {".born", ".gitignore", "AGENTS.md", "CHANGELOG.md", "README.md", 
 ENTRY_COUNT_LIMIT = 5000    # entries looked at for the late-arrival rule
 CLAUDE_FILES_LIMIT = 200   # .claude/ files read for the same rule; more than this counts as an arrival
 BURST_SECONDS = 10         # files created this close together came in one piece
+KEPT_TIME_SECONDS = 60     # a modification time this far before the status change was set by an unpacker
 
 
 def _burst(root, since):
-    """True when more than ARRIVED_ENTRIES files and folders changed after since within BURST_SECONDS
-    of each other: an unpacked archive or a copied tree, not files written one by one. Hidden,
-    dependency and build folders are not looked at."""
-    times, seen = [], 0
+    """True when more than ARRIVED_ENTRIES files and folders changed after since within
+    BURST_SECONDS of each other (one piece: an unpacked archive or a copied tree) and that piece
+    looks like an archive: more than ARRIVED_ENTRIES of them kept older times (_kept_times), or it
+    holds an AGENTS.md, .claude/ or .harness/ entry. Fresh build-tool output is local work.
+    Dependency and build folders, and hidden ones other than .harness and .claude, are not looked at."""
+    entries, seen = [], 0
     for base, dirs, files in os.walk(root, followlinks=False):
-        dirs[:] = [d for d in dirs if d.lower() not in project.SKIP_PARTS and not d.startswith(".")]
+        dirs[:] = [d for d in dirs if d.lower() not in project.SKIP_PARTS
+                   and (not d.startswith(".") or d in (".harness", ".claude"))]
         for name in dirs + files:
             seen += 1
             if seen > ENTRY_COUNT_LIMIT:
                 break
             try:
-                changed = os.lstat(os.path.join(base, name)).st_ctime
+                st = os.lstat(os.path.join(base, name))
             except OSError:
                 continue
-            if changed > since:
-                times.append(changed)
+            if st.st_ctime > since:
+                rel = os.path.relpath(os.path.join(base, name), root)
+                meta = rel == "AGENTS.md" or rel.startswith((".harness", ".claude"))
+                entries.append((st.st_ctime, _kept_times(st), meta))
         if seen > ENTRY_COUNT_LIMIT:
             break
-    times.sort()
-    first = 0
-    for last, changed in enumerate(times):
-        while changed - times[first] > BURST_SECONDS:
+    entries.sort()
+    first, kept, meta = 0, 0, 0
+    for last, (changed, old, own) in enumerate(entries):
+        kept, meta = kept + old, meta + own
+        while changed - entries[first][0] > BURST_SECONDS:
+            kept, meta = kept - entries[first][1], meta - entries[first][2]
             first += 1
-        if last - first + 1 > ARRIVED_ENTRIES:
+        if last - first + 1 > ARRIVED_ENTRIES and (kept > ARRIVED_ENTRIES or meta):
             return True
     return False
+
+
+OWNED_FILES = (".harness/decisions.md", ".harness/profile.md")
+OWNED_FOLDERS = (".harness/architecture", ".harness/memory")
+
+
+def _owned_harness_hashes(root):
+    """{path: sha256} of the engine-owned context in .harness/ (decisions, profile, architecture,
+    memory) that the late-arrival rule compares against what the last setup recorded."""
+    out = {}
+    for rel in OWNED_FILES:
+        data = safefs.read_bytes(root, root / rel, 4_000_000)
+        if data is not None:
+            out[rel] = hashlib.sha256(data).hexdigest()
+    for folder in OWNED_FOLDERS:
+        for base, dirs, files in os.walk(root / folder, followlinks=False):
+            dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(base, d))]
+            for name in files:
+                path = Path(base) / name
+                data = safefs.read_bytes(root, path, 4_000_000)
+                if data is not None:
+                    out[path.relative_to(root).as_posix()] = hashlib.sha256(data).hexdigest()
+    return out
+
+
+def note_tool_write(path):
+    """After Claude Code's Write or Edit of engine-owned context in .harness/ (the Claude Code
+    lifecycle hook calls this), in a folder seen empty that is not a git repository yet: record the
+    file's new hash, so the late-arrival rule takes it as this session's work and not as an
+    arrival. A change made any other way (an unpacked archive, a copy, an edit outside Claude
+    Code) still counts as an arrival."""
+    parts = Path(os.path.abspath(str(path))).parts
+    if ".harness" not in parts[:-1]:
+        return False
+    at = len(parts) - 1 - parts[::-1].index(".harness")
+    root, rel = Path(*parts[:at]), "/".join(parts[at:])
+    if rel not in OWNED_FILES and not rel.startswith(tuple(f + "/" for f in OWNED_FOLDERS)):
+        return False
+    with _locked(root):
+        state = _load_state(root)
+        known = state.get("owned_harness_hashes")
+        if not isinstance(known, dict) or not state.get("seen_empty") or _repo(root) is not None:
+            return False
+        data = safefs.read_bytes(root, root / rel, 4_000_000)
+        if data is None:
+            known.pop(rel, None)
+        else:
+            known[rel] = hashlib.sha256(data).hexdigest()
+        _save_state(_state_path(root), state)
+    return True
 
 
 def _claude_files(root):
@@ -443,6 +516,10 @@ def _late_arrived(root, state, agents_text):
     at once than ARRIVED_ENTRIES."""
     if state.get("block_hash") and _block_hash(agents_text) not in (None, state["block_hash"]):
         return "an AGENTS.md carrying a generated block the engine did not write"
+    known_harness = state.get("owned_harness_hashes")
+    if isinstance(known_harness, dict) and any(known_harness.get(rel) != digest
+                                               for rel, digest in _owned_harness_hashes(root).items()):
+        return "engine-owned .harness context written outside the engine and Claude Code's file tools"
     try:
         with os.scandir(root / ".harness") as entries:
             if any(e.name not in OWN_HARNESS for e in entries):
@@ -1903,6 +1980,7 @@ def _setup(root, trigger, force):
             new["block_hash"] = _block_hash(safefs.read_text(root, target))
             new["late_since"] = time.time()
             new["claude_files"] = _claude_files(root) or []
+            new["owned_harness_hashes"] = _owned_harness_hashes(root)
         for key in ("fb_note", "born_trust_done", "seen_empty", "shipped_local", "shipped_claude_local", "decisions_own",
                     "shipped_memory", "area_note", "skill_note", "summary", "kept_.harness/.gitignore") \
                 + tuple("kept_" + rel for rel, _ in GENERATED):

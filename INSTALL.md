@@ -449,13 +449,27 @@ on three kinds:
 A command is held back only when the gate would block it; otherwise it runs, with any notes
 (a missing or stale review suggests /precommit). Skipping the git hook (`--no-verify`, `-n`,
 `AI_HYGIENE_SKIP=1`) changes nothing here, and a secret is never printed. A command that names
-`core.hooksPath`, `--template` (other than a commit message template) or `init.templateDir` is
-held whatever else it does. One that sets another setting that names a program (with `-c`,
-`--config-env`, `GIT_CONFIG_*` or `git config`), names `AI_GATE_BYPASS`, or sets environment
-variables through a substitution (`export $(...)`, `env "${v}=1"`) is held while the gate would
-block or cannot judge the command in advance. For `update-ref`, `reset`, `merge`, `cherry-pick`,
-`rebase`, `checkout -B` and `branch -f` it judges the commits the branch is moved to, not the
-index. A command it cannot read is judged on tracked, staged and named files only. `git stash`
+`core.hooksPath`, a config include (`include.path`, `includeIf.*.path`), a config-file
+environment variable (`GIT_CONFIG`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_COUNT`
+with `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`, `GIT_CONFIG_PARAMETERS`), `--template` (other than
+a commit message template), `init.templateDir`, or `git push --no-verify` (or a shorter form git
+accepts) is held whatever else it does, through `git -c`, `--config-env`, `env` or `export` too,
+in any letter case and with shell quotes removed. A command that runs git, or a program the
+hook cannot read, is also held when it sets `HOME` or `XDG_CONFIG_HOME` (they pick the global
+git config) or builds environment variable names from a substitution (`export $(...)`,
+`export ${v}X=1`, `env "${v}=1"`, `set -a`); a literal name with an expanded value
+(`PYTHONPATH=$PWD`) runs. Read-only commands stay free: `git config --get core.hooksPath`,
+`grep hooksPath`, `echo ... hooksPath`, unless something else (a substitution, a pipe, a
+redirection, a separator or a new line) rides along. Before a command that may commit or move a
+branch, the hook reads the effective `core.hooksPath` (repository, global and included config);
+when one is set and its pre-commit is not the engine's and does not call
+`~/.git-templates/hooks/pre-commit` (husky or another manager that calls it is fine), the
+command is held until the owner restores it, and SessionStart says so in one line. One that
+sets another setting that names a program (with `-c`, `--config-env` or `git config`), or names
+`AI_GATE_BYPASS`, is held while the gate would block or cannot judge the command in advance.
+For `update-ref`, `reset`, `merge`, `cherry-pick`,
+`rebase`, `checkout -B`, `branch -f` and `push` it judges the commits the branch is moved to (for
+a push, the source of each refspec), not the index. A command it cannot read is judged on tracked, staged and named files only. `git stash`
 is not held.
 Wrappers (`time`, `xcrun`, `nice`, `timeout`, `stdbuf`, `rlwrap`), a glob or `hash -p` name as the
 program, a link to git under another name, `make`, `npm` and other task runners whose file names
@@ -486,7 +500,10 @@ commit without it; errors are logged to `~/.ai-rules/logs/pre-commit-review.log`
 NotebookEdit it holds back a change to anything under `~/.ai-rules`, Claude Code's
 `settings*.json` and hooks, `~/.git-templates`, the global and XDG git config, and a git
 folder's `config`, `hooks` and the gate's files there (the review ledger, the approved tree, the
-scan records), with links resolved. After a Write or Edit under `.harness/reviews` it records the stamp in the
+scan records), with links resolved, hard links recognized and letter case ignored. Text that
+sets `hooksPath` or opens an `[include]` or `[includeIf]` section in git config syntax is held in
+any file; a `.gitmodules` or TOML `path = ...` is not.
+After a Write or Edit under `.harness/reviews` it records the stamp in the
 ledger at once. At SessionStart it records what `harness-exclude` and `trusted` hold, and it
 reads the stamps again at Stop; SessionEnd forgets the session. While a session is live, a line
 added to either file since it started does not count for the commit gate (a `harness trust`
@@ -509,13 +526,18 @@ could hold a secret (a rebase without conflicts, a fast-forward to a branch's co
 starting Python. HEAD alone, the stash and notes are not judged. A clone's own updates are its
 starting point and pass; the hooks find the new repository from `GIT_DIR`, so a clone from
 outside any repository, a bare clone, `submodule add` and `worktree add` work. If the check
-cannot run, or a first pull of a long history passes its 60-second deadline, the update is
-blocked with "files were not checked". `AI_GATE_BYPASS=1 git ...` skips it for one command,
-with a warning.
+cannot run, or does not finish in time, the update is blocked with "files were not checked". The
+deadline is 60 seconds plus 4 ms for each new object, up to 15 minutes, so a first pull of a long
+history finishes. After a held update the message names the way back: `git rebase --abort`,
+`git merge --abort`, or `git reset --merge` when git had already changed the files.
+`AI_GATE_BYPASS=1 git ...` skips it for one command, with a warning.
 
-**`pre-push`** scans the commits a push sends that the pushed remote does not hold yet (its
-tracking refs and what it reports), for secrets, conflict markers, open ledger findings and
-secrets in messages. Commit ids it has scanned are kept in
+**`pre-push`** scans the commits a push sends that the pushed remote does not hold yet. It
+leaves out what the other layers already judged (commits `reference-transaction` passed, the
+clone's starting point), what the remote reports for the refs pushed to, and remote-tracking
+tips that a `git fetch` of that same remote wrote; `reference-transaction` records those in
+`.git/ai-dotfiles-fetched-refs`, so a tip moved with `update-ref` or a fetch from a path, URL or
+`.` is not trusted. Commit ids it has actually read are kept in
 `.git/ai-dotfiles-pushed-scanned`, so the next push reads only new commits.
 `AI_GATE_BYPASS=1 git push` skips it, with a warning.
 
@@ -568,9 +590,9 @@ sibling folders are checked. A path containing `..` gets no exemption.
   `pre-push` checks again before commits leave the machine. Only `AI_GATE_BYPASS=1`, typed by
   the owner for one command, skips them, with a warning.
 - **A program can still turn local hooks off.** An agent that runs arbitrary code as you can
-  disable hooks with a hooks-path override hidden inside a program, or write files inside
-  `.git` directly. No local hook can stop that; pre-push (unless `git push --no-verify`) and CI
-  are the backstop. The Claude Code hooks are guardrails against mistakes and the obvious
+  set a hooks path or an environment variable inside a program, or write files inside `.git`
+  directly. No local hook can stop that; a hooks path left behind is caught before the next
+  command that may commit, and pre-push and CI are the backstop. The Claude Code hooks are guardrails against mistakes and the obvious
   shapes, not a sandbox.
 - **Server-side commits skip it.** Cloud agents never touch a local hook.
 - **PR bodies are not covered.** Commit messages only. CI backstop:

@@ -34,11 +34,21 @@ case "$input" in
     if [ -n "$file" ]; then
       real="$(cd "$(dirname -- "$file")" 2>/dev/null && pwd -P)/$(basename -- "$file")" || real=""
     fi
+    # Letter case is ignored: on a case-insensitive volume ~/.GITCONFIG and .Git/Config are the
+    # owner's files. Text naming hooksPath or a config include gets the content check.
+    shopt -s nocasematch
     case "$input $real" in
       *ai-rules*|*ai-dotfiles-*|*harness-exclude*|*trusted*|*harness.off*|*.claude/settings*|*.claude/hooks*|\
-      *git-templates*|*gitconfig*|*.config/git*|*/hooks/*|*/hooks|*/config|*/config.worktree) ;;
-      *) [ -n "$file" ] && [ ! -L "$file" ] && exit 0 ;;
-    esac ;;
+      *git-templates*|*gitconfig*|*.config/git*|*/hooks/*|*/hooks|*/config|*/config.worktree|\
+      *hookspath*|*include*) ;;
+      *)
+        # A second hard link to an owner's file has a name of its own: such a file gets the full look.
+        case "$file" in /*) path="$file" ;; *) path="./$file" ;; esac
+        if [ -n "$file" ] && [ ! -L "$file" ] && { [ ! -f "$path" ] || [ -z "$(find "$path" -maxdepth 0 -links +1 2>/dev/null)" ]; }; then
+          exit 0
+        fi ;;
+    esac
+    shopt -u nocasematch ;;
   *'"PostToolUse"'*)
     case "$input" in *.harness/reviews/*) ;; *) exit 0 ;; esac ;;
 esac

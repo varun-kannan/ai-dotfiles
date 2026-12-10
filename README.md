@@ -109,16 +109,20 @@ name) is staged, until a later review of that file no longer lists it or you acc
 in a terminal with `harness review --accept ID`. A missing or out-of-date review with nothing
 open only warns. In Claude Code, a separate hook runs the same checks, secrets and conflict
 markers included, before any Bash command that may write a commit: `git commit` in any form
-(`--no-verify` and `-c core.hooksPath=` included), merges, cherry-picks, stash, `commit-tree`,
-`update-ref`, rebase, and anything it cannot read, such as `eval`, `sh -c "$x"` or a pipe into a
-shell. It holds the command only when a check would block. Behind it, the git
+(`--no-verify` included), merges, cherry-picks, stash, `commit-tree`, `update-ref`, rebase,
+what a push sends, and anything it cannot read, such as `eval`, `sh -c "$x"` or a pipe into a
+shell. It holds the command only when a check would block. Any visible way to move git's hooks
+(`core.hooksPath`, config includes, `GIT_CONFIG_*`, `HOME` for git, `git push --no-verify`) is
+held outright, and so is a command that may commit while the effective hooks path skips the
+engine's pre-commit. Behind it, the git
 `reference-transaction` hook checks every branch update for secrets, conflict markers and
 open ledger findings, `--no-verify` included, and `pre-push` checks again before commits leave
 the machine. Content from upstream gets no exemption: a fetch is free, and what it brought is
 checked when it lands on a branch, so a pull whose history holds a fixture that looks like a
 secret stops until you run it with `AI_GATE_BYPASS=1` in a terminal. A clone's own updates
 pass. Only `AI_GATE_BYPASS=1`, typed by you for one command, skips these hooks. A program that
-runs as you can still turn local hooks off or write inside `.git`, so CI remains the backstop.
+runs as you can still set a hooks override inside its own code or write inside `.git`, so CI
+remains the backstop.
 `harness review` runs only in a
 repository you trust, without the repository's Claude Code settings, MCP servers or agents.
 
