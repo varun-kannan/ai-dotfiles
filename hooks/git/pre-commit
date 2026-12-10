@@ -17,13 +17,17 @@ H="${AI_RULES_HOME:-$HOME/.ai-rules}/bin/harness"
 # The question runs in the background while the staged files are listed and copied; nothing is
 # said or decided before its answer is in (excluded_wait).
 engine_skip=0
+EXCL="${AI_RULES_HOME:-$HOME/.ai-rules}/bin/gate-excluded"
+# A kept answer (bin/gate-excluded) ends an excluded repository's commit before anything starts.
+[ -x "$EXCL" ] && "$EXCL" --cached && exit 0
 excl_rc=""
 excl_pid=""
 tmp="$(mktemp -d 2>/dev/null)" || tmp=""
 [ -n "$tmp" ] && trap 'rm -rf "$tmp"' EXIT
 if [ -x "$H" ]; then
   if [ -n "$tmp" ]; then
-    ( "$H" excluded --gate --cwd "$PWD" >/dev/null 2>&1; echo $? > "$tmp/.excluded" ) &
+    ( "$H" excluded --gate --cwd "$PWD" >/dev/null 2>&1; rc=$?; echo $rc > "$tmp/.excluded"
+      [ -x "$EXCL" ] && "$EXCL" --record "$rc" ) &
     excl_pid=$!
   else
     "$H" excluded --gate --cwd "$PWD" >/dev/null 2>&1

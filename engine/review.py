@@ -1748,7 +1748,7 @@ SKIP_TEXT = re.compile(r"(?s)commit.*(?:--no-verify|\s-[A-Za-z]*n\b|hookspath|AI
 # Text that runs git to write a commit or skip its hook, in an argument of a program this hook
 # does not model (awk system(), vim -c "!...", a tool's own option): the command gets the full gate.
 RAW_GIT = re.compile(r"(?is)\bgit\b.*\b(?:commit|merge|cherry-pick|rebase|am|update-ref|commit-tree|pull|reset|stash|"
-                     r"revert|push)\b|--no-verify|hookspath|AI_HYGIENE_SKIP")
+                     r"revert|push|send-pack|http-push|receive-pack)\b|--no-verify|hookspath|AI_HYGIENE_SKIP")
 # Programs that only print or match their arguments: text in them is data.
 TEXT_SAFE = {"echo", "printf", "grep", "egrep", "fgrep", "rg", "ag", "ack", "cat", "less", "more", "head", "tail",
              "wc", "sort", "uniq", "man", "which", "type", "test", "[", "true", "false", "ls", "jq", "cut", "tr",
@@ -1786,6 +1786,32 @@ WRITERS = {"merge", "pull", "cherry-pick", "revert", "rebase", "am", "commit-tre
 # Git commands that upload commits. push runs the pre-push hook; send-pack and http-push run no
 # hook at all, so the commits they send are judged here or the command is held.
 PUSHERS = {"push", "send-pack", "http-push"}
+# Words that upload commits or skip or move git's hooks. Inside something the hook cannot read
+# (an inner shell with variables, xargs, inline code, a pipe into a shell) any of them holds the
+# command: what they do there cannot be judged. Elsewhere they are read as usual.
+DANGER_TEXT = re.compile(r"(?i)\bpush\b|send-pack|http-push|receive-pack|(?<![\w-])remote-(?:ext|fd)\b|git-remote-|"
+                         r"hookspath|core\.hooks|include\.path|includeif|GIT_CONFIG|--no-ver|"
+                         r"(?:^|[\s/'\"=:])\.git(?:/|\s|$)")
+# The same in a file a command runs (a script, a Makefile recipe, a package.json script): a bare
+# "push" is common there (array.push, docker push), so only one that follows git counts.
+FILE_DANGER = re.compile(r"(?i)send-pack|http-push|receive-pack|(?<![\w-])remote-(?:ext|fd)\b|git-remote-|"
+                         r"hookspath|core\.hooks|include\.path|includeif|GIT_CONFIG|--no-verify|"
+                         r"\.git/+(?:hooks|config)\b|\bgit\b[^\n;|&]{0,200}\bpush\b")
+# filter-branch options whose value is a command string, read as a command (see _Reader.payloads).
+FILTER_OPTIONS = {"--env-filter", "--tree-filter", "--index-filter", "--parent-filter", "--msg-filter",
+                  "--commit-filter", "--tag-name-filter", "--setup"}
+# git config keys and environment variables whose value is a command git runs.
+COMMAND_KEY = re.compile(r"(?i)^(?:core\.(?:editor|pager|sshcommand|askpass|fsmonitor|gitproxy)|sequence\.editor|"
+                         r"pager\..+|diff\.external|diff\..+\.(?:command|textconv)|filter\..+\.(?:clean|smudge|process)|"
+                         r"merge\..+\.driver|credential\..*helper|gpg\.(?:.+\.)?program|(?:diff|merge)tool\..+\.cmd|"
+                         r"remote\..+\.(?:receivepack|uploadpack))$")
+COMMAND_ENV = ("GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_PAGER", "GIT_SSH_COMMAND", "GIT_EXTERNAL_DIFF", "GIT_ASKPASS",
+               "EDITOR", "VISUAL")
+# Words in a script that name another file it runs or includes, read in turn.
+FILE_REF = re.compile(r"(?:^|[\s\"'=(:;,])((?:~|\.{1,2})?/?[\w.@+-]+(?:/[\w.@+-]+)+|"
+                      r"[\w.@+-]+\.(?:sh|bash|zsh|mk|make|py|js|mjs|cjs|ts|rb|pl|php|lua|ya?ml|just))(?=$|[\s\"';)&|,])",
+                      re.M)
+INCLUDE_LINE = re.compile(r"(?m)^\s*(?:-?include|sinclude|import)\s+([^\n#]+)")
 # Settings that decide what a push with no refspec sends.
 PUSH_CONFIG_KEY = re.compile(r"(?i)^(?:remote\..+\.(?:push|mirror)|push\.default|remote\.pushdefault|"
                              r"branch\..+\.(?:pushremote|remote))$")
@@ -1808,6 +1834,11 @@ WRITE_WORD = re.compile(r"(?:^|[\s;&|(])(?:rm|rmdir|mv|cp|ln|tee|touch|truncate|
 # git folder's config and hooks.
 OWNER_TEXT = re.compile(r"(?i)ai-rules|ai-dotfiles-|\.claude/(?:settings|hooks)|git-templates|\.gitconfig|"
                         r"\.config/git\b|\.git/+(?:config|hooks|info)\b|\bcd\s+\S*\.git(?:/|\s|$|;|&)")
+# A word built from a variable or a substitution whose literal tail is a git hook, a git folder's
+# config or a gate record: in a write, it may well point into a git folder.
+GIT_FOLDER_TAIL = re.compile(r"(?i)[$`)}][^\s;&|]*/+(?:hooks/+(?:pre-|post-|commit-msg|reference-transaction|"
+                             r"applypatch|prepare-commit-msg|update|fsmonitor)|config(?:\s|$|[;&|]))|"
+                             r"[$`)}][^\s;&|]*ai-dotfiles-")
 # Settings that move git's hooks or the templates new repositories get them from: held whatever
 # the rest of the command does. A commit's own --template (a message template) is not one.
 # Config includes and every config-file environment variable (GIT_CONFIG, _GLOBAL, _SYSTEM, the
@@ -1844,8 +1875,9 @@ TERMINAL_FILE = re.compile(r"(?i)\.(?:command|tool|sh|bash|zsh|terminal)$")
 _MISSING = object()
 
 
-def _parse(command):
-    """[(words, redirections)] for each simple command, None when it does not parse as shell words."""
+def _parse(command, seps=False):
+    """[(words, redirections)] for each simple command, None when it does not parse as shell words.
+    seps: [(words, redirections, the separator after it)] instead."""
     lex = shlex.shlex(command, posix=True, punctuation_chars="();<>|&\n")
     lex.whitespace = " \t\r"
     # A variable stays part of its word ($o, ${K}Path, "${a[@]}"), and so do refspecs and -c values
@@ -1860,7 +1892,7 @@ def _parse(command):
         tok = tokens[i]
         if tok in SEPARATORS:
             if words or redirs:
-                out.append((words, redirs))
+                out.append((words, redirs, tok) if seps else (words, redirs))
             words, redirs = [], []
         elif tok in REDIRECTS:
             # `2>&1` arrives as "2", ">&", "1": the descriptor before the operator is not a word.
@@ -1872,7 +1904,7 @@ def _parse(command):
             words.append(tok)
         i += 1
     if words or redirs:
-        out.append((words, redirs))
+        out.append((words, redirs, "") if seps else (words, redirs))
     return out
 
 
@@ -1962,6 +1994,8 @@ def _writes(sub, args, folder):
         return any(a in ("-f", "--force", "-M", "-C", "--move", "--copy") for a in args)
     if sub in ("checkout", "switch"):
         return any(a in ("-B", "-C", "--force-create") for a in args)
+    if sub == "fetch" and any(":" in a for a in plain[1:]):
+        return True                       # a refspec that names where it stores: judged on its source
     if sub in ("push", "fetch"):
         return bool(plain) and plain[0] in (".", "./")
     if sub == "config":
@@ -2020,6 +2054,15 @@ def _targets(sub, args):
         if refspecs[:1] == ["tag"] or any(s.startswith("^") or "*" in s for s in sources):
             return None
         return [s for s in sources if s]
+    if sub == "fetch":
+        # A source that names a commit here (git fetch . C:refs/remotes/origin/x, or a forged url)
+        # is judged as a branch update is; a remote's own ref name names nothing here.
+        plain = [a for a in args if not a.startswith("-")]
+        specs = [a.lstrip("+") for a in plain[1:] if ":" in a]
+        if not specs or any(a.startswith("-") and a not in ("-q", "--quiet", "-v", "--verbose", "-f", "--force",
+                                                              "--no-tags", "--prune", "-p") for a in args):
+            return None
+        return [s.split(":", 1)[0] for s in specs if s.split(":", 1)[0] and "*" not in s]
     if sub not in TARGET_VALUE:
         return None
     values = TARGET_VALUE[sub]
@@ -2103,7 +2146,7 @@ def _refs(folder, prefix="refs/"):
     return None if r is None or r.returncode != 0 else [l for l in r.stdout.splitlines() if l]
 
 
-def _push_targets(folder, sub, args, configs):
+def _push_targets(folder, sub, args, configs, out=None):
     """(words, None): the refs and revisions whose commits a push, send-pack or http-push sends,
     for _judge_targets; branches and tags are left out, since a branch update already judged
     them. (None, why) when what it sends cannot be worked out here."""
@@ -2142,6 +2185,8 @@ def _push_targets(folder, sub, args, configs):
     else:
         refspecs = plain[1:]
         remote = None
+    if out is not None:
+        out["remote"] = remote if sub == "push" else (plain[0] if plain else None)
     # The command reader splits "+a:b" and "HEAD^{}" at their punctuation: glue them back.
     glued = []
     for word in refspecs:
@@ -2221,6 +2266,11 @@ class _Reader:
         self.dynamic = False              # an earlier step may make the objects or refs a later word names
         self.env_unknown = False          # an earlier step sets environment variables the hook cannot read
         self.push_config = False          # an earlier step changes what a push with no refspec sends
+        self.from_input = False           # inside xargs, find -exec or parallel: more arguments come from input
+        self.elsewhere = False            # inside submodule foreach: the repository is each submodule
+        self.files_read = set()
+        self.construct = ""               # the words of the command being read, and of any piped into it
+        self.pipe_text = ""
 
     def expand(self, word):
         """word with $NAME and ${NAME} filled in from what the command set, or None when it holds
@@ -2236,25 +2286,23 @@ class _Reader:
         """A visible way around the git hooks that the hook reads only after filling in variables."""
         self.actions.append({"kind": "override", "why": why, "folder": self.folder, "env": {}})
 
-    def opaque(self, folder=_MISSING, narrow=False):
-        self.unreadable = self.unreadable or not narrow
-        self.dynamic = True
-        self.actions.append({"kind": "opaque", "folder": self.folder if folder is _MISSING else folder, "env": {}})
-
     def run(self, command, depth=0):
         if depth > 4:
             self.opaque()
             return
-        parsed = _parse(command)
+        parsed = _parse(command, seps=True)
         if parsed is None:
             # bash would not run what shlex cannot split either, unless it is shell syntax shlex
             # does not know; anything that looks like it starts git counts as unreadable.
             if re.search(r"git|eval|\$|`|\bsh\b|bash|zsh", command):
                 self.opaque()
             return
-        for words, redirs in parsed:
+        pipe = []
+        for words, redirs, sep in parsed:
             if words:
+                self.pipe_text = " ".join(pipe)
                 self.simple(words, redirs, depth)
+            pipe = pipe + words + [t for _, t in redirs] if sep in ("|", "|&") else []
 
     def simple(self, words, redirs, depth):
         self.words.extend(words)
@@ -2278,18 +2326,164 @@ class _Reader:
             return
         self.command(words[i:], env, redirs, depth)
 
-    def script(self, path, shell=False):
-        """A script file the command runs: unreadable when it is a shell script that names git."""
-        full = os.path.join(self.folder or self.cwd, os.path.expanduser(path))
-        data = safefs.read_small(full, 1 << 20)
+    def unread(self, word, where):
+        """A word that uploads commits or skips git's hooks, somewhere the hook cannot read."""
+        if not any(a["kind"] == "unread" for a in self.actions):
+            self.actions.append({"kind": "unread", "folder": self.folder or self.cwd, "env": {},
+                                 "word": _plain(word.strip(), 40), "where": where})
+
+    def opaque(self, folder=_MISSING, narrow=False, text=None):
+        self.unreadable = self.unreadable or not narrow
+        self.dynamic = True
+        found = DANGER_TEXT.search(self.construct if text is None else text)
+        if found:
+            self.unread(found.group(0), _plain(self.construct, 160))
+        elif text is None:
+            # A file the unreadable part names (cat up.sh | sh, sh -c "$(cat cmd)") may be its code.
+            for word in list(dict.fromkeys(re.findall(r"[\w./~@+-]+", self.construct)))[:64]:
+                if ("/" in word or "." in word) and word not in (".", "..") and os.path.isfile(
+                        os.path.join(self.folder or self.cwd, os.path.expanduser(word))):
+                    self.script(word, depth=1)
+        self.actions.append({"kind": "opaque", "folder": self.folder if folder is _MISSING else folder, "env": {}})
+
+    def script(self, path, shell=False, depth=0, targets=None):
+        """A script file the command runs, or a task runner's file (targets: the make or just
+        targets asked for). A word in it that uploads commits or skips git's hooks holds the
+        command, and so does one in a file it names; a shell script that names git is
+        unreadable. depth > 0: a file named from another, read for those words only."""
+        full = os.path.realpath(os.path.join(self.folder or self.cwd, os.path.expanduser(path)))
+        if full in self.files_read or len(self.files_read) >= 32:
+            return
+        self.files_read.add(full)
+        data = safefs.read_small(full, (1 << 20) if depth == 0 else (1 << 18))
+        if data is None or b"\0" in data[:8192]:
+            return
+        text = data.decode("utf-8", "replace")
+        if targets is not None:
+            text = self.recipes(full, text, targets)
+        found = FILE_DANGER.search(text)
+        if found:
+            self.unread(found.group(0), _plain(path, 160))
+            return
+        if depth < 3:
+            refs = FILE_REF.findall(text) + [w for line in INCLUDE_LINE.findall(text) for w in line.split()]
+            for ref in list(dict.fromkeys(refs))[:64]:
+                for base in (os.path.dirname(full), self.folder or self.cwd):
+                    candidate = os.path.join(base, os.path.expanduser(ref.strip("'\"")))
+                    if os.path.isfile(candidate):
+                        self.script(candidate, depth=depth + 1)
+                        break
+        if depth or not shell and not (path.endswith(".sh") or not data.startswith(b"#!")
+                                       or re.match(rb"#![^\n]*\b(?:ba|z|da|k|mk|a)?sh\b", data)):
+            return
+        if b"git" in data:
+            self.opaque(text="")
+
+    def recipes(self, full, text, targets):
+        """The part of a Makefile or justfile that the named targets run: their recipes and those
+        of what they depend on, the variable lines, and included files. The whole text when a
+        target is not found as a plain rule."""
+        for line in INCLUDE_LINE.findall(text):
+            for word in line.split()[:16]:
+                extra = safefs.read_small(os.path.join(os.path.dirname(full), word.strip("'\"")), 1 << 18)
+                if extra is not None and b"\0" not in extra[:8192]:
+                    text += "\n" + extra.decode("utf-8", "replace")
+        rules, other, current = {}, [], None
+        for line in text.splitlines():
+            if line[:1] in ("\t", " ") and current is not None:
+                rules[current][1].append(line)
+                continue
+            m = re.match(r"^([^\s:=#][^:=#]*?)\s*::?(?!=)\s*([^=]*)$", line)
+            if m and not line.startswith(("export ", "include ", "-include ")):
+                deps = m.group(2).split("#")[0].split()
+                names = m.group(1).split()
+                for name in names:
+                    rules.setdefault(name, ([], []))[0].extend(deps)
+                current = names[0] if names else None
+                for name in names[1:]:
+                    rules[name] = rules[current]
+                continue
+            current = None
+            if not INCLUDE_LINE.match(line):
+                other.append(line)
+        wanted = list(targets) or [next((n for n in rules if not n.startswith(".")), None)]
+        out, seen = list(other), set()
+        while wanted:
+            name = wanted.pop()
+            if name is None or name in seen:
+                continue
+            seen.add(name)
+            if name not in rules:
+                if os.path.exists(os.path.join(os.path.dirname(full), name)):
+                    continue              # a file that is already there
+                return text
+            out.extend(rules[name][1])
+            wanted.extend(d.split(":")[-1] for d in rules[name][0] if not d.startswith("$"))
+        return "\n".join(out)
+
+    def nested(self, folder, call, *args, **flags):
+        """call(*args) with the folder (and any flag attributes) set for its length."""
+        saved = (self.folder, self.moved, self.wrote) + tuple(getattr(self, k) for k in flags)
+        self.folder = folder
+        for k, v in flags.items():
+            setattr(self, k, v)
+        try:
+            call(*args)
+        finally:
+            self.folder, self.moved, self.wrote = saved[:3]
+            for k, v in zip(flags, saved[3:]):
+                setattr(self, k, v)
+
+    def runner(self, name, rest, env, redirs, depth):
+        """xargs, find -exec, parallel...: the command they run is read for what it names, with
+        the note that more arguments come from their input."""
+        starts = [j for j, w in enumerate(rest) if GIT_NAME.match(os.path.basename(w))
+                  or os.path.basename(w) in SHELLS or w in ("env", "eval") or w in WRAPPERS]
+        if not starts:
+            return
+        inner = rest[starts[0]:]
+        for stop in (";", "+", "\\;", ":::", "::::"):
+            if name in ("find", "fd", "parallel") and stop in inner:
+                inner = inner[:inner.index(stop)]
+        construct = self.construct
+        self.nested(self.folder, self.command, inner, env, [], depth + 1, from_input=True)
+        self.construct = construct
+
+    def package_scripts(self, path, runner, rest, depth):
+        """npm, yarn, pnpm or bun: the package.json scripts the command runs are read as commands."""
+        data = safefs.read_small(path, 1 << 20)
         if data is None:
             return
-        if not shell and not (path.endswith(".sh") or re.match(rb"#![^\n]*\b(?:ba|z|da|k|mk|a)?sh\b", data)):
+        try:
+            scripts = json.loads(data.decode("utf-8", "replace")).get("scripts") or {}
+        except (ValueError, AttributeError):
+            scripts = None
+        if not isinstance(scripts, dict):
+            self.script(path, shell=True)
             return
+        valued = ("--prefix", "-C", "--dir", "--cwd", "--workspace", "-w", "--filter", "-F")
+        words = [w for j, w in enumerate(rest) if not w.startswith("-") and not (j and rest[j - 1] in valued)]
+        names = None
+        if not words or runner == "npx":
+            names = []
+        elif words[0] in ("run", "run-script", "rum", "urn"):
+            names = words[1:2]
+        elif words[0] in ("test", "t", "tst", "start", "stop", "restart"):
+            names = [{"t": "test", "tst": "test"}.get(words[0], words[0])]
+        elif words[0] in ("install", "i", "ci", "add", "publish", "pack"):
+            names = ["install", "prepare", "prepublish", "prepublishOnly", "pack", "publish"]
+        elif runner in ("yarn", "pnpm", "bun") and words[0] in scripts:
+            names = words[:1]
+        selected = list(scripts) if names is None else [k for n in names for k in ("pre" + n, n, "post" + n)]
+        for key in selected:
+            value = scripts.get(key)
+            if isinstance(value, str):
+                self.nested(os.path.dirname(path), self.run, value, depth + 1)
         if b"git" in data:
             self.opaque()
 
     def command(self, words, env, redirs, depth):
+        self.construct = " ".join(words + [t for _, t in redirs] + [self.pipe_text])
         while words and words[0] in KEYWORDS:
             words = words[1:]
         if not words:
@@ -2369,6 +2563,10 @@ class _Reader:
             else:
                 self.run(" ".join(rest), depth + 1)
             return
+        if name in ("source", ".") and rest and "$" not in rest[0] and "`" not in rest[0]:
+            self.script(rest[0], shell=True)
+        if name in RUNNERS:
+            self.runner(name, rest, env, redirs, depth)
         if name in ("source", ".", "alias", "hash") or name in RUNNERS:
             if name in ("source", ".") or any(GIT_NAME.match(os.path.basename(w)) or "$" in w or "`" in w
                                               or os.path.basename(w) in SHELLS or w == "eval" for w in rest):
@@ -2400,12 +2598,20 @@ class _Reader:
                     self.run(code, depth + 1)
                 return
             files = [a for a in rest if not a.startswith("-")]
+            here = [t for op, t in redirs if op == "<<<"]
             if files:
                 self.script(files[0], shell=True)
+            elif here and "$" not in here[-1] and "`" not in here[-1]:
+                self.run(here[-1], depth + 1)
             else:
+                for op, target in redirs:
+                    if op == "<" and "$" not in target and "`" not in target:
+                        self.script(target, shell=True)
                 self.opaque()             # reads its commands from stdin: a pipe, a here-string, a file
             return
-        if INTERPRETER.match(name):
+        bun_task = name == "bun" and rest[:1] != ["-e"] and not any(
+            os.path.isfile(os.path.join(self.folder or self.cwd, a)) for a in rest[:2] if not a.startswith("-"))
+        if INTERPRETER.match(name) and not bun_task:
             code = None
             for j, a in enumerate(rest):
                 if a in CODE_FLAGS and j + 1 < len(rest):
@@ -2424,9 +2630,32 @@ class _Reader:
             return
         if name in TASK_RUNNERS:
             base = self.folder or self.cwd
-            named = [rest[j + 1] for j, a in enumerate(rest[:-1]) if a in ("-f", "--file", "--makefile")]
+            # Options that point the runner at another folder or file (make -C, npm --prefix,
+            # pnpm --dir, yarn --cwd, just --justfile, task --taskfile).
+            dirs, files = ("-C", "--directory", "--prefix", "--dir", "--cwd", "--working-directory"), \
+                ("-f", "--file", "--makefile", "--justfile", "--taskfile", "-t")
+            named, j = [], 0
+            while j < len(rest):
+                opt, eq, value = rest[j].partition("=")
+                if opt in dirs + files and (eq or j + 1 < len(rest)):
+                    value = value if eq else rest[j + 1]
+                    if opt in dirs:
+                        base = os.path.join(base, os.path.expanduser(value))
+                    else:
+                        named.append(value)
+                    j += 1 if eq else 2
+                    continue
+                j += 1
             for found in named or TASK_RUNNERS[name]:
-                self.script(os.path.join(base, found) if not os.path.isabs(found) else found, shell=True)
+                path = os.path.join(base, found) if not os.path.isabs(found) else found
+                if found == "package.json" and not named:
+                    self.package_scripts(path, name, rest, depth)
+                elif name in ("make", "gmake", "just"):
+                    self.script(path, shell=True, targets=[
+                        a for j, a in enumerate(rest) if not a.startswith("-") and "=" not in a and not (
+                            j and rest[j - 1] in dirs + files + ("-I", "-o", "-W"))])
+                else:
+                    self.script(path, shell=True)
             return
         if "/" in first:
             self.script(first)
@@ -2436,6 +2665,11 @@ class _Reader:
     def push(self, sub, args, target, folder, configs):
         """A push, send-pack or http-push: the commits it sends, judged as a branch update is
         (_push_targets), or a hold when they cannot be worked out here."""
+        if self.from_input or self.elsewhere:
+            self.actions.append(dict(target, kind="push", sub=sub, why="it runs inside %s, so part of what it is told "
+                                     "to send or where it runs is not in the command" % (
+                                         "git submodule foreach" if self.elsewhere else "xargs, find -exec or parallel")))
+            return
         words = [self.expand(a) for a in args]
         if any(w is None for w in words):
             self.override("git %s with an argument built by a variable or a substitution it cannot read" % sub)
@@ -2455,12 +2689,57 @@ class _Reader:
         if folder is None:
             self.actions.append(dict(target, kind="push", sub=sub, why="which repository it runs in is not known"))
             return
-        found, why = _push_targets(folder, sub, words, configs)
+        out = {}
+        found, why = _push_targets(folder, sub, words, configs, out)
         if found is None:
             self.actions.append(dict(target, kind="push", sub=sub, why=why))
             return
         self.actions.append(dict(target, kind="write", sub=sub, untracked=False, targets=found, strict=sub != "push",
-                                 dynamic=self.dynamic, env_unknown=self.env_unknown))
+                                 dynamic=self.dynamic, env_unknown=self.env_unknown, remote=out.get("remote"),
+                                 push_words=words))
+
+    def payloads(self, sub, args, folder, depth):
+        """The command strings that rebase --exec, bisect run, submodule foreach, filter-branch
+        filters and difftool --extcmd run, each read as a command of its own."""
+        strings, argv, elsewhere = [], None, False
+        if sub in ("rebase", "difftool"):
+            long = "--exec" if sub == "rebase" else "--extcmd"
+            i = 0
+            while i < len(args) and args[i] != "--":
+                a = args[i]
+                if a == long or (a.startswith("-") and not a.startswith("--") and a.endswith("x")):
+                    strings.extend(args[i + 1:i + 2])
+                    i += 2
+                    continue
+                if a.startswith(long + "="):
+                    strings.append(a.split("=", 1)[1])
+                elif a.startswith("-x") and len(a) > 2:
+                    strings.append(a[2:])
+                i += 1
+        elif sub == "bisect" and args[:1] == ["run"]:
+            argv = args[1:]
+        elif sub == "submodule" and "foreach" in args:
+            rest = args[args.index("foreach") + 1:]
+            while rest and rest[0].startswith("-"):
+                rest = rest[1:]
+            strings, argv, elsewhere = (rest, None, True) if len(rest) == 1 else ([], rest, True)
+        elif sub == "filter-branch":
+            for i, a in enumerate(args):
+                opt, eq, value = a.partition("=")
+                if opt in FILTER_OPTIONS:
+                    strings.extend([value] if eq else args[i + 1:i + 2])
+        if not strings and not argv:
+            return
+        start = len(self.actions)
+        flags = {"elsewhere": True} if elsewhere else {}
+        for text in strings:
+            self.nested(folder, self.run, text, depth + 1, **flags)
+        if argv:
+            self.nested(folder, self.command, argv, {}, [], depth + 1, **flags)
+        if elsewhere:
+            # Commits in each submodule are the submodule's own hooks' to judge.
+            self.actions[start:] = [a for a in self.actions[start:]
+                                    if a["kind"] not in ("commit", "write", "patch") or a.get("sub") in PUSHERS]
 
     def real_program(self, word):
         """The real path of the program a word runs (a link followed), or None."""
@@ -2618,6 +2897,13 @@ class _Reader:
             self.opaque(folder)           # an alias chain that does not end
             return
         target = {"folder": folder, "git_dir": git_dir, "work_tree": work_tree, "env": env, "skips": skips}
+        commands = [s for k, s in configs if COMMAND_KEY.match(k)] + [env[k] for k in COMMAND_ENV if k in env]
+        for text in commands:
+            if text is None:
+                self.opaque(folder, narrow=True)
+            elif text.strip():
+                self.nested(folder, self.run, text.strip().lstrip("!"), depth + 1)
+        self.payloads(sub, subargs, folder, depth)
         if program:
             # A setting that names a program git runs (an fsmonitor, a filter, an editor, hooks
             # elsewhere), on any git command: it runs what this hook cannot see.
@@ -2645,6 +2931,11 @@ class _Reader:
                 and any(PUSH_CONFIG_KEY.match(self.expand(a) or "") or self.expand(a) is None for a in subargs
                         if not a.startswith("-")):
             self.push_config = True
+        keys = [a for a in subargs if not a.startswith("-")]
+        keys = keys[1:2] if keys[:1] and keys[0] in ("set", "unset", "rename-section", "remove-section") else keys[:1]
+        if sub == "config" and keys and self.expand(keys[0]) is None and not any(
+                a in ("--get", "--get-all", "--get-regexp", "--list", "-l", "get", "list") for a in subargs):
+            self.override("git config with a setting name built by a variable or a substitution")
         if sub in PUSHERS:
             self.push(sub, subargs, target, folder, configs)
         elif sub.startswith("remote-") or sub in ("receive-pack",):
@@ -2736,7 +3027,8 @@ def _glob_targets(word, folder):
     if not any(c in text for c in "*?["):
         return [base]
     try:
-        return glob.glob(base)[:50]
+        # A variable may stand for a hidden folder (.git), which a plain * does not match.
+        return (glob.glob(base) + glob.glob(re.sub(r"(^|/)\*", r"\1.*", base)))[:50]
     except (OSError, ValueError, re.error):
         return []
 
@@ -2832,7 +3124,15 @@ def owner_only(command, cwd=None):
             elif re.search(r"[$`*?\[]", word) and "harness" in command:
                 hit = True                # h=harness; $h trust
     if not hit and WRITE_WORD.search(command):
-        if OWNER_TEXT.search(command):
+        # Variables the command itself sets (d=.git; rm $d/hooks/pre-push) are filled in first.
+        assigned = {}
+        for ws, _ in parsed:
+            for w in ws:
+                if ASSIGNMENT.match(w) and not re.search(r"[$`]", w):
+                    name, _, value = w.partition("=")
+                    assigned[name] = value
+        filled = VARIABLE.sub(lambda m: assigned.get(m.group(1) or m.group(2), m.group(0)), command)
+        if OWNER_TEXT.search(command) or OWNER_TEXT.search(filled) or GIT_FOLDER_TAIL.search(command):
             hit = True
         else:
             owner = _owner_paths()
@@ -2933,10 +3233,12 @@ def check_commit(commit):
         # Files written earlier in the same command are not on disk yet: what the command itself
         # says is read for secrets, and the commit is checked as one the hook cannot read.
         found = text_check(commit.get("text") or "")
+        later = ("no git hook here checks it later either, since core.hooksPath names hooks that do not run the gate"
+                 if commit.get("hooks_gap") else "the reference-transaction hook checks it as the branch moves")
         return True, _held(top, found + [
             "this command changes files or the index and then commits without the git pre-commit hook, so what it "
-            "commits cannot be checked in advance (the reference-transaction hook checks it as the branch moves). Run "
-            "the edit first, then commit in a command of its own."])
+            "commits cannot be checked in advance (%s). Run the edit first, then commit in a command of its own."
+            % later])
     current = fingerprint(top)
     same = [x for f, x in commit.get("other", []) if toplevel(f) == top]
     adds = [(f, args) for f, args in commit.get("adds", []) if toplevel(f) == top]
@@ -2981,6 +3283,14 @@ def check_commit(commit):
         if fp == EMPTY:
             return None
         result = gate_check(top, None, fp, mode)
+    if result["held"] and commit.get("after_write") and not skips:
+        # An earlier step of the same command writes files (echo merged > README after a conflict):
+        # what was read here is their old content. The git pre-commit hook sees the new content.
+        if mode == "quiet":
+            return None
+        return False, ("Review gate note for %s: this command writes files before it commits, so the gate read their "
+                       "old content, which it would block:\n%s\nThe git pre-commit hook checks what the commit really "
+                       "records." % (top, "\n".join(result["held"])))
     if result["held"]:
         return True, _held(top, result["held"])
     if result["gaps"]:
@@ -3092,12 +3402,17 @@ def run_checks(actions, cwd, moved=False):
                 notes.append("Review gate note for %s: core.hooksPath (from the repository, global or included git "
                              "config) names hooks that do not run the commit gate, so git checks nothing here and "
                              "this hook judges each commit and push itself, holding only what the gate would block. "
-                             "To have git check too, call ~/.git-templates/hooks/pre-commit (and pre-push) from the "
-                             "hook manager's hooks." % top)
+                             "To have git check too, call ~/.git-templates/hooks/pre-commit, reference-transaction and "
+                             "pre-push from the hook manager's hooks." % top)
         if top is not None and hooks_gap.get(top) == "off":
             continue
-        if top is not None and hooks_gap.get(top):
-            # No git hook runs here: the command is judged as one that skips them.
+        gap = hooks_gap.get(top) if top is not None else None
+        if gap and (gap is True or ("pre-commit" if kind == "commit" else "reference-transaction") in gap):
+            # The git hook that would check this does not run here: the command is judged as one
+            # that skips it. A push is judged against the remote when no branch update was judged.
+            action = dict(action, skips=True, hooks_gap=gap is True or "reference-transaction" in gap)
+            may_skip = True
+        elif gap and action.get("sub") in PUSHERS and "pre-push" in gap:
             action = dict(action, skips=True)
             may_skip = True
         if top is None:
@@ -3124,6 +3439,13 @@ def run_checks(actions, cwd, moved=False):
             if found:
                 held.append(_held(top, [m for _, m in found]))
             continue
+        if kind == "unread":
+            held.append("Held back in %s: \"%s\" (which uploads commits or skips or moves git's hooks) appears in %s, "
+                        "where the commit gate cannot read what it does, so it cannot judge it in advance. Write the git "
+                        "command in plain words with no variable, substitution, xargs or inner shell around it; if the "
+                        "command is intended, the owner can run it in a terminal (with AI_GATE_BYPASS=1 if a git hook "
+                        "objects)." % (top, action["word"], action["where"]))
+            continue
         if kind == "push":
             held.append("Held back in %s: git %s uploads commits, and the commit gate cannot tell in advance which: "
                         "%s. Name what to send in plain words (git push origin <branch>), with no variable or "
@@ -3135,7 +3457,10 @@ def run_checks(actions, cwd, moved=False):
                 and (pusher or not action.get("dynamic")):
             # A push is judged on what its words name now even after an earlier step of the same
             # command: the commits that step makes are judged below, through the index.
-            verdict = _judge_targets(top, action["targets"])
+            if pusher and action.get("hooks_gap"):
+                verdict = _judge_gap_push(top, action)
+            else:
+                verdict = _judge_targets(top, action["targets"])
             if verdict is None and action.get("strict"):
                 verdict = ([], ["a ref it sends names no commit git knows"])
             if verdict is not None:
@@ -3235,6 +3560,65 @@ def _judge_targets(top, words):
         return [], ["the commits it brings could not be read (%s)" % _plain(exc or "the deadline passed")]
     return ["%s  %s%s  %s" % (rule, _plain(path), ":%d:%d" % (line, col) if line else "", _plain(message, 400))
             for level, path, line, col, rule, message in found if level == "HARD"], []
+
+
+def _judge_gap_push(top, action):
+    """(held lines, gaps) for a push from a repository whose hooks path skips the gate, where no
+    reference-transaction hook judged the commits already on its branches: everything it sends
+    that the push remote's tracking refs and the gate's caches do not hold is judged, as the
+    pre-push hook judges a push. None when a word names no commit git knows."""
+    gate = _commit_gate()
+    if gate is None or not hasattr(gate, "judge_commits") or not hasattr(gate, "_existing"):
+        return [], ["the secret and conflict scan (bin/commit-gate) is not installed"]
+    words = list(action["targets"])
+    flags = set(w.split("=", 1)[0] for w in action.get("push_words") or () if w.startswith("-"))
+    for flag, prefix in (("--all", "refs/heads/"), ("--branches", "refs/heads/"), ("--mirror", "refs/"),
+                         ("--tags", "refs/tags/")):
+        if flag in flags:
+            found = _refs(top, prefix)
+            if found is None:
+                return [], ["git did not list the refs it sends"]
+            words.extend(found)
+    shas = []
+    for word in dict.fromkeys(words):
+        if not word or word.startswith("-") or "\0" in word:
+            return None
+        r = _git(top, "rev-parse", "-q", "--verify", word + "^{commit}")
+        if r is None:
+            return [], ["git did not answer in time"]
+        if r.returncode != 0 or not HEX.match(r.stdout.strip()):
+            return None
+        shas.append(r.stdout.strip())
+    if not shas:
+        return [], []
+    remote = action.get("remote") or ""
+    tracking = []
+    if action.get("sub") == "push" and re.match(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$", remote) and ".." not in remote:
+        r = _git(top, "for-each-ref", "--format=%(objectname)", "refs/remotes/%s/" % remote)
+        tracking = r.stdout.split() if r is not None and r.returncode == 0 else []
+    try:
+        cache = gate._scanned_path(str(top))
+        done = gate._read_scanned(cache)
+        known = done + gate._read_scanned(gate._judged_path(str(top))) + gate._read_scanned(gate._baseline_path(str(top)))
+        todo = [s for s in shas if s not in known]
+        if not todo:
+            return [], []
+        negatives = gate._existing(str(top), tracking + known, "commit")
+        walked = []
+        found = gate.judge_commits(str(top), todo, _levels(top, gate), deadline=time.monotonic() + _budget(CONTENT_BUDGET),
+                                   negatives=negatives, tree_commits=negatives, walked=walked)
+    except OutOfTime:
+        raise
+    except Exception as exc:
+        return [], ["the commits it sends could not be read (%s)" % _plain(exc or "the deadline passed")]
+    lines = ["%s  %s%s  %s" % (rule, _plain(path), ":%d:%d" % (line, col) if line else "", _plain(message, 400))
+             for level, path, line, col, rule, message in found if level == "HARD"]
+    if not lines:
+        try:
+            gate._write_scanned(str(top), cache, done, [s for s in todo if s in set(walked)])
+        except Exception:
+            pass
+    return lines, []
 
 
 def _failed(top, skips):
@@ -3379,8 +3763,9 @@ def hook(stdin, default_cwd=None):
 
 
 def _unexpected_hooks_path(top):
-    """True when the effective core.hooksPath (includes and global config counted) names hooks whose
-    pre-commit is not the engine's and does not call it. git that does not answer counts as True."""
+    """The set of the gate's hooks (pre-commit, reference-transaction, pre-push) that the hooks the
+    effective core.hooksPath (includes and global config counted) names leave out; False when none
+    or no hooks path is set, True when git does not answer."""
     # Not hardened: the hardening sets core.hooksPath itself and would hide the value asked about.
     r = gitsafe.run(top, "config", "--get", "core.hooksPath", harden=False, timeout=_budget(HOOK_GIT_TIMEOUT))
     if r is None:
@@ -3390,7 +3775,8 @@ def _unexpected_hooks_path(top):
     if r.returncode != 0:
         return True
     from . import doctor
-    return doctor.hooks_path_gap(top) is not None
+    found = doctor.gate_hooks_missing(top)
+    return set(found[0]) if found else False
 
 
 ALLOW_TEXT = "hygiene:allow-secret"

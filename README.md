@@ -40,11 +40,12 @@ config/                     token budgets, relevance, decisions, project rules (
 engine/                     project engine: detection, safe file and git access, decisions, generation, doctor
 shell/                      zsh cd trigger
 tests/                      engine, hook, CLI and installer tests
-bin/                        only these five are installed
+bin/                        only these six are installed
   commit-gate               pre-commit checks that block: secrets, merge conflict markers, open high review findings
   content-hygiene           scanner: hidden text, invisible chars, placeholders, scaffolding, acrostics, prose tells
   check-deps                imports not declared in the project manifest
   context-manager.py        picks which agents, skills and rules fit a task and tier budget
+  gate-excluded             fast answer for the git hooks: is this repository in harness-exclude
   harness                   project engine CLI: status, doctor, tokens, trust, untrust, init, remove, plan, review, eval, learn, context
 hooks/git/
   pre-commit                blocks hygiene violations, secrets and conflict markers in the staged content

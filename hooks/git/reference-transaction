@@ -50,9 +50,21 @@ want="$(printf '%s\n' "$input" | awk '$2 ~ /^[0-9a-f]+$/ && $2 ~ /[1-9a-f]/ &&
   ($3 ~ /^refs\/heads\// || $3 ~ /^refs\/tags\// || $3 ~ /^refs\/replace\//) { print }')"
 remote="$(printf '%s\n' "$input" | awk '$2 ~ /^[0-9a-f]+$/ && $2 ~ /[1-9a-f]/ && $3 ~ /^refs\/remotes\// { print }')"
 [ -n "$want$remote" ] || exit 0
+# A repository in ~/.ai-rules/harness-exclude is left alone: nothing judged, nothing recorded.
+EXCL="${AI_RULES_HOME:-$HOME/.ai-rules}/bin/gate-excluded"
+[ -x "$EXCL" ] && "$EXCL" && exit 0
 
 if [ "${AI_GATE_BYPASS:-0}" = "1" ]; then
   echo "reference-transaction: AI_GATE_BYPASS=1, so the commit gate did not check this update" >&2
+  # The owner let these commits onto a branch (an upstream fixture taken at a pull): they go into
+  # the judged-commit cache, so pre-push and later updates do not stop them again.
+  common="$(git rev-parse --git-common-dir 2>/dev/null)" || common=""
+  case "$common" in /*) ;; "") ;; *) common="$PWD/$common" ;; esac
+  cache="$common/ai-dotfiles-scanned-commits"
+  if [ -n "$common" ] && [ -n "$want" ] && [ ! -L "$cache" ] && tmpc="$(mktemp "$common/.ai-dotfiles-judged.XXXXXX" 2>/dev/null)"; then
+    { cat "$cache" 2>/dev/null; printf '%s\n' "$want" | awk '{ print $2 }'; } \
+      | awk '/^[0-9a-f]+$/ && !seen[$0]++' | tail -n 2000 > "$tmpc" && mv -f "$tmpc" "$cache" 2>/dev/null || rm -f "$tmpc"
+  fi
   exit 0
 fi
 GATE="${AI_RULES_HOME:-$HOME/.ai-rules}/bin/commit-gate"

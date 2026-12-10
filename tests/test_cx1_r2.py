@@ -116,8 +116,11 @@ class RepoHookPath(Sandbox):
         lines, failed = doctor.run(self.repo)
         warn = [line for line in lines if line.startswith("  WARN") and "husky" in line]
         self.assertEqual(len(warn), 1, lines)
-        self.assertIn("~/.git-templates/hooks/pre-commit", warn[0])
-        self.assertIn(".husky/pre-commit", warn[0])
+        # J10-1: every hook that runs the gate is named, not only pre-commit.
+        for name in ("pre-commit", "reference-transaction", "pre-push"):
+            self.assertIn(name, warn[0])
+        self.assertIn("~/.git-templates/hooks/<hook>", warn[0])
+        self.assertIn(".husky/<hook>", warn[0])
         self.assertFalse(failed)
         self.assertEqual(git(self.repo, "status", "--porcelain").stdout, before)
         self.assertEqual(git(self.repo, "config", "core.hooksPath").stdout.strip(), ".husky/_")
@@ -125,6 +128,10 @@ class RepoHookPath(Sandbox):
     def test_husky_that_chains_the_engine_hook_is_quiet(self):
         self.husky()
         (self.repo / ".husky" / "pre-commit").write_text("~/.git-templates/hooks/pre-commit\nnpm test\n")
+        # J10-1: chaining only pre-commit leaves branch updates and pushes unchecked.
+        self.assertIn("reference-transaction, pre-push", doctor.repo_hook_manager_warning(self.repo))
+        for name in ("reference-transaction", "pre-push"):
+            (self.repo / ".husky" / name).write_text("~/.git-templates/hooks/%s \"$@\"\n" % name)
         self.assertIsNone(doctor.repo_hook_manager_warning(self.repo))
 
     def test_engine_hook_in_place_is_quiet_even_with_a_lefthook_config(self):
@@ -155,7 +162,9 @@ class RepoHookPath(Sandbox):
 
     def test_hooks_path_of_links_to_the_template_is_quiet(self):
         folder = make(self.repo / ".githooks")
-        (folder / "pre-commit").symlink_to(self.home / ".git-templates" / "hooks" / "pre-commit")
+        for name in ("pre-commit", "reference-transaction", "pre-push"):
+            shutil.copy(ENGINE_PRE_COMMIT.parent / name, self.home / ".git-templates" / "hooks" / name)
+            (folder / name).symlink_to(self.home / ".git-templates" / "hooks" / name)
         git(self.repo, "config", "core.hooksPath", ".githooks")
         self.assertIsNone(doctor.repo_hook_manager_warning(self.repo))
 

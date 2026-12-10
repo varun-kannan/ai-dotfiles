@@ -21,7 +21,7 @@ class StrayFileInBin(Installed):
                            env=git_env(), timeout=180)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(sorted(os.listdir(self.shared / "bin")),
-                         ["check-deps", "commit-gate", "content-hygiene", "context-manager.py", "harness"])
+                         ["check-deps", "commit-gate", "content-hygiene", "context-manager.py", "gate-excluded", "harness"])
 
 
 class SettingsMerge(Installed):

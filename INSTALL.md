@@ -687,7 +687,7 @@ What `install.sh` now installs beyond rules and skills:
 
 - Subagents (`agents/definitions/*.md`): copied to `~/.claude/agents/` by the claude-code setup. Ten agents: planner, architect, code-reviewer, tester, security-reviewer, performance-optimizer, documentation-guide, qc-analyst, clean-code, api-documenter.
 - Slash commands (`commands/*.md`): copied to `~/.claude/commands/`. 15 commands: `/plan`, `/architecture`, `/review`, `/test`, `/security`, `/optimize`, `/docs`, `/scope`, `/design`, `/explain-architecture`, `/qc`, `/clean`, `/api-docs`, `/precommit`, `/context`.
-- Shared copies under `~/.ai-rules/`: `rules/` (domain rules), `skills/`, `agents/definitions/`, `config/` (budgets, relevance, skill metadata), and `bin/` (only `check-deps`, `commit-gate`, `content-hygiene`, `context-manager.py` and `harness`; any other file in the repo's `bin/` is not installed).
+- Shared copies under `~/.ai-rules/`: `rules/` (domain rules), `skills/`, `agents/definitions/`, `config/` (budgets, relevance, skill metadata), and `bin/` (only `check-deps`, `commit-gate`, `content-hygiene`, `context-manager.py`, `gate-excluded` and `harness`; any other file in the repo's `bin/` is not installed).
 - Vendors: Cursor (paste step for user rules; project rules are `.cursor/rules/*.mdc` per repo), Hermes (skills to `~/.hermes/skills/`), Devin (reads `AGENTS.md` per repo; no local install).
 
 Vendor coverage is limited to what each tool supports. Slash commands and subagents are installed for Claude Code only.

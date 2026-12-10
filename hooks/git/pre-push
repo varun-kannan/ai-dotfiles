@@ -24,6 +24,9 @@ IFS="$_ifs"; PATH="${_p:-/usr/bin:/bin}"; export PATH
 input="$(cat)"
 if [ -x "$0.local" ]; then printf '%s\n' "$input" | "$0.local" "$@" || exit $?; fi
 [ -n "$input" ] || exit 0
+# A repository in ~/.ai-rules/harness-exclude is left alone.
+EXCL="${AI_RULES_HOME:-$HOME/.ai-rules}/bin/gate-excluded"
+[ -x "$EXCL" ] && "$EXCL" && exit 0
 if [ "${AI_GATE_BYPASS:-0}" = "1" ]; then
   echo "pre-push: AI_GATE_BYPASS=1, so the commit gate did not check this push" >&2
   exit 0

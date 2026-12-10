@@ -1044,6 +1044,8 @@ def transaction(root, lines, git_pid=None):
             positives.append(parts[1])
         elif parts[2].startswith("refs/remotes/"):
             fetched.append((parts[2], parts[1]))
+    if (positives or fetched) and _excluded(root):
+        return 0                          # left alone: nothing judged, nothing recorded
     if fetched:
         _record_fetched(root, fetched, _argv(git_pid or os.getppid()))
     if not positives:
@@ -1067,8 +1069,6 @@ def transaction(root, lines, git_pid=None):
     if not any(f[0] == "HARD" for f in found):
         _write_scanned(root, cache, done, _existing(root, positives), JUDGED_KEEP)
         return _report("", found, "")
-    if _excluded(root):
-        return 0
     return _report("Branch update blocked by the commit gate (reference-transaction hook): the new commits hold "
                    "what a commit may not.", found, BYPASS_NOTE + _recovery_note(root, git_pid))
 
@@ -1102,7 +1102,7 @@ def push(root, lines, remote=None, url=None):
         positives.append(parts[1])
         if OID.match(parts[3]) and not ZERO.match(parts[3]):
             negatives.append(parts[3])
-    if not positives:
+    if not positives or _excluded(root):
         return 0
     cache = _scanned_path(root)
     done = _read_scanned(cache)

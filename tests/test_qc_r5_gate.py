@@ -95,13 +95,14 @@ class FetchedTipTrust(Remote):
         line = [l for l in self.record().splitlines() if l.startswith("refs/remotes/origin/main ")]
         self.assertEqual(len(line), 1)
         self.assertEqual(line[0].split()[2], "origin")
-        self.assertEqual(self.sh("git merge -q --ff-only origin/main", env={"AI_GATE_BYPASS": "1"}).returncode, 0)
+        # The fetched tip is pushed as it is: a merge with AI_GATE_BYPASS=1 would be the owner's
+        # acceptance, which goes into the judged-commit cache and counts for any remote (J10-4).
         other = self.tmp / "other.git"
         subprocess.run(["git", "init", "-q", "--bare", str(other)], check=True, env=git_env())
         self.sh("git remote set-url --push origin host:%s" % other)
-        self.assertNotEqual(self.sh("git push -q origin HEAD:refs/heads/elsewhere").returncode, 0)
+        self.assertNotEqual(self.sh("git push -q origin refs/remotes/origin/main:refs/heads/elsewhere").returncode, 0)
         self.sh("git config --unset remote.origin.pushurl")
-        result = self.sh("git push -q origin HEAD:refs/heads/feature")
+        result = self.sh("git push -q origin refs/remotes/origin/main:refs/heads/feature")
         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_a_refspec_from_something_other_than_a_branch_or_tag_records_nothing(self):

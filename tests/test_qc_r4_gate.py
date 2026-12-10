@@ -142,7 +142,11 @@ class EffectiveHooksPath(R3Base):
         with open(self.home / ".gitconfig", "a") as fh:
             fh.write("[core]\n\thooksPath = %s\n" % (self.tmp / "nohooks"))
         self.assertEqual(self.hook("git push origin %s:refs/heads/x" % commit).returncode, 2)
-        self.assertEqual(self.hook("git push origin HEAD:refs/heads/y").returncode, 0)
+        # J10-1 (round 6): with no reference-transaction hook running, HEAD's history was never
+        # judged; with no remote-tracking refs it is all judged, as pre-push would, and S7 is in it.
+        result = self.hook("git push origin HEAD:refs/heads/y")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("S7", result.stderr)
 
     def test_a_hook_manager_that_calls_the_engine_hook_is_accepted(self):
         stub = make(self.repo / ".husky" / "_", {"pre-commit": "#!/bin/sh\n. \"$(dirname \"$0\")/h\"\n"})

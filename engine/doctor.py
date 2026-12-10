@@ -260,7 +260,8 @@ def repo_hooks(repo, want=None):
     return ("stale", stale) if stale else ("current", [])
 
 
-CHAIN = b".git-templates/hooks/pre-commit"
+# The hooks that run the commit gate: a hook manager that calls none of them leaves a gap.
+GATE_HOOKS = ("pre-commit", "reference-transaction", "pre-push")
 # The file a user edits to add a command to each manager's pre-commit, and how to name it.
 MANAGERS = {"husky": ((".husky/pre-commit",), ".husky/pre-commit"),
             "lefthook": (("lefthook.yml", "lefthook.yaml", ".lefthook.yml", ".lefthook.yaml"), "lefthook.yml"),
@@ -279,6 +280,13 @@ def hooks_path_gap(repo):
     """repo_hook_manager_warning's line without its check that the engine's template hook is
     installed: the Claude Code hook holds commands that may commit while this is not None and
     core.hooksPath is set."""
+    found = gate_hooks_missing(repo)
+    return found[1] if found else None
+
+
+def gate_hooks_missing(repo):
+    """(names, line): the gate's hooks (GATE_HOOKS) that the hooks git runs in repo leave out, and
+    hooks_path_gap's line about them; None when none is left out."""
     r = gitsafe.run(repo, "config", "--get", "core.hooksPath", harden=False)
     value = r.stdout.strip() if r is not None and r.returncode == 0 else ""
     folder = repo_hooks_dir(repo) if not value else None
@@ -288,14 +296,16 @@ def hooks_path_gap(repo):
         folder = Path(r.stdout.strip()) if r is not None and r.returncode == 0 and r.stdout.strip() else None
     if folder is None:
         return None
-    hook = safefs.read_small(folder / "pre-commit", 1_000_000)
-    if hook is None and os.path.islink(folder / "pre-commit"):
-        # A hooks folder of links to the template is common; read the link's target, capped.
-        hook = safefs.read_small(os.path.realpath(folder / "pre-commit"), 1_000_000)
-    if _our_hook(hook) or (hook is None and not value):
-        return None     # missing engine hooks in the repo's own folder are repo_hooks' report
-    # pre-commit keeps the hook it replaced as pre-commit.legacy and still runs it.
-    legacy = safefs.read_small(folder / "pre-commit.legacy", 1_000_000)
+    def read(name):
+        data = safefs.read_small(folder / name, 1_000_000)
+        if data is None and os.path.islink(folder / name):
+            # A hooks folder of links to the template is common; read the link's target, capped.
+            data = safefs.read_small(os.path.realpath(folder / name), 1_000_000)
+        return data
+
+    hook = read("pre-commit")
+    if not value and (hook is None or _our_hook(hook)):
+        return None     # the repo's own hooks folder: missing or stale engine hooks are repo_hooks' report
     body = (hook or b"").lower()
     if "husky" in (value + str(folder)).lower() or b"husky" in body:
         tool = "husky"
@@ -305,18 +315,37 @@ def hooks_path_gap(repo):
         tool = "pre-commit"
     else:
         tool = None
-    found = [hook, legacy] + [(safefs.read_text(repo, Path(repo) / n) or "").encode()
-                              for n in (MANAGERS[tool][0] if tool else ())]
-    if _our_hook(legacy) or any(f and CHAIN in f for f in found):
+    configs = [(safefs.read_text(repo, Path(repo) / n) or "").encode()
+               for n in (MANAGERS[tool][0] if tool and tool != "husky" else ())]
+    missing = []
+    for name in GATE_HOOKS:
+        data = hook if name == "pre-commit" else read(name)
+        if data is None and not value:
+            continue    # missing engine hooks in the repo's own folder are repo_hooks' report
+        legacy = safefs.read_small(folder / (name + ".legacy"), 1_000_000)
+        husky = [(safefs.read_text(repo, Path(repo) / ".husky" / name) or "").encode()] if tool == "husky" else []
+        chain = b".git-templates/hooks/" + name.encode()
+        if _our_hook(data) or _our_hook(legacy) or any(f and chain in f for f in [data, legacy] + husky + configs):
+            continue
+        missing.append(name)
+    if not missing:
         return None
-    gap = "so secrets and conflict markers are not checked at commit"
-    if tool:
-        return "%s replaces the engine's pre-commit, %s; call ~/.git-templates/hooks/pre-commit from %s" % (
-            tool, gap, MANAGERS[tool][1])
-    if hook is None:
-        return "core.hooksPath names a folder without the engine's pre-commit, %s; add a pre-commit there " \
-               "that calls ~/.git-templates/hooks/pre-commit" % gap
-    return "another pre-commit replaces the engine's, %s; call ~/.git-templates/hooks/pre-commit from it" % gap
+    return missing, _gap_line(tool, missing)
+
+
+def _gap_line(tool, missing):
+    unchecked = ", ".join({"pre-commit": "commit", "reference-transaction": "branch update",
+                           "pre-push": "push"}[m] for m in missing)
+    named = ", ".join(missing)
+    hook = missing[0] if len(missing) == 1 else "<hook>"
+    where = {"husky": ".husky/" + hook, None: "the hooks there"}.get(tool, MANAGERS.get(tool, ("", ""))[1])
+    who = (tool + " replaces") if tool else "core.hooksPath leaves out"
+    return "%s the engine's %s (no secret check at %s); call ~/.git-templates/hooks/%s from %s" % (
+        who, named, unchecked, hook, where)
+
+
+def _and(items):
+    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
 
 
 def update_hooks_command(repo):
