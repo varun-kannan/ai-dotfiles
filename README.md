@@ -101,15 +101,18 @@ TypeScript types and a breaking-change log to `.harness/api/`.
 
 Before a commit, `/precommit` (or `harness review` from a terminal or IDE) reviews the
 staged changes and writes `.harness/reviews/<fingerprint>.json`. The git pre-commit
-hook blocks a commit only on open critical or high security findings in that stamp,
-unresolved conflict markers and secrets, plus its existing hygiene blocks. Changing the
-staged changes after a review does not lift a block: without a stamp for exactly what is
-staged, the newest review's open critical or high findings still block while their files
-are staged. A missing or out-of-date review with nothing open only warns. In Claude Code, a
-separate hook applies the same rules before Claude's own `git commit` runs: open critical or
-high findings stop it, `--no-verify` included, and a missing review shows a note suggesting
-`/precommit`. `harness review` runs only in a repository you trust, without the
-repository's Claude Code settings, MCP servers or agents.
+hook blocks a commit only on open critical or high security findings, unresolved conflict
+markers and secrets, plus its existing hygiene blocks. Every open critical or high finding
+the engine sees is copied to a review ledger inside `.git`, so editing, deleting or moving
+the stamp lifts nothing: a finding blocks while its file (or the same content under another
+name) is staged, until a later review of that file no longer lists it or you accept the risk
+in a terminal with `harness review --accept ID`. A missing or out-of-date review with nothing
+open only warns. In Claude Code, a separate hook runs the same checks, secrets and conflict
+markers included, before any Bash command that may write a commit: `git commit` in any form
+(`--no-verify` and `-c core.hooksPath=` included), merges, cherry-picks, stash, `commit-tree`,
+`update-ref`, rebase, and anything it cannot read, such as `eval`, `sh -c "$x"` or a pipe into a
+shell. It holds the command only when a check would block. `harness review` runs only in a
+repository you trust, without the repository's Claude Code settings, MCP servers or agents.
 
 `harness context QUERY|AREA|--full|--build|--eval` finds the `.harness/` sections a
 prompt or area needs, from a local index. The prompt hook runs it in shadow mode (log

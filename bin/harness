@@ -15,6 +15,8 @@ commands are for looking and for overrides.
     harness remove [DIR]            delete what the engine wrote here and keep it out (.harness-skip)
     harness plan --task TEXT [DIR]  which rules, skills, agents and memory fit a task
     harness review [--status] [DIR] QC and security review of what is staged (--status: read the stamp only)
+    harness review --accept ID[,ID] | --accept-all [DIR]
+                                    accept the risk of open review findings as the owner (asks to confirm)
     harness eval                    decision engine report from labelled outcomes
     harness learn                   label outcomes, refit weights, rebuild calibration
     harness context QUERY|AREA [--cwd DIR] [--budget N]   the .harness/ sections a query or area points to
@@ -56,9 +58,9 @@ from engine import decide, doctor, generate, mapper, outcomes, project, review, 
 
 OPTIONS = {"plan": ("--task",), "auto": ("--trigger", "--cwd", "--previous-head"),
            "status": ("--all",), "init": ("--all",), "excluded": ("--cwd", "--gate"),
-           "tokens": ("--project", "--since", "--compare", "--json"), "review": ("--status",),
+           "tokens": ("--project", "--since", "--compare", "--json"), "review": ("--status", "--accept", "--accept-all"),
            "context": ("--full", "--eval", "--build", "--cwd", "--budget")}
-FLAGS = ("--all", "--json", "--status", "--full", "--eval", "--build", "--gate")
+FLAGS = ("--all", "--json", "--status", "--full", "--eval", "--build", "--gate", "--accept-all")
 FAILED_ACTIONS = ("unsafe", "damaged", "skipped", "busy", "error")
 
 
@@ -228,16 +230,19 @@ def main(argv):
 
         if cmd == "excluded":
             cwd = os.path.abspath(options.get("--cwd", os.getcwd()))
+            if options.get("--gate"):
+                # For the git pre-commit hook, judged on the repository as the review gate judges it
+                # (one outside your home folder too): 0 listed in harness-exclude (skip everything),
+                # 4 a .harness-skip that is yours (skip the hygiene scan; secrets, conflict markers
+                # and findings in the review ledger still block), 1 neither.
+                top = review.toplevel(cwd)
+                if top is None:
+                    return 1
+                return {"listed": 0, "skip": 4}.get(review.gate_exclusion(top), 1)
             root, _ = project.locate(cwd)
             if root is None:
                 return 1
             patterns = project.load_excludes(engine.SHARED / "harness-exclude")
-            if options.get("--gate"):
-                # For the git pre-commit hook: 0 listed in harness-exclude (skip everything), 4 a
-                # .harness-skip that is yours (skip the engine's part, keep the secret scan), 1 neither.
-                if project.is_excluded(root, patterns, skip_file=False):
-                    return 0
-                return 4 if review.skip_file_counts(root) else 1
             return 0 if project.is_excluded(root, patterns) else 1
 
         if cmd == "learn":
@@ -276,7 +281,10 @@ def main(argv):
         return 3
 
     if cmd == "review":
-        return review.cli(target, status_only=bool(options.get("--status")))
+        ids = options.get("--accept")
+        return review.cli(target, status_only=bool(options.get("--status")),
+                          accept_ids=[i for i in ids.split(",") if i.strip()] if ids is not None else None,
+                          accept_all=bool(options.get("--accept-all")))
 
     if cmd == "doctor":
         lines, failed = doctor.run(target)

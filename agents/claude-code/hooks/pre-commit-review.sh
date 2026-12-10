@@ -1,18 +1,25 @@
 #!/bin/bash
 # pre-commit-review.sh - Claude Code PreToolUse hook for Bash.
 #
-# Holds back a `git commit` that Claude runs while open critical or high security findings are
-# on record for it: in the review stamp for what it commits (.harness/reviews/<fingerprint>.json,
-# written by /precommit or `harness review`) or, without a valid stamp for that, in the newest
-# stamp on files still staged. A missing, stale or malformed stamp with nothing open is only a
-# note. Exit 2 stops the command and hands the reason to Claude, which can fix the findings or
-# run /precommit and try again.
+# Holds back a Bash command that may write a commit the commit gate would block: an open
+# critical or high security finding in the review stamp for what it commits or in the review
+# ledger (engine/review.py), a secret, or an unresolved conflict marker. It reads the command
+# for git commit and its aliases, for other git commands that write commits or move branches
+# without the pre-commit hook (merge, cherry-pick, stash, commit-tree, update-ref, rebase,
+# worktree add...), and for anything that may run git where it cannot be read (eval, sh -c
+# "$x", a pipe into a shell, a variable as the program, xargs, inline code). Only those run the
+# gate, on every repository the command may reach; everything else costs no more than reading
+# the command. Skipping the git hook (--no-verify, core.hooksPath, AI_HYGIENE_SKIP=1) changes
+# nothing here. It also holds back what only the owner decides: harness review --accept, the
+# ledger file, harness trust, harness-exclude and harness.off. A missing, stale or malformed
+# stamp with nothing open is only a note. Exit 2 stops the command and hands the reason to
+# Claude, which can fix what is listed or run /precommit and try again.
 #
-# A review gate that breaks must not stop all work, so it fails open: no python3, no engine,
-# hook input it cannot read, or any error of its own lets the command run. Errors are logged
-# to ~/.ai-rules/logs/pre-commit-review.log. Repos in ~/.ai-rules/harness-exclude or with a
-# .harness-skip file of your own (untracked, or in a repo you trust), and an engine switched
-# off, are never gated.
+# No python3 or no engine lets the command run (the git hook still checks commits). An error of
+# its own lets a plain git commit run, since the git hook still sees it, and holds back a command
+# that may commit without it. Errors are logged to ~/.ai-rules/logs/pre-commit-review.log. Repos
+# in ~/.ai-rules/harness-exclude are never gated; a .harness-skip of your own (untracked, or in a
+# repo you trust) or the engine switched off keeps only the blocks.
 
 # Only absolute PATH entries: an empty or relative one could pick up a program from the repo.
 _p=""; _ifs="$IFS"; IFS=:
