@@ -2,9 +2,10 @@
 # review-guard.sh - Claude Code hook for the commit gate's own files and records.
 #
 # PreToolUse on Write, Edit and NotebookEdit: holds back a change to a file only the owner makes
-# (the review ledger and the gate's files in a git folder, ~/.ai-rules/harness-exclude, trusted,
-# harness.off and ~/.ai-rules/data). The Bash hook never sees these tools, so without this a
-# Write call could clear the ledger or exclude a repository.
+# (anything under ~/.ai-rules, Claude Code's settings*.json and hooks, ~/.git-templates, the
+# global and XDG git config, and a git folder's config, hooks and the gate's records there). The
+# Bash hook never sees these tools, so without this a Write call could clear the ledger, turn the
+# git hooks off or exclude a repository.
 # PostToolUse on Write and Edit: a review stamp written under .harness/reviews goes into the
 # review ledger at once, before anything can delete it.
 # SessionStart, Stop and SessionEnd: records what harness-exclude and trusted hold when a
@@ -28,8 +29,14 @@ case "$input" in
   *'"PreToolUse"'*)
     file=""
     if [[ "$input" =~ \"(file_path|notebook_path)\"[[:space:]]*:[[:space:]]*\"([^\"]*)\" ]]; then file="${BASH_REMATCH[2]}"; fi
-    case "$input" in
-      *ai-rules*|*ai-dotfiles-*|*harness-exclude*|*trusted*|*harness.off*) ;;
+    # The folder with its links resolved, so a link to ~/.ai-rules or a git folder is seen too.
+    real=""
+    if [ -n "$file" ]; then
+      real="$(cd "$(dirname -- "$file")" 2>/dev/null && pwd -P)/$(basename -- "$file")" || real=""
+    fi
+    case "$input $real" in
+      *ai-rules*|*ai-dotfiles-*|*harness-exclude*|*trusted*|*harness.off*|*.claude/settings*|*.claude/hooks*|\
+      *git-templates*|*gitconfig*|*.config/git*|*/hooks/*|*/hooks|*/config|*/config.worktree) ;;
       *) [ -n "$file" ] && [ ! -L "$file" ] && exit 0 ;;
     esac ;;
   *'"PostToolUse"'*)

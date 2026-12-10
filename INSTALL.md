@@ -448,9 +448,15 @@ on three kinds:
 
 A command is held back only when the gate would block it; otherwise it runs, with any notes
 (a missing or stale review suggests /precommit). Skipping the git hook (`--no-verify`, `-n`,
-`AI_HYGIENE_SKIP=1`) changes nothing here, and a secret is never printed. A command that sets
-`core.hooksPath` or another setting that names a program (with `-c`, `--config-env`,
-`GIT_CONFIG_*` or `git config`), or names `AI_GATE_BYPASS`, is held while the gate would block.
+`AI_HYGIENE_SKIP=1`) changes nothing here, and a secret is never printed. A command that names
+`core.hooksPath`, `--template` (other than a commit message template) or `init.templateDir` is
+held whatever else it does. One that sets another setting that names a program (with `-c`,
+`--config-env`, `GIT_CONFIG_*` or `git config`), names `AI_GATE_BYPASS`, or sets environment
+variables through a substitution (`export $(...)`, `env "${v}=1"`) is held while the gate would
+block or cannot judge the command in advance. For `update-ref`, `reset`, `merge`, `cherry-pick`,
+`rebase`, `checkout -B` and `branch -f` it judges the commits the branch is moved to, not the
+index. A command it cannot read is judged on tracked, staged and named files only. `git stash`
+is not held.
 Wrappers (`time`, `xcrun`, `nice`, `timeout`, `stdbuf`, `rlwrap`), a glob or `hash -p` name as the
 program, a link to git under another name, `make`, `npm` and other task runners whose file names
 git, and text that names a commit or `--no-verify` in an argument of a program it does not model
@@ -463,9 +469,13 @@ its place. One run has at most 20 seconds; past that, a command that may skip th
 held. Commands with no git, shell, interpreter, task runner or owner-only word in them are let
 through by a check in the shell script itself, without starting Python. It also holds back what
 only the owner decides: `harness review --accept` and `--repair-ledger`, the review ledger and
-the gate's files in `.git`, anything written under `~/.ai-rules` (globs and redirections
-included), `harness` run through a variable or a glob, programs that fake a terminal (`script`,
-`expect`, `unbuffer`), `harness trust`, `harness-exclude` and `harness.off`. Everything else
+the gate's files in `.git`, any write (a redirection, `cp`, `mv`, `truncate`, `find -delete` or
+`-exec`, an interpreter; globs, `~`, variables and links resolved) that names or reaches
+`~/.ai-rules`, Claude Code's `settings*.json` and hooks, `~/.git-templates`, the global or XDG
+git config, or a git folder's `config` and `hooks`, `harness` run through a variable or a glob,
+programs that fake a terminal (`script`, `expect`, `unbuffer`) or open a real one (`open` of a
+`.command`, `.tool` or `.sh` file or a terminal app, `osascript` naming a terminal), `harness
+trust`, `harness-exclude` and `harness.off`. Everything else
 (`git status`, `log`, `diff`, `add`, `echo git commit`, a commit message that mentions one)
 costs no more than reading the command: no git process starts. Excluded repos get no check; a
 `.harness-skip` of yours or `harness.off` keeps only the blocks. An error of its own lets a
@@ -473,9 +483,10 @@ plain `git commit` run, since the git hook still sees it, and holds back a comma
 commit without it; errors are logged to `~/.ai-rules/logs/pre-commit-review.log`.
 
 **`review-guard.sh`** is the Claude Code hook for the gate's own files. Before a Write, Edit or
-NotebookEdit it holds back a change to the review ledger or the gate's other files in `.git`,
-to `~/.ai-rules/harness-exclude`, `trusted`, `harness.off` and anything under
-`~/.ai-rules/data`. After a Write or Edit under `.harness/reviews` it records the stamp in the
+NotebookEdit it holds back a change to anything under `~/.ai-rules`, Claude Code's
+`settings*.json` and hooks, `~/.git-templates`, the global and XDG git config, and a git
+folder's `config`, `hooks` and the gate's files there (the review ledger, the approved tree, the
+scan records), with links resolved. After a Write or Edit under `.harness/reviews` it records the stamp in the
 ledger at once. At SessionStart it records what `harness-exclude` and `trusted` hold, and it
 reads the stamps again at Stop; SessionEnd forgets the session. While a session is live, a line
 added to either file since it started does not count for the commit gate (a `harness trust`
@@ -484,19 +495,27 @@ These are guardrails: a program run as you can still write the files.
 
 **`reference-transaction`** runs whenever git is about to move a ref, whatever moves it: a
 commit with or without `--no-verify`, merge, cherry-pick, rebase, reset, `update-ref`, a pull.
-For updates of branches (and of HEAD when it is detached), it judges only content that no
-branch, remote-tracking ref or HEAD already holds: secrets, conflict markers (as short as the
-path's `conflict-marker-size` attribute allows) and open findings in the review ledger. A
-commit the pre-commit hook has just passed goes through at once, and so does an update that
-brings no new file content (a rebase without conflicts, a fast-forward), without starting
-Python. Fetch, clone, checkout, a new branch at an existing commit and a pull of upstream
-commits from a remote on the network are never judged; a fetch or pull from a folder on this
-machine is, since a commit made without hooks could come in that way. If the check cannot run,
-the update is blocked with "files were not checked". `AI_GATE_BYPASS=1 git ...` skips it for
-one command, with a warning.
+For updates of branches, tags and replace refs, it judges the content of the new commits that
+no branch or tag held before the update: secrets, conflict markers (as short as the path's
+`conflict-marker-size` attribute allows) and open findings in the review ledger in new files,
+and secrets in new commit and tag messages. Commits it passed are kept in
+`.git/ai-dotfiles-scanned-commits`. Remote-tracking refs give no exemption: a fetch is never
+judged, and what it brought is judged when it lands on a branch, so a pull of upstream commits
+is judged like local work. When upstream history holds a test fixture that looks like a secret,
+the update stops; the owner goes on with `AI_GATE_BYPASS=1 git ...` in a terminal, or `harness
+review --accept ID` for a review finding. A commit the pre-commit hook has just passed goes
+through at once, and so does an update that brings no new file content and no message that
+could hold a secret (a rebase without conflicts, a fast-forward to a branch's commit), without
+starting Python. HEAD alone, the stash and notes are not judged. A clone's own updates are its
+starting point and pass; the hooks find the new repository from `GIT_DIR`, so a clone from
+outside any repository, a bare clone, `submodule add` and `worktree add` work. If the check
+cannot run, or a first pull of a long history passes its 60-second deadline, the update is
+blocked with "files were not checked". `AI_GATE_BYPASS=1 git ...` skips it for one command,
+with a warning.
 
-**`pre-push`** scans the commits a push sends that no remote-tracking ref holds yet, for
-secrets, conflict markers and open ledger findings. Commit ids it has scanned are kept in
+**`pre-push`** scans the commits a push sends that the pushed remote does not hold yet (its
+tracking refs and what it reports), for secrets, conflict markers, open ledger findings and
+secrets in messages. Commit ids it has scanned are kept in
 `.git/ai-dotfiles-pushed-scanned`, so the next push reads only new commits.
 `AI_GATE_BYPASS=1 git push` skips it, with a warning.
 

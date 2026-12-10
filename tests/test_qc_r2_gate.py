@@ -264,29 +264,25 @@ class RefTransaction(RefBase):
         self.assertLess(took, 20)
 
 
-class FetchTrust(unittest.TestCase):
-    """Remote-tracking refs a fetch from the network writes are not judged; a fetch from a folder
-    on this machine, or with -c on the git command line, or through an insteadOf rewrite to a
-    folder, is."""
+class FetchTrust(RefBase):
+    """A fetch is never judged, whatever its command line looks like, and no content is trusted
+    because a remote-tracking ref holds it: it is judged when it lands on a branch (round 3
+    replaced the guess at network fetches from the process command line)."""
 
-    def fetched(self, args, url):
-        with mock.patch.object(GATE_MODULE, "_git_command", return_value=args), \
-                mock.patch.object(GATE_MODULE, "_remote_urls", return_value={"origin": url}), \
-                mock.patch.object(GATE_MODULE, "_get_url", return_value=url):
-            return GATE_MODULE._fetched("/nonexistent", 1)
-
-    def test_network_fetches_are_trusted_and_local_ones_are_not(self):
-        self.assertTrue(self.fetched(("fetch", ["origin"]), "https://example.invalid/r.git"))
-        self.assertTrue(self.fetched(("pull", ["origin"]), "git@example.invalid:r.git"))
-        self.assertTrue(self.fetched(("clone", []), "/tmp"))
-        self.assertFalse(self.fetched(("fetch", ["origin"]), "/tmp"))
-        self.assertFalse(self.fetched(("fetch", ["origin"]), "file:///tmp/r"))
-        self.assertFalse(self.fetched(("fetch", ["."]), "."))
-        GATE_MODULE._GLOBAL_CONFIG[0] = True
-        try:
-            self.assertFalse(self.fetched(("fetch", ["origin"]), "https://example.invalid/r.git"))
-        finally:
-            GATE_MODULE._GLOBAL_CONFIG[0] = False
+    def test_a_fetch_is_free_and_what_it_brought_is_judged_when_it_lands(self):
+        upstream = self.tmp / "upstream"
+        subprocess.run(["git", "clone", "-q", str(self.repo), str(upstream)], check=True, env=git_env(),
+                       capture_output=True)
+        (upstream / "k.py").write_text("t = '%s'\n" % GHT, encoding="utf-8")
+        subprocess.run("git add k.py && git -c core.hooksPath=/dev/null commit -qm up", shell=True, cwd=upstream,
+                       check=True, env=git_env(), capture_output=True)
+        git(self.repo, "remote", "add", "up", str(upstream))
+        r = self.sh("git fetch -q up")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = self.sh("git merge -q --ff-only up/main 2>&1 || git merge -q --ff-only up/master")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("AI_GATE_BYPASS=1", r.stdout + r.stderr)
+        self.assertNotIn(GHT, r.stdout + r.stderr)
 
 
 class PrePush(RefBase):

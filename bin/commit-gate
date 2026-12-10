@@ -6,6 +6,8 @@ Usage:
                                                   scan files for secrets and merge conflict markers
                                                   (--secrets-only: secrets alone)
     commit-gate --review [--root DIR]             read the security review stamp for the staged changes
+    commit-gate --message FILE                    the commit-msg check: secrets in a commit message
+                                                  (exit 1); exit 3 when the repository is excluded
     commit-gate --self-test                       run built-in tests
 
 Blocking policy (what blocks a commit; everything else warns):
@@ -21,8 +23,8 @@ Blocking policy (what blocks a commit; everything else warns):
                    .netrc passwords. It never covers a private key or a provider token.
   conflict         unresolved merge conflict markers (<<<<<<<, =======, >>>>>>> in order, seven
                    or more of each, so a conflict-marker-size attribute changes nothing; LF, CRLF
-                   and CR line ends alike). A file with  hygiene:ignore-file  in its first 30
-                   lines is not checked.
+                   and CR line ends alike). hygiene:ignore-file turns off only the hygiene scan,
+                   never this check.
   security-review  open high or critical findings in the review stamps under .harness/reviews/,
                    kept in the review ledger in the git folder until a newer review clears them
                    or the owner accepts them (`harness review --accept ID`). See engine/review.py.
@@ -68,7 +70,6 @@ MAX_BYTES = 20_000_000
 # edge is whole in the next window.
 WINDOW = 20_000
 OVERLAP = 2_000
-MARKER = "hygiene:ignore-file"
 # A private key is a BEGIN line followed by key data on a later line, so a document that only
 # names the header line is not a key. It is found in two steps, the header by a pattern and the
 # lines after it by hand, so no pattern repeats a group of optional line breaks: such a pattern can
@@ -355,9 +356,10 @@ def _secret_hits(text, deadline=None):
     return sorted(out)
 
 
-def scan_text(name, text, ignore_marker, secrets_only=False, deadline=None, marker=7):
+def scan_text(name, text, ignore_marker=False, secrets_only=False, deadline=None, marker=7):
     """[(level, line, col, rule, message)] for one file's text; marker: the conflict-marker-size
-    that applies to it."""
+    that applies to it. ignore_marker (the file opts out of the hygiene scan) changes nothing here:
+    a conflict marker blocks in every file."""
     out = []
     lines = LINE_ENDS.split(text)
     starts = [0] + [m.end() for m in LINE_ENDS.finditer(text)]
@@ -383,7 +385,7 @@ def scan_text(name, text, ignore_marker, secrets_only=False, deadline=None, mark
                 if not _placeholder(m.group(1)):
                     out.append(("HARD", n, m.start() + 1, "secret", ".netrc password; the value is not shown%s"
                                 % (_ALLOW_NOTE if ALLOW in line else "")))
-    if not ignore_marker and not secrets_only:
+    if not secrets_only:
         # Split on every line end here: a file with CR or CRLF line ends hides its markers from
         # a split on LF alone.
         start = None
@@ -434,8 +436,7 @@ def scan_bytes(name, data, secrets_only=False, deadline=None, marker=7):
     try:
         with _watchdog(deadline):
             for text in _decodings(data[:MAX_BYTES]):
-                head = "\n".join(text.split("\n", 30)[:30])
-                found.extend(scan_text(name, text, MARKER in head, secrets_only, deadline, marker))
+                found.extend(scan_text(name, text, False, secrets_only, deadline, marker))
     except Deadline:
         return [("HARD", 1, 1, "not-checked", "did not finish scanning before the deadline, so it was not checked")]
     if len(data) > MAX_BYTES:
@@ -661,16 +662,26 @@ def review(root, levels, use_shared=True):
 
 
 # --- new commits: the reference-transaction and pre-push hooks ---------------------------------
+#
+# What is judged: the new content of the commits (and annotated tags) a branch or tag update
+# points to, against what refs/heads/* and refs/tags/* held before the update. Remote-tracking
+# refs are never a reason to trust content: an update to refs/remotes/* itself is not judged (a
+# fetch stays free), and what it brought is judged when it first lands on a branch or a tag. Only
+# a clone's own updates, in a repository that has no branch or tag yet, are let through: the
+# clone is the starting point. Commits judged once are kept in <git-common-dir>/JUDGED, so a
+# branch deleted and made again, or a reset back to a judged commit, is not read twice.
 
 ZERO = re.compile(r"^0+$")
 OID = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
-# A remote on the network: scheme://host/... (not file://), or scp-style [user@]host:path.
-NETWORK_URL = re.compile(r"^(?:(?!file:)[A-Za-z][A-Za-z0-9+.-]*://|(?:[^@/:\s]+@)?[^@/:\s.][^@/:\s]*:(?!//))")
 GLOBAL_VALUE = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--exec-path", "--super-prefix",
                 "--attr-source", "--list-cmds"}
+JUDGED_REFS = ("refs/heads/", "refs/tags/", "refs/replace/")
 TRANSACTION_DEADLINE = 60
 PUSH_DEADLINE = 120
 SCANNED = "ai-dotfiles-pushed-scanned"
+JUDGED = "ai-dotfiles-scanned-commits"
+JUDGED_KEEP = 2000
+BASELINE = "ai-dotfiles-clone-baseline"
 
 
 class NotChecked(Exception):
@@ -689,54 +700,83 @@ def _run(root, args, data=None, timeout=60):
     return r.stdout
 
 
-def _tip_trees(root, negatives):
-    """The trees of the tips the negatives name, as rev-list arguments. rev-list leaves out what
-    an excluded commit's own tree holds only when its walk reaches that commit, so content on a
-    branch tip that the new commits do not descend from (a rebase onto another branch) would
-    otherwise count as new."""
-    refs = [r for r, flag in (("refs/heads", "--branches"), ("refs/remotes", "--remotes")) if flag in negatives]
-    tips = []
-    if refs:
-        try:
-            tips = _run(root, ["for-each-ref", "--format=%(objectname)"] + refs).decode("ascii", "replace").split()
-        except NotChecked:
-            tips = []
-    for word in negatives:
-        if word == "HEAD" or OID.match(word):
-            try:
-                tips += _run(root, ["rev-parse", "-q", "--verify", word + "^{commit}"]).decode().split()
-            except NotChecked:
-                pass                                  # an unborn HEAD: nothing to leave out
-    return [t + "^{tree}" for t in dict.fromkeys(tips) if OID.match(t)]
+def _tips(root, prefixes=("refs/heads", "refs/tags")):
+    """(objects, commits): what the refs under prefixes point to, and the commits among them or
+    that their tags peel to. Raises NotChecked."""
+    out = _run(root, ["for-each-ref", "--format=%(objectname) %(objecttype) %(*objectname) %(*objecttype)"]
+               + list(prefixes)).decode("ascii", "replace")
+    objects, commits = [], []
+    for line in out.splitlines():
+        parts = line.split()
+        if parts and OID.match(parts[0]):
+            objects.append(parts[0])
+            if parts[1:2] == ["commit"]:
+                commits.append(parts[0])
+            elif len(parts) >= 4 and parts[3] == "commit" and OID.match(parts[2]):
+                commits.append(parts[2])
+    return list(dict.fromkeys(objects)), list(dict.fromkeys(commits))
 
 
-def new_blobs(root, positives, negatives, extra=b""):
-    """[(blob, path)] reachable from positives and not from negatives (rev-list arguments such as
-    --branches): the content these commits bring that no ref the gate trusts already holds. Each
-    blob once. Raises NotChecked when git cannot say."""
-    if not positives:
+def _existing(root, shas, kind="commit"):
+    """The shas git has as objects of kind, in their order."""
+    shas = [s for s in dict.fromkeys(shas) if OID.match(s)]
+    if not shas:
         return []
-    revs = "\n".join(list(positives) + ["--not"] + list(negatives) + _tip_trees(root, negatives)).encode() + b"\n" + extra
+    try:
+        out = _run(root, ["cat-file", "--batch-check=%(objectname) %(objecttype)"],
+                   "".join(s + "\n" for s in shas).encode()).decode("ascii", "replace")
+    except NotChecked:
+        return []
+    have = {p[0] for p in (l.split() for l in out.splitlines()) if len(p) == 2 and p[1] == kind}
+    return [s for s in shas if s in have]
+
+
+def new_objects(root, positives, negatives, tree_commits=()):
+    """(blobs, others): blobs [(blob, path)] and others [(sha, type)] for the commits and annotated
+    tags reachable from positives and not from negatives (object ids, or rev-list words such as
+    --branches). The trees of tree_commits are left out by name too: rev-list leaves out what an
+    excluded commit's own tree holds only when its walk reaches that commit, so content on a tip
+    the new commits do not descend from (a rebase onto another branch) would otherwise count as
+    new. Each object once. Raises NotChecked when git cannot say."""
+    if not positives:
+        return [], []
+    trees = [c + "^{tree}" for c in dict.fromkeys(tree_commits) if OID.match(c)]
+    revs = "\n".join(list(positives) + ["--not"] + list(negatives) + trees).encode() + b"\n"
     listed = _run(root, ["rev-list", "--objects", "--stdin"], revs, timeout=120)
     names = {}
     for line in listed.decode("utf-8", "surrogateescape").splitlines():
         sha, _, path = line.partition(" ")
         if OID.match(sha) and sha not in names:
             names[sha] = path
+    # rev-list lists a tag only by what it points to: the new tags themselves are added here.
+    for p in positives:
+        if OID.match(p):
+            names.setdefault(p, "")
     if not names:
-        return []
+        return [], []
     types = _run(root, ["cat-file", "--batch-check=%(objectname) %(objecttype)"],
                  "".join(s + "\n" for s in names).encode(), timeout=120)
-    blobs = []
+    blobs, others = [], []
     for line in types.decode("ascii", "replace").splitlines():
         parts = line.split()
-        if len(parts) == 2 and parts[1] == "blob":
+        if len(parts) != 2:
+            continue
+        if parts[1] == "blob":
             blobs.append((parts[0], names.get(parts[0]) or parts[0]))
-    return blobs
+        elif parts[1] in ("commit", "tag"):
+            others.append((parts[0], parts[1]))
+    return blobs, others
+
+
+def new_blobs(root, positives, negatives, extra=b""):
+    """[(blob, path)] reachable from positives and not from negatives: new_objects without the
+    commits. extra: more rev-list input lines (bytes), each a commit to leave out."""
+    more = [w for w in extra.decode("ascii", "replace").split() if OID.match(w)]
+    return new_objects(root, positives, list(negatives) + more)[0]
 
 
 def _cat(root, blobs):
-    """Yield (blob, path, first MAX_BYTES + 1 bytes) for each blob, through one cat-file process."""
+    """Yield (sha, path, first MAX_BYTES + 1 bytes) for each object, through one cat-file process."""
     env = dict(os.environ, GIT_NO_REPLACE_OBJECTS="1", LC_ALL="C")
     proc = subprocess.Popen(["git"] + HARDEN + ["-C", str(root), "cat-file", "--batch"], stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env)
@@ -777,6 +817,33 @@ def _cat(root, blobs):
         proc.wait()
 
 
+def message_of(data):
+    """The message of a raw commit or tag object: what follows the first blank line."""
+    head, sep, body = data.partition(b"\n\n")
+    return body if sep else b""
+
+
+def scan_message(name, text):
+    """[(level, line, col, rule, message)] for secrets in a commit or tag message. Conflict
+    markers and the hygiene marker mean nothing there."""
+    return [f for f in scan_bytes(name, text, secrets_only=True) if f[0] == "HARD"]
+
+
+def judge_messages(root, others, deadline):
+    """[(level, path, line, col, rule, message)] for secrets in the messages of the new commits and
+    annotated tags in others ([(sha, type)])."""
+    found = []
+    for sha, path, data in _cat(root, others):
+        if time.monotonic() > deadline:
+            found.append(("HARD", "(messages)", 0, 0, "not-checked", "did not finish scanning before the deadline"))
+            break
+        kind = dict(others).get(sha, "commit")
+        where = "(%s message %s)" % (kind, sha[:12])
+        for level, line, col, rule, message in scan_message(where, message_of(data)):
+            found.append((level, where, line, col, rule, message))
+    return found
+
+
 def judge_blobs(root, blobs, levels, deadline):
     """[(level, path, line, col, rule, message)] for secrets and conflict markers in blobs, then the
     review ledger's open findings on them. A deadline that passes blocks as not checked."""
@@ -808,72 +875,81 @@ def judge_blobs(root, blobs, levels, deadline):
     return found
 
 
-_GLOBAL_CONFIG = [False]               # the git process was given -c or --config-env
+def judge_commits(root, positives, levels=None, deadline=None, negatives=None, tree_commits=None, use_cache=True):
+    """[(level, path, line, col, rule, message)] for the content positives (commit or tag ids)
+    bring that refs/heads/* and refs/tags/* do not hold yet: secrets and conflict markers in new
+    files, secrets in new commit and tag messages, and the review ledger's open findings. The
+    commits in the judged cache are left out too. Raises NotChecked or Deadline."""
+    levels = load_config(root) if levels is None else levels
+    deadline = time.monotonic() + TRANSACTION_DEADLINE if deadline is None else deadline
+    if negatives is None:
+        objects, commits = _tips(root)
+        negatives = objects + (_existing(root, _read_scanned(_judged_path(root))) if use_cache else [])
+        tree_commits = commits
+    blobs, others = new_objects(root, list(dict.fromkeys(positives)), negatives, tree_commits or ())
+    found = judge_blobs(root, blobs, levels, deadline) if blobs else []
+    found += [f for f in _repair_lines(root) if f[5] not in {g[5] for g in found}]
+    found += judge_messages(root, others, deadline)
+    return found
 
 
-def _git_command(pid):
-    """(subcommand, its arguments) of the git process pid, read from ps, or (None, [])."""
+def _argv(pid):
+    """The exact argument list of process pid, or None. From /proc on Linux and from the kernel
+    (KERN_PROCARGS2) on macOS: ps joins the arguments with spaces, so a folder named
+    "d clone x" would read as more words than it is."""
     try:
-        r = subprocess.run(["ps", "-o", "args=", "-p", str(int(pid))], capture_output=True, text=True, timeout=5)
-    except (OSError, ValueError, subprocess.TimeoutExpired):
-        return None, []
-    words = r.stdout.split()
-    while words and not re.match(r"^git(?:-[a-z-]+)?$", os.path.basename(words[0])):
-        words.pop(0)
-    if not words:
-        return None, []
-    name = os.path.basename(words[0])
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return None
+    try:
+        with open("/proc/%d/cmdline" % pid, "rb") as fh:
+            raw = fh.read()
+        return [a.decode("utf-8", "surrogateescape") for a in raw.split(b"\0")[:-1]]
+    except OSError:
+        pass
+    if sys.platform != "darwin":
+        return None
+    try:
+        import ctypes
+        import ctypes.util
+        libc = ctypes.CDLL(ctypes.util.find_library("c"), use_errno=True)
+        mib = (ctypes.c_int * 3)(1, 49, pid)           # CTL_KERN, KERN_PROCARGS2, pid
+        size = ctypes.c_size_t(0)
+        if libc.sysctl(mib, 3, None, ctypes.byref(size), None, ctypes.c_size_t(0)) != 0 or not size.value:
+            return None
+        buf = ctypes.create_string_buffer(size.value)
+        if libc.sysctl(mib, 3, buf, ctypes.byref(size), None, ctypes.c_size_t(0)) != 0:
+            return None
+        raw = buf.raw[:size.value]
+    except (OSError, AttributeError, ValueError):
+        return None
+    argc = int.from_bytes(raw[:4], sys.byteorder)
+    rest = raw[4:]
+    end = rest.find(b"\0")                              # the executable's path comes first
+    if end < 0:
+        return None
+    rest = rest[end:].lstrip(b"\0")
+    return [a.decode("utf-8", "surrogateescape") for a in rest.split(b"\0")[:argc]]
+
+
+def _git_subcommand(argv):
+    """The git subcommand an exact argument list runs, or None."""
+    if not argv:
+        return None
+    name = os.path.basename(argv[0])
+    if name.startswith("git-"):
+        return name[4:]
     if name != "git":
-        return name[4:], words[1:]
+        return None
     i = 1
-    _GLOBAL_CONFIG[0] = False
-    while i < len(words) and words[i].startswith("-"):
-        if words[i] in ("-c", "--config-env") or words[i].startswith("--config-env="):
-            _GLOBAL_CONFIG[0] = True
-        i += 2 if words[i] in GLOBAL_VALUE else 1
-    return (words[i], words[i + 1:]) if i < len(words) else (None, [])
+    while i < len(argv) and argv[i].startswith("-"):
+        i += 2 if argv[i] in GLOBAL_VALUE else 1
+    return argv[i] if i < len(argv) else None
 
 
-def _remote_urls(root):
-    try:
-        out = _run(root, ["config", "--get-regexp", r"^remote\..*\.url$"]).decode("utf-8", "replace")
-    except NotChecked:
-        return {}
-    urls = {}
-    for line in out.splitlines():
-        key, _, url = line.partition(" ")
-        urls[key[len("remote."):-len(".url")]] = url
-    return urls
-
-
-def _fetched(root, pid):
-    """True when the git process pid is a clone, or a fetch, pull or remote update from remotes
-    whose URLs are on the network. Remote-tracking refs it writes hold upstream content, which the
-    gate does not judge again. A fetch from this repository (.) or a folder on this machine is
-    judged like local work: a commit made without hooks could be brought in that way."""
-    sub, args = _git_command(pid)
-    if sub == "clone":
-        return True
-    if sub not in ("fetch", "pull", "remote") or _GLOBAL_CONFIG[0]:
-        return False                  # git -c url...insteadOf= could make a folder look like a URL
-    urls = _remote_urls(root)
-    named = [a for a in args if not a.startswith("-")]
-    if sub == "remote" or not named or "--all" in args:
-        targets = list(urls)
-    elif "--multiple" in args:
-        targets = named
-    else:
-        targets = named[:1]
-    # What git really fetches from: the URL after url.<base>.insteadOf rewriting.
-    real = [_get_url(root, t) for t in targets]
-    return bool(real) and all(u and NETWORK_URL.match(u) and not os.path.isdir(u) for u in real)
-
-
-def _get_url(root, remote):
-    try:
-        return _run(root, ["ls-remote", "--get-url", remote]).decode("utf-8", "replace").strip()
-    except NotChecked:
-        return ""
+def _is_clone(pid):
+    """True when the git process pid is a clone (git clone, or the clone a submodule add runs)."""
+    return _git_subcommand(_argv(pid)) == "clone"
 
 
 def _excluded(root):
@@ -895,8 +971,11 @@ def _report(where, found, footer):
     return 1 if hard else 0
 
 
-BYPASS_NOTE = ("Fix what is listed and commit again. Only the owner may override this, for one command in a "
-               "terminal: AI_GATE_BYPASS=1 git ...")
+BYPASS_NOTE = ("Fix what is listed and commit again. Content brought in from another repository (a pull, a merge "
+               "or a checkout of a remote branch) is judged when it first lands on a branch or a tag, so an upstream "
+               "test fixture that looks like a secret stops here too. Only the owner may let it through, in a "
+               "terminal: AI_GATE_BYPASS=1 git ... for one command, or harness review --accept ID for a review "
+               "finding.")
 
 
 def transaction(root, lines, git_pid=None):
@@ -907,28 +986,28 @@ def transaction(root, lines, git_pid=None):
         parts = line.split()
         if len(parts) != 3 or not OID.match(parts[1]) or ZERO.match(parts[1]):
             continue
-        ref = parts[2]
-        if ref.startswith("refs/remotes/"):
-            if _fetched(root, git_pid or os.getppid()):
-                continue
-        elif not (ref.startswith(("refs/heads/", "refs/replace/")) or ref == "HEAD"):
-            continue
-        positives.append(parts[1])
+        if parts[2].startswith(JUDGED_REFS):
+            positives.append(parts[1])
     if not positives:
         return 0
     deadline = time.monotonic() + TRANSACTION_DEADLINE
     levels = load_config(root)
-    negatives = ["--branches", "--remotes"]
-    if _run_ok(root, ["rev-parse", "-q", "--verify", "HEAD^{commit}"]):
-        negatives.append("HEAD")
+    cache = _judged_path(root)
+    done = []
     try:
+        objects, commits = _tips(root)
+        if not objects and _is_clone(git_pid or os.getppid()):
+            # A clone's own first branches and tags: the starting point. pre-push leaves them out too.
+            _write_scanned(root, _baseline_path(root), [], _existing(root, positives), JUDGED_KEEP)
+            return 0
+        done = _existing(root, _read_scanned(cache))
         with _watchdog(deadline):
-            found = judge_blobs(root, new_blobs(root, dict.fromkeys(positives), negatives), levels, deadline)
-            found += _repair_lines(root)
+            found = judge_commits(root, positives, levels, deadline, objects + done, commits)
     except (NotChecked, Deadline) as exc:
         detail = str(exc) or "the deadline passed"
         found = [("HARD", "(new commits)", 0, 0, "not-checked", "files were not checked: %s" % _plain(detail, 300))]
     if not any(f[0] == "HARD" for f in found):
+        _write_scanned(root, cache, done, _existing(root, positives), JUDGED_KEEP)
         return _report("", found, "")
     if _excluded(root):
         return 0
@@ -952,16 +1031,18 @@ def _run_ok(root, args):
         return False
 
 
-def push(root, lines):
-    """The pre-push check: lines are "local-ref local-sha remote-ref remote-sha". Commits that are
-    not on any remote-tracking ref and were not scanned at an earlier push are judged."""
-    positives, negatives = [], ["--remotes"]
+def push(root, lines, remote=None):
+    """The pre-push check: lines are "local-ref local-sha remote-ref remote-sha". Commits that the
+    remote does not hold yet (by what it reported for the refs pushed to, and by the
+    remote-tracking refs of that remote alone) and that were not scanned at an earlier push are
+    judged."""
+    positives, negatives = [], []
     for line in lines:
         parts = line.split()
         if len(parts) != 4 or not OID.match(parts[1]) or ZERO.match(parts[1]):
             continue
         positives.append(parts[1])
-        if OID.match(parts[3]) and not ZERO.match(parts[3]) and _run_ok(root, ["cat-file", "-e", parts[3]]):
+        if OID.match(parts[3]) and not ZERO.match(parts[3]):
             negatives.append(parts[3])
     if not positives:
         return 0
@@ -972,11 +1053,14 @@ def push(root, lines):
         return 0
     deadline = time.monotonic() + PUSH_DEADLINE
     levels = load_config(root)
-    extra = "".join(c + "\n" for c in done if _run_ok(root, ["cat-file", "-e", c])).encode() if done else b""
     try:
+        tips, commits = [], []
+        if remote and re.match(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$", remote) and ".." not in remote:
+            tips, commits = _tips(root, ("refs/remotes/%s/" % remote,))
+        negatives = _existing(root, negatives + done + _read_scanned(_baseline_path(root)), "commit") + tips
         with _watchdog(deadline):
-            found = judge_blobs(root, new_blobs(root, positives, negatives, extra), levels, deadline)
-            found += _repair_lines(root)
+            found = judge_commits(root, positives, levels, deadline, negatives,
+                                  commits + _existing(root, negatives, "commit"))
     except (NotChecked, Deadline) as exc:
         detail = str(exc) or "the deadline passed"
         found = [("HARD", "(commits to push)", 0, 0, "not-checked", "files were not checked: %s" % _plain(detail, 300))]
@@ -988,12 +1072,27 @@ def push(root, lines):
     return _report("", found, "")
 
 
-def _scanned_path(root):
+def _common_dir(root):
     try:
         common = _run(root, ["rev-parse", "--git-common-dir"]).decode().strip()
     except NotChecked:
         return None
-    return Path(common if os.path.isabs(common) else os.path.join(str(root), common)) / SCANNED
+    return Path(common if os.path.isabs(common) else os.path.join(str(root), common))
+
+
+def _scanned_path(root):
+    common = _common_dir(root)
+    return None if common is None else common / SCANNED
+
+
+def _judged_path(root):
+    common = _common_dir(root)
+    return None if common is None else common / JUDGED
+
+
+def _baseline_path(root):
+    common = _common_dir(root)
+    return None if common is None else common / BASELINE
 
 
 def _read_scanned(path):
@@ -1004,15 +1103,86 @@ def _read_scanned(path):
     return [w for w in (data or b"").decode("ascii", "replace").split() if OID.match(w)]
 
 
-def _write_scanned(root, path, done, positives):
+def _write_scanned(root, path, done, positives, keep=200):
     safefs = _engine("safefs")
-    if path is None or safefs is None:
+    if path is None or safefs is None or not positives:
         return
-    keep = list(dict.fromkeys(done + positives))[-200:]
+    keep = list(dict.fromkeys(list(done) + list(positives)))[-keep:]
     try:
         safefs.write_text(path.parent, path, "".join(c + "\n" for c in keep))
     except Exception:
         pass
+
+
+def hook_root():
+    """The repository a git hook runs for. git runs a clone's hooks, and those of git --git-dir,
+    from a folder outside the repository with GIT_DIR set: the work tree is then core.worktree,
+    the folder a linked worktree's gitdir file names, or the folder holding .git; a bare
+    repository is its git folder."""
+    gitdir = os.environ.get("GIT_DIR")
+    if not gitdir or os.environ.get("GIT_WORK_TREE"):
+        top = _git(os.getcwd(), "rev-parse", "--show-toplevel")
+        if top and top.strip():
+            return top.strip()
+        found = _git(os.getcwd(), "rev-parse", "--absolute-git-dir")
+        return found.strip() if found and found.strip() else os.getcwd()
+    gitdir = os.path.abspath(gitdir)
+    bare = _git(gitdir, "rev-parse", "--is-bare-repository")
+    if bare is not None and bare.strip() == "true":
+        return gitdir
+    worktree = _git(gitdir, "config", "--get", "core.worktree")
+    if worktree and worktree.strip():
+        return os.path.normpath(os.path.join(gitdir, worktree.strip()))
+    link = safe_read(os.path.join(gitdir, "gitdir"), 4096)
+    if link and link.strip():
+        return os.path.dirname(os.path.normpath(os.path.join(gitdir, link.decode("utf-8", "replace").strip())))
+    if os.path.basename(gitdir.rstrip("/")) == ".git":
+        return os.path.dirname(gitdir.rstrip("/"))
+    return gitdir
+
+
+# --- the commit-msg hook ------------------------------------------------------------------
+
+SCISSORS = re.compile(rb"(?m)^# -+ >8 -+$")
+
+
+def message_text(data):
+    """The message git will record from a COMMIT_EDITMSG: comment lines and everything below the
+    scissors line of git commit -v (the diff, which pre-commit judges) left out."""
+    m = SCISSORS.search(data)
+    if m:
+        data = data[:m.start()]
+    return b"\n".join(line for line in data.split(b"\n") if not line.startswith(b"#"))
+
+
+def message_check(path, cwd):
+    """The commit-msg check in one Python start: 1 when the message holds a secret (said on
+    stderr, without its value), else 3 when the repository is excluded (the hook then leaves the
+    message alone, as for `harness excluded`), else 0."""
+    data = safe_read(path, MAX_BYTES) or b""
+    review_mod, project = _engine("review"), _engine("project")
+    top = review_mod.toplevel(cwd) if review_mod is not None else None
+    try:
+        off = top is not None and review_mod.gate_mode(top) == "off"
+    except Exception:
+        off = False
+    if not off and os.environ.get("AI_GATE_BYPASS") != "1":
+        found = scan_message("(commit message)", message_text(data))
+        if found:
+            for level, line, col, rule, message in found:
+                print("%s  (commit message):%d:%d  %s  %s" % (level, line, col, rule, message), file=sys.stderr)
+            print("\nCommit blocked: the commit message holds a secret. Take it out of the message and commit "
+                  "again; rotate it if it was ever pushed or shared.", file=sys.stderr)
+            return 1
+    try:
+        shared = Path(sys.modules["engine"].SHARED)
+        root, _ = project.locate(cwd)
+        patterns = project.load_excludes(shared / "harness-exclude")
+        if root is None:
+            return 3 if project.is_excluded(cwd, patterns, skip_file=False) else 0
+        return 3 if project.is_excluded(root, patterns) else 0
+    except Exception:
+        return 0
 
 
 # --- self test ---------------------------------------------------------------------------
@@ -1050,7 +1220,7 @@ def self_test():
     check("env placeholder does not", rules(".env", "API_KEY=changeme\nTOKEN=<your token>\n") == [])
     conflict = "a\n" + "<" * 7 + " HEAD\nx\n" + "=" * 7 + "\ny\n" + ">" * 7 + " branch\n"
     check("conflict markers block", rules("a.py", conflict) == ["conflict"])
-    check("conflict markers opt out with the marker", rules("a.py", conflict, marker=True) == [])
+    check("the hygiene marker never turns conflict markers off", rules("a.py", conflict, marker=True) == ["conflict"])
     check("a heading underline alone does not", rules("a.rst", "Title\n" + "=" * 7 + "\n") == [])
     check("no secret value is printed", all("s3cr3t" not in r[4] for r in scan_text("a", url, False)))
     check("a document naming only the key header does not", rules("a.md", "-----BEGIN " + "RSA PRIVATE KEY-----\n...\n") == [])
@@ -1134,12 +1304,14 @@ def main(argv):
             deadline = time.monotonic() + seconds
             i += 2
             continue
+        if a == "--message" and i + 1 < len(argv):
+            return message_check(argv[i + 1], os.getcwd())
         if a in ("--transaction", "--push"):
-            top = _git(os.getcwd(), "rev-parse", "--show-toplevel")
-            where = root or (top.strip() if top else os.getcwd())
+            where = root or hook_root()
             lines = sys.stdin.read().splitlines()
             if a == "--push":
-                return push(where, lines)
+                remote = argv[i + 1] if i + 1 < len(argv) and not argv[i + 1].startswith("-") else None
+                return push(where, lines, remote)
             return transaction(where, lines, os.environ.get("GATE_GIT_PID"))
         if a == "--review":
             review_mode = True

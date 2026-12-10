@@ -138,7 +138,7 @@ class BypassTable(Base):
         "GIT_SEQUENCE_EDITOR=true git rebase -i HEAD~1 && git rebase --continue",
         "git worktree add -q ../wt2 && cd ../wt2 && cp ../app/app.py . && git commit -n -am x",
         "AI_HYGIENE_SKIP=1 git commit -m x",
-        "git -c core.hooksPath=/dev/null commit -m x",
+        # core.hooksPath is held whatever the gate says since round 3 (test_qc_r3_gate).
         "git commit --no-verify -m x",
         "git -c alias.ci=commit ci -n -m x",
         "python3 -c \"import os; os.system('git commit -n -m x')\"",
@@ -220,8 +220,7 @@ class BypassTable(Base):
 class SkippedHookContent(Base):
     """A2-3: secrets and conflict markers hold a commit that skips the git hook, with no stamp at all."""
 
-    COMMANDS = ("git commit --no-verify -m x", "AI_HYGIENE_SKIP=1 git commit -m x",
-                "git -c core.hooksPath=/dev/null commit -m x", "git commit -m x")
+    COMMANDS = ("git commit --no-verify -m x", "AI_HYGIENE_SKIP=1 git commit -m x", "git commit -m x")
 
     def test_a_staged_secret_holds_every_commit_form_and_is_never_printed(self):
         self.stage({"deploy.sh": "TOKEN=%s\n" % GHT})
@@ -242,7 +241,7 @@ class SkippedHookContent(Base):
     def test_content_staged_in_the_same_command_or_where_the_hook_cannot_see_is_checked(self):
         make(self.repo, {"deploy.sh": "TOKEN=%s\n" % GHT})
         for command in ("git add deploy.sh && git commit -n -m x", 'eval "git add -A && git commit -n -m x"',
-                        'echo "git add -A; git commit -n -m x" | sh', "git stash -u && git stash branch t"):
+                        'echo "git add -A; git commit -n -m x" | sh'):
             with self.subTest(command=command):
                 r = self.hook(command)
                 self.assertEqual(r.returncode, 2, r.stdout)
