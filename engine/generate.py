@@ -153,6 +153,14 @@ def is_trusted(root):
     return project.is_trusted(root, project.load_trusted(SHARED / "trusted"))
 
 
+def status_setup(root, state=None):
+    """Whether saved setup state still describes the mode at the project's current path."""
+    state = _load_state(root) if state is None else state
+    repo = _repo(root)
+    mode = "local" if repo is not None and not is_trusted(root) else "full"
+    return bool(state.get("setup") and state.get("mode") == mode)
+
+
 def _repo(root):
     """The git repository holding root (root itself, or a folder above it inside home), or None."""
     return project.enclosing_repo(root)
@@ -372,6 +380,92 @@ def _arrived(root):
         if seen > ARRIVED_ENTRIES:
             return True
     return False
+
+
+# What the engine and the agents it installs write in .harness/ of a project that is yours. Anything
+# else appearing there after the first setup of a folder seen empty was copied in.
+OWN_HARNESS = {".born", ".gitignore", "AGENTS.md", "CHANGELOG.md", "README.md", "context.md", "decisions.md",
+               "config.json", "index", "reviews", "memory", "profile.md", "architecture", "qc", "security", "api"}
+ENTRY_COUNT_LIMIT = 5000    # entries looked at for the late-arrival rule
+CLAUDE_FILES_LIMIT = 200   # .claude/ files read for the same rule; more than this counts as an arrival
+BURST_SECONDS = 10         # files created this close together came in one piece
+
+
+def _burst(root, since):
+    """True when more than ARRIVED_ENTRIES files and folders changed after since within BURST_SECONDS
+    of each other: an unpacked archive or a copied tree, not files written one by one. Hidden,
+    dependency and build folders are not looked at."""
+    times, seen = [], 0
+    for base, dirs, files in os.walk(root, followlinks=False):
+        dirs[:] = [d for d in dirs if d.lower() not in project.SKIP_PARTS and not d.startswith(".")]
+        for name in dirs + files:
+            seen += 1
+            if seen > ENTRY_COUNT_LIMIT:
+                break
+            try:
+                changed = os.lstat(os.path.join(base, name)).st_ctime
+            except OSError:
+                continue
+            if changed > since:
+                times.append(changed)
+        if seen > ENTRY_COUNT_LIMIT:
+            break
+    times.sort()
+    first = 0
+    for last, changed in enumerate(times):
+        while changed - times[first] > BURST_SECONDS:
+            first += 1
+        if last - first + 1 > ARRIVED_ENTRIES:
+            return True
+    return False
+
+
+def _claude_files(root):
+    """Paths of the files (and folder symlinks) under .claude/, or None when there are more than CLAUDE_FILES_LIMIT."""
+    out = []
+    for base, dirs, files in os.walk(root / ".claude", followlinks=False):
+        out += [(Path(base) / n).relative_to(root).as_posix()
+                for n in files + [d for d in dirs if os.path.islink(os.path.join(base, d))]]
+        if len(out) > CLAUDE_FILES_LIMIT:
+            return None
+    return sorted(out)
+
+
+def _block_hash(text):
+    if block_state(text or "", BEGIN, END) != "ok":
+        return None
+    return hashlib.sha256(text.split(BEGIN, 1)[1].split(END, 1)[0].encode()).hexdigest()
+
+
+def _late_arrived(root, state, agents_text):
+    """What arrived after the first setup of a folder seen empty that the engine did not make, or None:
+    a generated block it did not write, .claude/ or .harness/ files it does not write, or more files
+    at once than ARRIVED_ENTRIES."""
+    if state.get("block_hash") and _block_hash(agents_text) not in (None, state["block_hash"]):
+        return "an AGENTS.md carrying a generated block the engine did not write"
+    try:
+        with os.scandir(root / ".harness") as entries:
+            if any(e.name not in OWN_HARNESS for e in entries):
+                return ".harness/ files the engine does not write"
+    except OSError:
+        pass
+    # A file there at the last run is the engine's or one you kept by deleting its mark line; a new
+    # one must be the engine's, at one of its paths and with its mark. A state from before the list
+    # was kept takes any file at an engine path.
+    marks = {rel: mark for rel, mark in GENERATED if rel.startswith(".claude/")}
+    known = state.get("claude_files")
+    rels = _claude_files(root)
+    if rels is None:
+        return ".claude/ files the engine does not write"
+    for rel in rels:
+        if rel == ".claude/settings.local.json" or rel in (known or ()) or (known is None and rel in marks):
+            continue
+        if rel not in marks or marks[rel] not in (safefs.read_text(root, root / rel, 65536) or ""):
+            return ".claude/ files the engine does not write"
+    since = state.get("late_since")
+    if isinstance(since, (int, float)) and _burst(root, since):
+        return "more than %d files at once" % ARRIVED_ENTRIES
+    return None
 
 
 def _has_bank(root):
@@ -1450,7 +1544,34 @@ def _setup(root, trigger, force):
         git = repo is not None
         notes = result["notes"]
 
-        # A folder the engine saw empty and set up before it had git was made on this machine: trust it.
+        # A folder seen empty stays yours after its first setup only while nothing arrives in it: the
+        # engine writes AGENTS.md with its block and makes no memory bank without git, so an AGENTS.md
+        # without the block, or a bank that was not there at the last setup, was unpacked or copied
+        # in; so was what _late_arrived finds. Checked once more at the first run with git, before the
+        # trust a folder born here earns. A state from before memory_present was recorded says nothing
+        # about the bank.
+        late_note = None
+        trust_due = repo == root and state.get("born_plain") and not state.get("born_trust_done")
+        if state.get("setup") and state.get("seen_empty") and (not git or trust_due):
+            agents_text = safefs.read_text(root, root / "AGENTS.md")
+            late_agents = safefs.exists(root, root / "AGENTS.md") and block_state(agents_text or "", BEGIN, END) != "ok"
+            late_bank = state.get("memory_present") is False and _has_bank(root)
+            what = ("an AGENTS.md without the generated block" if late_agents else
+                    "a memory bank" if late_bank else _late_arrived(root, state, agents_text))
+            if what:
+                state.pop("seen_empty")
+                # Nor can it earn trust at a later `git init`.
+                state.pop("born_plain", None)
+                state.pop("born_token", None)
+                try:
+                    safefs.remove(root, root / ".harness" / ".born")
+                except (safefs.Unsafe, OSError):
+                    pass
+                late_note = ("files the engine did not make arrived after its first setup (%s), so this folder is "
+                             "treated as a download, not as your own work" % what)
+                notes.append(late_note)
+        # A folder the engine saw empty and set up before it had git, with nothing arriving since, was
+        # made on this machine: trust it.
         if repo == root and state.get("setup") and state.get("born_plain") and not state.get("born_trust_done") \
                 and project.git_layout(root) is not None:
             state["born_trust_done"] = True
@@ -1466,21 +1587,6 @@ def _setup(root, trigger, force):
             else:
                 notes.append("this folder now has a git repository that was not just made by `git init` here, "
                              "so it is not trusted automatically; run `harness trust` if it is yours")
-        # The same rule after the first setup: the engine writes AGENTS.md with its block and makes
-        # no memory bank without git, so an AGENTS.md without the block, or a bank that was not
-        # there at the last setup, was unpacked or copied in. A state from before memory_present
-        # was recorded says nothing about the bank.
-        late_note = None
-        if state.get("setup") and state.get("seen_empty") and not git:
-            agents_text = safefs.read_text(root, root / "AGENTS.md")
-            late_agents = safefs.exists(root, root / "AGENTS.md") and block_state(agents_text or "", BEGIN, END) != "ok"
-            late_bank = state.get("memory_present") is False and _has_bank(root)
-            if late_agents or late_bank:
-                state.pop("seen_empty")
-                late_note = ("files the engine did not make arrived after its first setup (%s), so this folder is "
-                             "treated as a download, not as your own work" % ("an AGENTS.md without the generated block"
-                                                                             if late_agents else "a memory bank"))
-                notes.append(late_note)
         # A folder seen empty is the user's own only while nothing arrived in it in one piece.
         if not state.get("setup") and not git and state.get("seen_empty") and _arrived(root):
             state.pop("seen_empty")
@@ -1672,8 +1778,11 @@ def _setup(root, trigger, force):
             decisions_ref = None
             notes.append(".harness/decisions.md came with this folder, so the block does not point agents at it")
         packages = project.package_facts(root)
-        block = build_block(tags, commands, project.package_manager(root), decisions_ref,
-                            workspace=code.name if code != root else None, packages=packages)
+        # Console-script names are repository text: local mode keeps them out of the block.
+        block_commands = commands if mode == "full" else {k: v for k, v in commands.items() if not k.startswith("script ")}
+        block = build_block(tags, block_commands, project.package_manager(root), decisions_ref,
+                            workspace=code.name if code != root else None,
+                            packages=packages if mode == "full" else None)
         action = upsert_block(root, target, BEGIN, END, block, header=LOCAL_HEADER if mode == "local" else HEADER)
         if action in ("damaged", "unsafe"):
             return stop(action, "could not write %s safely" % target.relative_to(root), blocked=action)
@@ -1693,7 +1802,10 @@ def _setup(root, trigger, force):
         skill_stamp = skills.inputs_stamp(root, skill_inputs)      # taken right after the reads it describes
         _write_skills(root, mode, skill_texts, state, notes)
         decisions_text = (safefs.read_text(root, decisions_path) or "") if decisions_ref == ".harness/decisions.md" else ""
-        facts = {"name": root.name, "tags": tags, "pm": project.package_manager(root), "commands": commands,
+        layout = project.git_layout(root) if git else None
+        worktree = bool(layout and layout[0] != layout[1] and layout[1].name == ".git")
+        name = layout[1].parent.name if worktree else root.name       # a worktree is named after its repository
+        facts = {"name": name, "tags": tags, "pm": project.package_manager(root), "commands": commands,
                  "workspace": code.name if code != root else None, "store": store_rel, "decisions_ref": decisions_ref,
                  "decisions_text": decisions_text, "profile": memory.profile(root)[:2] if own else None,
                  "areas": areas, "rules": rules, "packages": packages}
@@ -1763,11 +1875,14 @@ def _setup(root, trigger, force):
             if mode != state.get("mode", mode):
                 diffs.append("mode %s" % mode)
             line = "update: " + ("; ".join(diffs) if diffs else "block regenerated")
+        # A worktree checks out the main repository's committed changelog: a line here would show as a change.
+        shared_log = worktree and _tracked_any(root, ".harness/CHANGELOG.md")
         if first or action != "kept" or notes:
             try:
-                _append(root, root / ".harness" / "CHANGELOG.md", CHANGELOG_TEMPLATE,
-                        "- %s %s" % (time.strftime("%Y-%m-%d"), memory.clean(line, 500)
-                                     + "".join("; " + memory.clean(n, 300) for n in notes)))
+                if not shared_log:
+                    _append(root, root / ".harness" / "CHANGELOG.md", CHANGELOG_TEMPLATE,
+                            "- %s %s" % (time.strftime("%Y-%m-%d"), memory.clean(line, 500)
+                                         + "".join("; " + memory.clean(n, 300) for n in notes)))
             except (safefs.Unsafe, OSError):
                 notes.append("changelog not writable")
             result["action"] = "setup" if first else "updated"
@@ -1784,6 +1899,10 @@ def _setup(root, trigger, force):
                "born_plain": bool(state.get("born_plain")) or bool(first and not git and born_token)}
         if born_token:
             new["born_token"] = born_token
+        if not git and state.get("seen_empty"):          # what the late-arrival rule compares against next time
+            new["block_hash"] = _block_hash(safefs.read_text(root, target))
+            new["late_since"] = time.time()
+            new["claude_files"] = _claude_files(root) or []
         for key in ("fb_note", "born_trust_done", "seen_empty", "shipped_local", "shipped_claude_local", "decisions_own",
                     "shipped_memory", "area_note", "skill_note", "summary", "kept_.harness/.gitignore") \
                 + tuple("kept_" + rel for rel, _ in GENERATED):
@@ -1897,8 +2016,11 @@ def remove(root):
     """Undo what the engine wrote and keep it out. Your decisions and config stay, and so do fieldbook's
     store and hooks; the rules blocks of a fieldbook the engine set up go.
 
-    .harness-skip is written first, so even a partial failure leaves the project opted out.
+    .harness-skip is written first, so even a partial failure leaves the project opted out. A repository
+    in harness-exclude is never written, so it raises ValueError instead.
     """
+    if project.is_excluded(root, project.load_excludes(SHARED / "harness-exclude"), skip_file=False):
+        raise ValueError("%s is listed in ~/.ai-rules/harness-exclude; remove that line first" % root)
     with _one_scan():
         return _remove(Path(root))
 

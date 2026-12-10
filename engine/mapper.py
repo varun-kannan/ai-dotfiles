@@ -730,7 +730,11 @@ def touched(transcript, root=None, limit=10):
     if not isinstance(transcript, str) or not transcript:
         return []
     try:
-        with open(transcript, "rb") as fh:
+        fd = os.open(transcript, os.O_RDONLY | os.O_NONBLOCK)      # a FIFO must not hang the prompt hook
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            return []
+        with os.fdopen(fd, "rb") as fh:
             fh.seek(0, os.SEEK_END)
             size = fh.tell()
             fh.seek(max(0, size - TAIL_BYTES))

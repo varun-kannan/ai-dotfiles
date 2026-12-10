@@ -119,7 +119,9 @@ def project_tokens(root):
     return sum(tokens(text) for _, text in _project_files(root))
 
 
-FIELDBOOK_BLOCK = re.compile(r"(?s)<!-- BEGIN fieldbook:generated:([\w-]+) -->.*?<!-- END fieldbook:generated:\1 -->")
+FIELDBOOK_BLOCK = re.compile(
+    r"(?s)<!-- BEGIN fieldbook:(?:generated:([\w-]+)|rules) -->.*?"
+    r"<!-- END fieldbook:(?:generated:\1|rules) -->")
 
 
 def _generated_part(root, path, text):

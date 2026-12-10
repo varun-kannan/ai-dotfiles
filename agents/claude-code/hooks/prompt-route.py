@@ -30,6 +30,7 @@ if not sys.flags.isolated and __name__ == "__main__":
 import importlib.util
 import json
 import re
+import stat
 import tempfile
 import time
 from pathlib import Path
@@ -58,7 +59,11 @@ def load_module(path, name):
 def _tail_lines(path):
     """Lines from the end of a file, newest first, reading backward in chunks."""
     try:
-        with open(path, "rb") as fh:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            return
+        with os.fdopen(fd, "rb") as fh:
             fh.seek(0, os.SEEK_END)
             pos = fh.tell()
             carry = b""
