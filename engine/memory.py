@@ -19,6 +19,7 @@ import stat
 import subprocess
 import time
 import unicodedata
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from . import BASE, DATA, gitsafe, safefs
@@ -252,6 +253,7 @@ def decisions(text, limit=5):
 
     for line in _unblocked(text).splitlines():
         m = re.match(r"(#{1,3})[ \t]+(\S.*)$", line)
+        dated = None if m else re.match(r"[ \t]*(?:[-*][ \t]+)?(\d{4}-\d{2}-\d{2}\b.*)$", line)
         if m:
             level, marked = len(m.group(1)), bool(DECISION_MARK.search(m.group(2)))
             if level == 3 and not marked and entry and entry[2] == 2:
@@ -259,14 +261,21 @@ def decisions(text, limit=5):
                 continue
             close()
             entry = [m.group(2), [], level] if marked or level == 3 else None
+        elif dated and (entry is None or entry[2] == 2):
+            # The architect's entry body is "Key: value" lines, so a line that starts with a date
+            # is the next one-line decision, not part of the entry above it.
+            close()
+            entry = None
+            titles.append(dated.group(1))
         elif entry is not None:
             entry[1].append(line)
-        else:
-            dated = re.match(r"[ \t]*(?:[-*][ \t]+)?(\d{4}-\d{2}-\d{2}\b.*)$", line)
-            if dated:
-                titles.append(dated.group(1))
     close()
     return [t for t in (clean(x, 120) for x in reversed(titles)) if t][:limit]
+
+
+def decision_source(rel):
+    """The file decision_record() reads, as a label for the titles taken from it."""
+    return "04-decisions.md" if rel else ".harness/decisions.md"
 
 
 def decision_record(root, rel):
@@ -316,21 +325,61 @@ def pitfalls(text, limit=5):
         item = clean(item, 140)
         if item and item not in out:
             out.append(item)
-    return out[:limit]
+    return out[-limit:]
+
+
+def recorded_pitfalls(root, rel, limit=5):
+    """[(pitfall, bank file it is in)], newest first. Pitfalls are appended at the end of a file, and
+    agents add them to more than one file, so the files' last items are taken in turn."""
+    per_file = [(name, pitfalls(read(root, rel, name), limit=10000)) for name in pitfall_files(root, rel)]
+    out, seen = [], set()
+    for depth in range(1, max([len(items) for _, items in per_file] or [0]) + 1):
+        for name, items in per_file:
+            if len(items) >= depth and items[-depth] not in seen and len(out) < limit:
+                seen.add(items[-depth])
+                out.append((items[-depth], name))
+    return out
+
+
+def _task_logs(root, rel):
+    """Task log metadata, newest first by a credible frontmatter date, then file mtime."""
+    if not rel:
+        return []
+    root = Path(root)
+    now = datetime.now(timezone.utc)
+    found = []
+    for name, st in safefs.list_dir(root, root / rel / "logs" / "hot"):
+        if not PLAIN_FILE.match(name) or not stat.S_ISREG(st.st_mode):
+            continue
+        text = safefs.read_text(root, root / rel / "logs" / "hot" / name, 65536) or ""
+        front = text.split("\n---", 1)[0]
+        values = {}
+        for key in ("title", "date", "author"):
+            match = re.search(r"(?m)^%s:[ \t]*(.+)$" % key, front)
+            values[key] = clean(match.group(1).strip("'\""), 120) if match else ""
+        stamp = st.st_mtime
+        if values["date"]:
+            try:
+                parsed = datetime.fromisoformat(values["date"].replace("Z", "+00:00"))
+                parsed = parsed.replace(tzinfo=parsed.tzinfo or timezone.utc)
+                if parsed <= now + timedelta(days=1):
+                    stamp = parsed.timestamp()
+            except ValueError:
+                pass
+        found.append(dict(values, id=name, stamp=stamp))
+    return sorted(found, key=lambda item: (item["stamp"], item["id"]), reverse=True)
 
 
 def last_task_title(root, rel):
     """Title of the newest task log in the store's hot logs, or ""."""
-    if not rel:
-        return ""
-    root = Path(root)
-    names = sorted(n for n, st in safefs.list_dir(root, root / rel / "logs" / "hot")
-                   if n.endswith(".md") and stat.S_ISREG(st.st_mode))
-    if not names:
-        return ""
-    text = safefs.read_text(root, root / rel / "logs" / "hot" / names[-1], 65536) or ""
-    m = re.search(r"(?m)^title:[ \t]*(.+)$", text.split("\n---", 1)[0])
-    return clean(m.group(1).strip("'\""), 120) if m else ""
+    logs = _task_logs(root, rel)
+    return logs[0]["title"] if logs else ""
+
+
+def last_task(root, rel):
+    """The newest task log's {id (file name), title, date, author, stamp}, or {}."""
+    logs = _task_logs(root, rel)
+    return logs[0] if logs else {}
 
 
 def newest_log_mtime(root, rel):

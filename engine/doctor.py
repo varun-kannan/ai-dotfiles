@@ -41,12 +41,22 @@ def _read_home(path, limit=2_000_000):
         return ""
 
 
+def _listing(path, fallback):
+    """Tokens of the line Claude Code lists for a skill, agent or command: "name: description"."""
+    text = _read_home(path, 50_000)
+    desc = re.search(r"^description:\s*(.+)$", text, re.M)
+    if not desc:
+        return 0
+    name = re.search(r"^name:\s*(.+)$", text.split("\n---", 1)[0], re.M)
+    return tokens("%s: %s" % (name.group(1).strip() if name else fallback, desc.group(1)))
+
+
+def _fallback_name(path):
+    return Path(path).parent.name if Path(path).name == "SKILL.md" else Path(path).stem
+
+
 def _descriptions(pattern):
-    total = 0
-    for path in glob.glob(os.path.expanduser(pattern)):
-        m = re.search(r"^description:\s*(.+)$", _read_home(path, 50_000), re.M)
-        total += tokens(m.group(1)) if m else 0
-    return total
+    return sum(_listing(path, _fallback_name(path)) for path in glob.glob(os.path.expanduser(pattern)))
 
 
 def _names(folder, suffix=""):
@@ -68,7 +78,7 @@ def description_shares():
                                 ("agents", "~/.claude/agents/*.md", lambda p: Path(p).stem),
                                 ("commands", "~/.claude/commands/*.md", lambda p: Path(p).stem)):
         for path in glob.glob(os.path.expanduser(pattern)):
-            count = _descriptions(glob.escape(path))
+            count = _listing(path, name(path))
             if name(path) in ours[kind]:
                 engine += count
             else:
@@ -76,10 +86,10 @@ def description_shares():
     return engine, mine
 
 
-def project_tokens(root):
-    """Tokens of the project rule files Claude Code loads, following @imports inside the project only."""
+def _project_files(root):
+    """(path, text) of the project rule files Claude Code loads, following @imports inside the project only."""
     root = Path(root)
-    seen, total = set(), 0
+    seen, out = set(), []
     queue = [root / n for n in ("CLAUDE.md", "CLAUDE.local.md", ".claude/CLAUDE.md")]
     if not any(safefs.exists(root, p) for p in queue):
         queue.append(root / "AGENTS.md")
@@ -92,7 +102,7 @@ def project_tokens(root):
             text = safefs.read_text(root, path)
             if text is None:
                 continue
-            total += tokens(text)
+            out.append((path, text))
             for ref in IMPORT_RE.findall(text):
                 target = Path(os.path.normpath(str(path.parent / ref)))
                 try:
@@ -101,7 +111,37 @@ def project_tokens(root):
                     continue
                 nxt.append(target)
         queue = nxt
-    return total
+    return out
+
+
+def project_tokens(root):
+    """Tokens of the project rule files Claude Code loads, following @imports inside the project only."""
+    return sum(tokens(text) for _, text in _project_files(root))
+
+
+FIELDBOOK_BLOCK = re.compile(r"(?s)<!-- BEGIN fieldbook:generated:([\w-]+) -->.*?<!-- END fieldbook:generated:\1 -->")
+
+
+def _generated_part(root, path, text):
+    """Tokens of what the engine and the fieldbook it runs wrote into one loaded file."""
+    if path == root / ".harness" / "context.md" and text.startswith(context.CONTEXT_MARK):
+        return tokens(text)
+    if path == root / ".harness" / "AGENTS.md" and generate.block_state(text, generate.BEGIN, generate.END) == "ok":
+        return tokens(text)               # the local-mode file is the engine's from its header down
+    parts = [m.group(0) for m in FIELDBOOK_BLOCK.finditer(text)]
+    for begin, end in ((generate.BEGIN, generate.END), (generate.IMPORT_BEGIN, generate.IMPORT_END)):
+        if generate.block_state(text, begin, end) == "ok":
+            parts.append(begin + text.split(begin, 1)[1].split(end, 1)[0] + end)
+    return sum(tokens(p) for p in parts)
+
+
+def project_token_shares(root):
+    """(the engine's, yours): tokens of the loaded project rule files that the engine and fieldbook
+    generated, and of the rest, which is your own CLAUDE.md and AGENTS.md text and its imports."""
+    root = Path(root)
+    files = _project_files(root)
+    engine = sum(min(tokens(text), _generated_part(root, path, text)) for path, text in files)
+    return engine, sum(tokens(text) for _, text in files) - engine
 
 
 def measured_first_turn(root, days=30):
@@ -435,9 +475,12 @@ def run(cwd):
     if root is None:
         lines.append("  --   no project here (%s)" % why)
     else:
-        ptok = project_tokens(root)
-        harness_total += ptok
-        row("project files (%s)" % root.name, ptok, session.get("project_files"))
+        ptok, user_project = project_token_shares(root)
+        harness_total += ptok + user_project
+        # The cap is for what the engine and fieldbook write; your own text is shown beside it.
+        row("engine project files (%s)" % root.name, ptok, session.get("project_files"))
+        if user_project:
+            lines.append("  %-4s %-36s %6d  not counted against the cap" % ("--", "your CLAUDE.md text and imports", user_project))
         state = generate._load(generate._state_path(root), {})
         # A repo you do not trust is in local mode even when setup was skipped and recorded no mode.
         mode = state.get("mode", "full") if project.enclosing_repo(root) is None or generate.is_trusted(root) else "local"

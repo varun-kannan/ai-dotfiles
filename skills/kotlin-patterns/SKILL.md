@@ -1,6 +1,6 @@
 ---
 name: kotlin-patterns
-description: Idiomatic Kotlin covering null safety, data classes, sealed hierarchies, scope functions, collections, coroutines and structured concurrency, Flow, and Gradle Kotlin DSL hygiene. Use when writing or reviewing Kotlin code or Gradle build files.
+description: Idiomatic Kotlin: null safety, data classes, sealed hierarchies, scope functions, coroutines and structured concurrency, Flow, Gradle Kotlin DSL. Use when writing or reviewing Kotlin code or Gradle build files.
 ---
 
 # Kotlin Patterns

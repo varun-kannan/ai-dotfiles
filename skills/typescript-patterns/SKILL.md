@@ -1,6 +1,6 @@
 ---
 name: typescript-patterns
-description: TypeScript type design and strictness patterns, covering strict config, narrowing unknown input, discriminated unions, branded types, exhaustive checks, and avoiding any. Use when writing or reviewing TypeScript code or tsconfig settings.
+description: TypeScript type design and strictness: strict config, narrowing unknown input, discriminated unions, branded types, exhaustive checks, avoiding any. Use when writing or reviewing TypeScript code or tsconfig settings.
 ---
 
 # TypeScript Patterns

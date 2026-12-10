@@ -564,7 +564,8 @@ There is no uninstall script. Undo the install in this order:
    `CLAUDE.md` or `CLAUDE.local.md`, `.harness/context.md`, `.harness/README.md`, the
    changelog, the generated area rules in `.claude/rules/`, the `project-*` skills in
    `.claude/skills/`, the `.harness/.gitignore` it wrote, the `.harness/index/` cache and
-   the area rule and skill lines in `info/exclude`, and lists each one. It keeps your decisions,
+   the area rule and skill lines in `info/exclude`, and, where the engine set fieldbook up,
+   fieldbook's rules blocks, and lists each one. It keeps your decisions,
    `.harness/config.json` and the fieldbook store, and writes `.harness-skip`, which you
    can delete once the engine is gone.
 2. Git: in each repo, delete the hooks in `.git/hooks/` whose second line is
