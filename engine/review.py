@@ -2569,6 +2569,12 @@ class _Reader:
             self.unread(path, "", "%s is too large or cannot be read, so the commit gate cannot tell what it runs"
                         % _plain(path, 80))
             return
+        if data is None and depth == 0 and not os.path.exists(full):
+            # Made, copied or moved by an earlier part of the same command: what it runs cannot
+            # be read now, so it is held like any unread script.
+            self.unread("", "", "%s does not exist yet when the command is checked, so the commit gate "
+                        "cannot read what it runs" % _plain(path, 80))
+            return
         if data is None or b"\0" in data[:8192]:
             return
         text = data.decode("utf-8", "replace")
@@ -2578,6 +2584,12 @@ class _Reader:
         found = FILE_SKIP.search(text)
         if found:
             self.unread(found.group(0), _plain(path, 160))
+            return
+        # A script gets the same owner-file look as a typed command: "bash s.sh" must not reach
+        # what "rm ~/.ai-rules/..." typed at the prompt cannot.
+        refused = owner_only(text[:200000], os.path.dirname(full))
+        if refused:
+            self.unread("", "", "%s: %s" % (_plain(path, 160), refused))
             return
         # A push in a recipe is run below as a command and judged like a typed one; one in a
         # script is left to the pre-push hook (run_checks holds it when that hook is missing).
@@ -3417,6 +3429,9 @@ def _owner_target(word, cwd, owner, local=True):
     """True when a word of a command reaches a file only the owner changes, or a folder holding
     one (moving or deleting the folder takes the file with it). local=False: a git folder's own
     files do not count."""
+    # $HOME and ~ name the same folder however they are spelled; a script often uses them.
+    home = os.path.expanduser("~")
+    word = re.sub(r"\$(?:\{HOME\}|HOME\b)", lambda _: home, word)
     for target in _glob_targets(word, cwd):
         try:
             real = os.path.realpath(target)
@@ -4194,8 +4209,8 @@ def _source_commit(actions, cwd):
             top, _ = _top(action.get("folder") or cwd)
             if top is not None and os.path.realpath(str(top)) == os.path.realpath(str(src)):
                 return ("Held back: this command may commit in %s, the ai-dotfiles checkout the gate was installed "
-                        "from. The next session installs commits made there into ~/.ai-rules and Claude Code's "
-                        "hooks, so they are the owner's to make, in a terminal." % _plain(src, 160))
+                        "from. Its code becomes the gate when the owner next runs ./install.sh, so commits there are "
+                        "the owner's to make, in a terminal; work in a worktree instead." % _plain(src, 160))
     return None
 
 
@@ -4295,7 +4310,8 @@ def _allow_note(command):
 # pager.<command>, which also names a program.
 PAGER_KEY = re.compile(r"(?i)^pager\..+$")
 # Project settings keys that turn the guards off or point git and the gate elsewhere.
-SETTINGS_ENV = re.compile(r"^(?:GIT_CONFIG.*|GIT_DIR|GIT_EXEC_PATH|AI_GATE_BYPASS|AI_HYGIENE_SKIP)$")
+# Every variable the hooks or git read to find their programs counts, not only the gate's own switches.
+SETTINGS_ENV = re.compile(r"^(?:GIT_.*|AI_.*|CONTENT_HYGIENE_BIN|CHECK_DEPS_BIN|PATH|PYTHON.*|BASH_ENV|ENV|ZDOTDIR|HOME)$")
 GIT_DIR_FILES = (LEDGER, "ai-dotfiles-approved-tree", "ai-dotfiles-pushed-scanned", "ai-dotfiles-scanned-commits",
                  "ai-dotfiles-clone-baseline")
 

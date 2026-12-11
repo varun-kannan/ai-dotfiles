@@ -463,7 +463,8 @@ the engine, which:
   `false`, `cat`, `less` or similar), `git config --edit`, `AI_GATE_BYPASS`, setting
   `AI_RULES_HOME` or `GIT_EXEC_PATH`, `harness review --accept`, `harness trust`,
   `harness-exclude`, `harness.off`, a write to an owner file (listed under `review-guard.sh`
-  below), programs that fake or open a terminal, and a commit in the ai-dotfiles checkout the
+  below), typed commands that fake or open a terminal (a program the hook cannot read can still
+  fake one: see Limitations), and a commit in the ai-dotfiles checkout the
   install came from.
 - judges commits and pushes itself where git's effective hooks path skips the engine's
   `pre-commit`, `reference-transaction` or `pre-push` (a hook manager that does not call them,
@@ -578,7 +579,8 @@ sibling folders are checked. A path containing `..` gets no exemption.
 - **A program can still turn local hooks off.** An agent that runs arbitrary code as you can
   set a hooks path or an environment variable inside a program, or write files inside `.git`
   directly. No local hook can stop that; a hooks path left behind is caught before the next
-  command that may commit, and pre-push and CI are the backstop. The Claude Code hooks are guardrails against mistakes and the obvious
+  command that may commit. Such a program can also switch pre-push off for its own push, so only a
+  server-side check (GitHub push protection or a CI secret scan) is a backstop for it. The Claude Code hooks are guardrails against mistakes and the obvious
   shapes, not a sandbox.
 - **Writes and pushes without the git binary.** A program run as you (an agent's own code) can
   write refs and objects, or push, through a git library such as libgit2 or dulwich, or over

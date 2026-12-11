@@ -22,7 +22,7 @@
 # stamp with nothing open is only a note. Exit 2 stops the command and hands the reason to
 # Claude, which can fix what is listed or run /precommit and try again.
 #
-# No python3 or no engine lets the command run (the git hook still checks commits). An error of
+# No python3 or no engine holds the command. An error of
 # its own, or running out of time, holds the command back, and the hook entry in settings.json
 # blocks when the hook itself fails. Errors are logged to ~/.ai-rules/logs/pre-commit-review.log.
 # Repos in ~/.ai-rules/harness-exclude are never gated, short of a change to the owner's setup; a
@@ -32,11 +32,18 @@
 # Only absolute PATH entries: an empty or relative one could pick up a program from the repo.
 _p=""; _ifs="$IFS"; IFS=:
 for _d in $PATH; do case "$_d" in /*) _p="${_p:+$_p:}$_d" ;; esac; done
-IFS="$_ifs"; PATH="${_p:-/usr/bin:/bin}"; export PATH
+IFS="$_ifs"; PATH="${_p:-/usr/bin:/bin}"
+# System folders come first: a user-writable folder such as /opt/homebrew/bin must not decide
+# which python3 judges the call.
+PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH"; export PATH
 
 SHARED="${AI_RULES_HOME:-$HOME/.ai-rules}"
-[ -f "$SHARED/engine/review.py" ] || exit 0
-command -v python3 >/dev/null 2>&1 || exit 0
+# A missing engine or python3 holds the call rather than letting it through unchecked: a
+# session that points AI_RULES_HOME at an empty folder, or deletes the engine, gains nothing.
+if [ ! -f "$SHARED/engine/review.py" ] || ! command -v python3 >/dev/null 2>&1; then
+  echo "The commit gate's engine or python3 is missing, so this call was held. Run ./install.sh again from your ai-dotfiles checkout." >&2
+  exit 2
+fi
 
 # Python decides by default. Two kinds of command skip it, as Claude wrote them in plain words
 # (no quote, backslash, variable, substitution, glob, home folder, history or input redirect):

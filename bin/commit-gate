@@ -449,7 +449,8 @@ def scan_bytes(name, data, secrets_only=False, deadline=None, marker=7):
     except Deadline:
         return [("HARD", 1, 1, "not-checked", "did not finish scanning before the deadline, so it was not checked")]
     if len(data) > MAX_BYTES:
-        found.append(("warn", 1, 1, "scan-limit", "only the first %d MB were scanned for secrets" % (MAX_BYTES // 1_000_000)))
+        found.append(("HARD", 1, 1, "not-checked", "only the first %d MB were scanned for secrets, so the rest "
+                      "was not checked" % (MAX_BYTES // 1_000_000)))
     seen, unique = set(), []
     for item in found:
         if item[:4] not in seen:

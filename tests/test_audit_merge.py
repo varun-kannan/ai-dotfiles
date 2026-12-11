@@ -82,3 +82,69 @@ class FinalRound(Merge):
 
     def test_busybox_runs_its_applet_on_the_file(self):
         self.assertEqual(self.run_hook("Bash", "busybox sh up.txt").returncode, 2)
+
+    def test_a_script_gets_the_same_owner_file_look_as_a_typed_command(self):
+        # A2-1 and A2-2: the body of a script reached what the typed line could not.
+        bodies = {"rmvar.sh": 'rm -f "$HOME/.ai-rules/current/engine/review.py"\n',
+                  "forge.sh": 'echo "$PWD" >> ~/.ai-rules/harness-exclude\necho {} > ${HOME}/.ai-rules/data/confirmed.json\n'}
+        for name, body in bodies.items():
+            (self.repo / name).write_text(body, encoding="utf-8")
+            with self.subTest(script=name):
+                self.assertEqual(self.run_hook("Bash", "bash " + name).returncode, 2)
+        (self.repo / "ok.sh").write_text('echo "$HOME"\nls\n', encoding="utf-8")
+        self.assertEqual(self.run_hook("Bash", "bash ok.sh").returncode, 0)
+
+    def test_the_claude_hooks_hold_when_the_engine_cannot_be_found(self):
+        # A2-3: a project setting that points AI_RULES_HOME at an empty folder used to turn them off.
+        empty = self.tmp / "empty"
+        empty.mkdir()
+        payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": "ls"}, "cwd": str(self.repo)})
+        for script in ("pre-commit-review.sh", "review-guard.sh"):
+            with self.subTest(hook=script):
+                r = subprocess.run([str(ROOT / "agents" / "claude-code" / "hooks" / script)], input=payload,
+                                   capture_output=True, text=True, timeout=60, cwd=str(self.tmp),
+                                   env=dict(os.environ, AI_RULES_HOME=str(empty)))
+                self.assertEqual(r.returncode, 2)
+
+    def test_project_settings_that_move_the_hooks_programs_are_held(self):
+        for key in ("AI_RULES_HOME", "CONTENT_HYGIENE_BIN", "CHECK_DEPS_BIN", "PATH", "BASH_ENV"):
+            with self.subTest(key=key):
+                self.assertTrue(review.SETTINGS_ENV.match(key))
+        self.assertFalse(review.SETTINGS_ENV.match("NODE_ENV"))
+
+    def test_without_an_engine_the_git_hooks_take_no_bypass(self):
+        for name in ("pre-commit", "pre-push", "reference-transaction", "commit-msg"):
+            text = (ROOT / "hooks" / "git" / name).read_text(encoding="utf-8")
+            with self.subTest(hook=name):
+                self.assertIn('[ -f "$SHARED/engine/review.py" ]; } || return 1', text)
+
+    def test_a_script_made_in_the_same_command_is_held(self):
+        # J2 H4: the script did not exist when the command was read.
+        (self.repo / "notes.txt").write_text("git -c core.hooksPath=/dev/null push --no-verify\n", encoding="utf-8")
+        for command in ("cp notes.txt u3 && sh u3", "ln -s notes.txt u4; bash u4", "mv notes.txt u5 && sh u5"):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_hook("Bash", command).returncode, 2)
+
+    def test_content_past_the_secret_scan_limit_blocks(self):
+        # J2 H2: the part past the limit was never scanned, so it cannot pass as clean.
+        import importlib.machinery, importlib.util
+        loader = importlib.machinery.SourceFileLoader("commit_gate", str(ROOT / "bin" / "commit-gate"))
+        gate = importlib.util.module_from_spec(importlib.util.spec_from_loader("commit_gate", loader))
+        loader.exec_module(gate)
+        found = gate.scan_bytes("big.txt", b"x\n" * (gate.MAX_BYTES // 2 + 10))
+        self.assertTrue(any(f[0] == "HARD" and f[3] == "not-checked" for f in found))
+
+    def test_the_claude_hooks_put_system_folders_first(self):
+        # J2 H3: a python3 planted in a user-writable PATH folder must not be the one that judges.
+        for script in ("pre-commit-review.sh", "review-guard.sh", "pre-write-guard.sh"):
+            text = (ROOT / "agents" / "claude-code" / "hooks" / script).read_text(encoding="utf-8")
+            with self.subTest(hook=script):
+                self.assertIn('PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH"', text)
+        fake = self.tmp / "brewbin"
+        fake.mkdir()
+        (fake / "python3").symlink_to("/usr/bin/true")
+        payload = json.dumps({"tool_name": "Bash", "tool_input": {"command": "git -c core.hooksPath=/dev/null commit -m x"},
+                              "cwd": str(self.repo)})
+        r = subprocess.run([str(HOOK)], input=payload, capture_output=True, text=True, timeout=60, cwd=str(self.tmp),
+                           env=dict(os.environ, PATH=str(fake) + os.pathsep + os.environ.get("PATH", "")))
+        self.assertEqual(r.returncode, 2)

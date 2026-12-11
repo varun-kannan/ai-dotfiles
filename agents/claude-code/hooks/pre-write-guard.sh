@@ -9,19 +9,23 @@
 # Exit 2 prevents the tool call and feeds stderr back to the model, so it gets
 # one chance to fix the content instead of the defect landing on disk.
 #
-# It fails open only where there is nothing to check with: no scanner installed, no python3,
-# or hook input it cannot read. A scanner or guard that fails part way blocks (not-checked).
+# No scanner or no python3 holds the write. It fails open only on hook input it cannot read. A scanner or guard that fails part way blocks (not-checked).
 #
 # CLAUDE.md sections 8, 11, 12.
 
 # Only absolute PATH entries: an empty or relative one could pick up a program from the repo.
 _p=""; _ifs="$IFS"; IFS=:
 for _d in $PATH; do case "$_d" in /*) _p="${_p:+$_p:}$_d" ;; esac; done
-IFS="$_ifs"; PATH="${_p:-/usr/bin:/bin}"; export PATH
+IFS="$_ifs"; PATH="${_p:-/usr/bin:/bin}"
+# System folders come first: a user-writable folder such as /opt/homebrew/bin must not decide
+# which python3 judges the call.
+PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH"; export PATH
 
 HYGIENE="${CONTENT_HYGIENE_BIN:-${AI_RULES_HOME:-$HOME/.ai-rules}/bin/content-hygiene}"
-[ -x "$HYGIENE" ] || exit 0
-command -v python3 >/dev/null 2>&1 || exit 0
+if [ ! -x "$HYGIENE" ] || ! command -v python3 >/dev/null 2>&1; then
+  echo "The content scanner or python3 is missing, so this write was held. Run ./install.sh again from your ai-dotfiles checkout." >&2
+  exit 2
+fi
 
 # Hooks start in the project folder, which may hold look-alike programs and modules: leave it,
 # and run Python isolated (-I) so nothing is imported from there. The hook input stays on

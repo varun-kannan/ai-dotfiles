@@ -53,12 +53,12 @@ case "$input" in *" refs/heads/"*|*" refs/tags/"*|*" refs/replace/"*) ;; *) exit
 SHARED='@AI_RULES_DIR@'
 case "$SHARED" in /*) ;; *) SHARED="$HOME/.ai-rules" ;; esac
 # AI_GATE_BYPASS counts only from the owner's own terminal outside Claude Code (engine
-# review.gate_bypass_allowed); without a working engine only the session check applies.
+# review.gate_bypass_allowed); without a working engine no bypass is taken.
 bypass_ok() {
   [ "${AI_GATE_BYPASS:-0}" = "1" ] || return 1
   env | grep -q '^CLAUDE' && return 1
   _bp='@AI_RULES_PYTHON@'; [ -x "$_bp" ] || _bp=/usr/bin/python3
-  { [ -x "$_bp" ] && [ -f "$SHARED/engine/review.py" ]; } || return 0
+  { [ -x "$_bp" ] && [ -f "$SHARED/engine/review.py" ]; } || return 1
   "$_bp" -I -c 'import sys; sys.path.insert(0, sys.argv[1]); from engine import review; sys.exit(0 if review.gate_bypass_allowed() else 1)' "$SHARED" 2>/dev/null
 }
 AI_RULES_HOME="$SHARED"; export AI_RULES_HOME
