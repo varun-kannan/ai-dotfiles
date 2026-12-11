@@ -9,7 +9,7 @@ import shutil
 import subprocess
 from unittest import mock
 
-from helpers import ROOT, Sandbox, commit_all, git, git_init
+from helpers import ROOT, Sandbox, commit_all, git, git_init, installed_hook
 
 from engine import review
 
@@ -29,7 +29,7 @@ class Case(Sandbox):
         hooks = (repo or self.repo) / ".git" / "hooks"
         for name in ("pre-commit", "reference-transaction", "pre-push"):
             if name not in skip:
-                (hooks / name).write_bytes((ROOT / "hooks" / "git" / name).read_bytes())
+                (hooks / name).write_bytes(installed_hook(name, self.shared))
                 (hooks / name).chmod(0o755)
         return hooks
 
@@ -164,7 +164,7 @@ class Clock(Case):
         subprocess.run([str(ROOT / "agents" / "claude-code" / "setup.sh")], env=env, check=True, capture_output=True)
         settings = json.loads((self.home / ".claude" / "settings.json").read_text(encoding="utf-8"))
         entries = {g.get("matcher"): g["hooks"][0] for g in settings["hooks"]["PreToolUse"]}
-        self.assertEqual(entries["Bash"].get("onFailure"), "block")
+        self.assertEqual(entries["Bash|PowerShell|Monitor"].get("onFailure"), "block")
 
 
 class OwnerOnly(Case):

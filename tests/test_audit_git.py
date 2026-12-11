@@ -6,7 +6,7 @@ import json
 import os
 import subprocess
 
-from helpers import ROOT, confirm, git, git_env, make
+from helpers import ROOT, confirm, git, git_env, make, owner_run
 from engine import review
 from test_qc_r1_gate import AWS, PEM
 from test_qc_r3_gate import R3Base
@@ -213,7 +213,7 @@ class StandingDown(Base):
 
     def test_a_missing_gate_blocks_with_the_owner_route(self):
         hook = self.repo / ".git" / "hooks" / "reference-transaction"
-        hook.write_text(hook.read_text().replace("SHARED='@AI_RULES_DIR@'", "SHARED='%s'" % (self.tmp / "gone")))
+        hook.write_text(hook.read_text().replace("SHARED='%s'" % self.shared, "SHARED='%s'" % (self.tmp / "gone")))
         # An update with nothing new to read still goes (the shell fast paths need no gate).
         r = self.sh("git commit -q --no-verify --allow-empty -m e")
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -226,12 +226,30 @@ class StandingDown(Base):
 
     def test_pre_commit_without_its_gate_blocks_a_deletion_too(self):
         hook = self.repo / ".git" / "hooks" / "pre-commit"
-        hook.write_text(hook.read_text().replace("SHARED='@AI_RULES_DIR@'", "SHARED='%s'" % (self.tmp / "gone")))
+        hook.write_text(hook.read_text().replace("SHARED='%s'" % self.shared, "SHARED='%s'" % (self.tmp / "gone")))
         name = self.sh("git ls-files").stdout.split()[0]
         self.sh("git rm -q %s" % name)
         result = self.sh("git commit -qm gone")
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("is missing", result.stderr)
+
+    def test_the_bypass_counts_only_from_the_owners_terminal(self):
+        # Merge of F2 and F3: AI_GATE_BYPASS=1 asked for by a process with no terminal (an agent's
+        # subprocess, even with no CLAUDE* variable) is refused; the same command in the owner's
+        # terminal goes through.
+        make(self.repo, {"s.py": "k = '%s'\n" % AWS})
+        self.sh("git add s.py")
+        env = {k: v for k, v in git_env().items() if not k.startswith("CLAUDE")}
+        env["AI_GATE_BYPASS"] = "1"
+        refused = subprocess.run(["bash", "-c", "git commit -q --no-verify -m s"], cwd=str(self.repo), env=env,
+                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, start_new_session=True,
+                                 timeout=180)
+        self.assertNotEqual(refused.returncode, 0)
+        self.assertFalse(self.branch_has_secret())
+        owner = owner_run("git commit -q --no-verify -m s", self.repo, env)
+        self.assertEqual(owner.returncode, 0, owner.stdout)
+        self.assertIn("AI_GATE_BYPASS=1", owner.stdout)
+        self.assertTrue(self.branch_has_secret())
 
 
 class UpstreamTags(Base):

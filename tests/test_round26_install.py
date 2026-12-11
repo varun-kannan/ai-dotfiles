@@ -1,7 +1,7 @@
 """Round 26 installer regression tests for filename-specific hook ownership."""
 import os
 
-from helpers import ROOT
+from helpers import installed_hook
 from test_install import FOREIGN, Installed
 
 
@@ -40,7 +40,7 @@ class HookOwnership(Installed):
         result = self.install()
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(hook.read_bytes(), (ROOT / "hooks" / "git" / "post-merge").read_bytes())
+        self.assertEqual(hook.read_bytes(), installed_hook("post-merge", self.shared))
 
     def test_legacy_header_hook_is_replaced(self):
         self.assertEqual(self.install().returncode, 0)
@@ -50,4 +50,4 @@ class HookOwnership(Installed):
         result = self.install()
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(hook.read_bytes(), (ROOT / "hooks" / "git" / "post-checkout").read_bytes())
+        self.assertEqual(hook.read_bytes(), installed_hook("post-checkout", self.shared))

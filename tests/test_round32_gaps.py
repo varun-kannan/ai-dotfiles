@@ -5,7 +5,7 @@ import subprocess
 import sys
 import unittest
 
-from helpers import ROOT, Sandbox
+from helpers import ROOT, Sandbox, installed_hook
 from test_install import Installed
 
 
@@ -77,7 +77,7 @@ class LegacyHookOwnership(Installed):
         result = self.install()
 
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(hook.read_bytes(), (ROOT / "hooks" / "git" / "pre-commit").read_bytes())
+        self.assertEqual(hook.read_bytes(), installed_hook("pre-commit", self.shared))
         self.assertFalse((hooks / "pre-commit.local").exists())
         self.assertFalse(ran.exists())
 

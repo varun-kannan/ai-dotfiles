@@ -14,7 +14,7 @@ import time
 import unittest
 from unittest import mock
 
-from helpers import ME, ROOT, confirm, git, git_env, make
+from helpers import ME, ROOT, confirm, git, git_env, installed_hook, make, owner_run
 
 from engine import review
 from test_qc_r1_gate import AWS, CONFLICT, GHT, Base, owner_terminal_run
@@ -124,7 +124,7 @@ class RefBase(Base):
         for name in self.HOOK_NAMES:
             hook = repo / ".git" / "hooks" / name
             hook.parent.mkdir(exist_ok=True)
-            hook.write_bytes((GIT_HOOKS / name).read_bytes())
+            hook.write_bytes(installed_hook(name, self.shared))
             os.chmod(hook, 0o755)
 
     def record_high(self, fid="S7"):
@@ -138,6 +138,10 @@ class RefBase(Base):
     def sh(self, command, cwd=None, env=None, timeout=180):
         e = git_env()
         e.update(env or {})
+        if e.get("AI_GATE_BYPASS") == "1" or "AI_GATE_BYPASS=1" in command:
+            # The hooks honour the bypass only from the owner's terminal outside Claude Code, so a
+            # command that asks for it runs as the owner's would.
+            return owner_run(command, cwd or self.repo, e, timeout)
         return subprocess.run(["bash", "-c", command], cwd=str(cwd or self.repo), capture_output=True, text=True,
                               env=e, timeout=timeout)
 

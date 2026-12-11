@@ -2,6 +2,7 @@
 off-by-one or a dropped flag would not show up in the scenario tests."""
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -1801,7 +1802,10 @@ class RoundFiveInstaller(Installed):
         hook = repo / ".git" / "hooks" / "pre-commit"
         text = hook.read_text().replace("/usr/bin/python3 /usr/local/bin/python3 /opt/homebrew/bin/python3",
                                         "/nonexistent/python3")
-        hook.write_text(text.replace("PY='@AI_RULES_PYTHON@'", "PY=/nonexistent/python3"))
+        # install.sh wrote its own python3 into the hook's PY line (the F2 placeholder, filled).
+        text, n = re.subn(r"(?m)^PY='[^']*'$", "PY=/nonexistent/python3", text)
+        self.assertEqual(n, 1)
+        hook.write_text(text)
         for env in ({"AI_HYGIENE_STRICT": "1"}, {}):
             r = self.commit(repo, env=env)
             self.assertNotEqual(r.returncode, 0)

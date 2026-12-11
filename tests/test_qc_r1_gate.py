@@ -13,7 +13,7 @@ import sys
 import termios
 import time
 
-from helpers import ME, ROOT, commit_all, git, git_env, git_init, make
+from helpers import ME, ROOT, commit_all, git, git_env, git_init, installed_hook, make
 
 from engine import generate, review
 from test_review_gate import HOOK, GateCase, finding, stamp_for
@@ -274,9 +274,10 @@ class SkippedHookContent(Base):
         self.assertFalse(mark.exists())
 
     def test_an_error_of_its_own_holds_only_what_skips_the_git_hook(self):
-        for name in ("reference-transaction", "pre-push"):   # all gate hooks: no missing-hooks note
+        # All gate hooks as install.sh writes them, so no missing-hooks note.
+        for name in ("pre-commit", "reference-transaction", "pre-push"):
             hook = self.repo / ".git" / "hooks" / name
-            hook.write_bytes((ROOT / "hooks" / "git" / name).read_bytes())
+            hook.write_bytes(installed_hook(name, self.shared))
             os.chmod(hook, 0o755)
         original = review.gate_check
         review.gate_check = lambda *a, **k: 1 / 0

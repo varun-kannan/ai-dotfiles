@@ -2,7 +2,7 @@
 import json
 import shutil
 
-from helpers import ROOT, Sandbox, git, git_init, make
+from helpers import ROOT, Sandbox, git, git_init, installed_hook, make
 from test_hooks import HookCase, SESSION_HOOK
 
 from engine import doctor, generate, project, skills, tokens
@@ -203,5 +203,7 @@ class RepoHookSessionLine(HookCase):
         # Every engine hook, as install.sh puts them: one alone is a partly hooked repo, which
         # SessionStart now names (G1-12).
         for hook in ENGINE_PRE_COMMIT.parent.iterdir():
-            shutil.copy(hook, self.repo / ".git" / "hooks" / hook.name)
+            path = self.repo / ".git" / "hooks" / hook.name
+            path.write_bytes(installed_hook(hook.name, self.shared))
+            path.chmod(0o755)
         self.assertNotIn("Git hook warning", self.session_text("quiet"))

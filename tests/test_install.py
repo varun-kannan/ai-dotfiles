@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 
-from helpers import ME, ROOT, Sandbox, commit_all, git, git_env, git_init, make
+from helpers import ME, ROOT, Sandbox, commit_all, git, git_env, git_init, installed_hook, make
 
 OLD_HOOK = "#!/usr/bin/env bash\n# strip-ai-attribution - git commit-msg hook\nexit 0\n"
 FOREIGN = "#!/bin/sh\n# someone else's hook\nexit 0\n"
@@ -322,7 +322,7 @@ class Install(Installed):
         self.assertIn("ai-dotfiles-hook", (hooks / "commit-msg").read_text())
         # an earlier buggy upgrade may have left our own hook as .local: it is cleaned up
         # an earlier upgrade may have left an exact copy of our hook as .local: it would run twice, so it goes
-        (hooks / "pre-commit.local").write_bytes((ROOT / "hooks" / "git" / "pre-commit").read_bytes())
+        (hooks / "pre-commit.local").write_bytes(installed_hook("pre-commit", self.shared))
         self.install()
         self.assertFalse((hooks / "pre-commit.local").exists())
 
