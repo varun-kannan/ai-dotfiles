@@ -1,0 +1,43 @@
+#!/bin/bash
+# gate-excluded - the commit gate's exclusion answer for the repository git works in: 0 when it is
+# listed in ~/.ai-rules/harness-exclude (and the owner confirmed the line), 4 when a .harness-skip
+# of the owner's keeps the hygiene scan off, 1 otherwise or when that cannot be told. The answer
+# is bin/harness excluded --gate's.
+#
+# The git hooks ask this first, so a repository kept out costs them no Python start and gets no
+# file of the gate's. With no harness-exclude entries and no .harness-skip the answer is 1 at once.
+# Otherwise an answer is kept for ten minutes in ~/.ai-rules/cache/excluded, under everything it
+# depends on: the git folder's device and inode (a repository made again at the same path is a
+# new one), the folder asked about, whether a .harness-skip is there and is tracked, and checksums of
+# harness-exclude, trusted, the install's source checkout and the owner's confirmations. Only
+# this program writes it, and only with an answer bin/harness gave; no caller can hand it one.
+#   --cached     answer only from a kept answer; exit 2 when there is none
+PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH
+SHARED="$(cd "$(dirname "$0")/.." 2>/dev/null && pwd -P)" || exit 1
+ex="$SHARED/harness-exclude"
+gitdir="$(git rev-parse --absolute-git-dir 2>/dev/null)" || exit 1
+top="$(git rev-parse --show-toplevel 2>/dev/null)"
+skip=0; [ -n "$top" ] && [ -e "$top/.harness-skip" ] && skip=1
+[ "$skip" = 1 ] || { [ -f "$ex" ] && grep -qvE '^[[:space:]]*(#|$)' "$ex" 2>/dev/null; } || exit 1
+id="$(stat -c '%d:%i' "$gitdir" 2>/dev/null || stat -f '%d:%i' "$gitdir" 2>/dev/null)" || exit 1
+sums="$(for f in "$ex" "$SHARED/trusted" "$SHARED/source" "$SHARED/data/confirmed.json" "$SHARED/data/owner-confirmed.json"; do
+  { cksum < "$f"; } 2>/dev/null || echo none; done | awk '{ printf "%s-%s.", $1, $2 }')"
+# Whether a .harness-skip counts depends on whether it is tracked, so its index entry is an input.
+[ "$skip" = 1 ] && skip="1:$(git ls-files -s -- "$top/.harness-skip" 2>/dev/null | cksum | awk '{ print $1 }')"
+inputs="$gitdir $id $skip $sums $PWD"
+cache="$SHARED/cache/excluded/$(printf '%s' "$inputs" | cksum | awk '{ print $1 "-" $2 }')"
+if [ -f "$cache" ] && [ ! -L "$cache" ] && [ -n "$(find "$cache" -mmin -10 2>/dev/null)" ]; then
+  read -r v kept < "$cache" 2>/dev/null
+  if [ "$kept" = "$inputs" ]; then
+    case "$v" in 0|1|4) exit "$v" ;; esac
+  fi
+fi
+[ "${1:-}" = --cached ] && exit 2
+H="$SHARED/bin/harness"
+[ -x "$H" ] || exit 1
+"$H" excluded --gate --cwd "$PWD" >/dev/null 2>&1
+case $? in 0) v=0 ;; 4) v=4 ;; *) v=1 ;; esac
+if mkdir -p "${cache%/*}" 2>/dev/null && t="$(mktemp "${cache%/*}/.k.XXXXXX" 2>/dev/null)"; then
+  printf '%s %s\n' "$v" "$inputs" > "$t" && mv -f "$t" "$cache" 2>/dev/null || rm -f "$t"
+fi
+exit "$v"

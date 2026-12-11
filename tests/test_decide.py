@@ -124,6 +124,15 @@ class Learn(Sandbox):
         self.assertEqual(sum(b["n"] for b in table.values()), 120)
         self.assertEqual(sum(b["hits"] for b in table.values()), 60)
 
+    def test_context_mapper_weights_survive_a_refit(self):
+        kinds = {"decision": 1.3, "errors": 0.6}
+        self.write_json(self.shared / "data" / "weights.json", {"context_mapper": kinds, "gone_question": {"bias": 1}})
+        self.feed(120, lambda s: s["short_prompt"] == 0)
+        decide.learn()
+        saved = json.loads((self.shared / "data" / "weights.json").read_text())
+        self.assertEqual(saved["context_mapper"], kinds)
+        self.assertNotIn("gone_question", saved)
+
     def test_too_few_outcomes_means_no_refit(self):
         self.feed(decide.MIN_LABELS_TO_FIT - 1, lambda s: s["short_prompt"] == 0)
         self.assertFalse(any("refit" in c for c in decide.learn()))

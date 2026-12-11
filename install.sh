@@ -7,7 +7,7 @@
 #   ./install.sh --help
 #
 # Everything runs inside main(), so bash has read the whole script before the first
-# command runs: a git pull during a background self-update cannot change it mid-run.
+# command runs: a git pull while it runs cannot change it mid-run.
 # Exit: 0 installed; 1 something was not installed (named at the end); 2 usage error.
 
 set -euo pipefail
@@ -16,19 +16,28 @@ if [ -z "${HOME:-}" ]; then
   echo "HOME is not set" >&2
   exit 1
 fi
+# Do not run a program supplied by the checkout, an activated virtualenv or direnv.
+# These fixed folders cover the system and package-manager locations the installer supports.
+# OWNER_PATH is kept only to record where git and claude are (record_source).
+OWNER_PATH="${PATH:-}"
+PATH=/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/opt/homebrew/bin
+export PATH
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SHARED="${AI_RULES_HOME:-$HOME/.ai-rules}"
 LOCK="$SHARED/.install.lock"
 STAGE=""
+HOOKS_SRC="$SHARED/current/hooks/git"   # the git hooks as install_release rendered them
 GOT_LOCK=0
 LOCK_ID=""
 FAILED_AGENTS=""
 FAILED_STEPS=""
-OURS='^# (ai-dotfiles-hook:|strip-ai-attribution - git commit-msg hook|pre-commit - universal output-hygiene gate|Keeps the project harness current)'
+# New hooks have a typed marker; the remaining alternatives identify hooks from older installs.
+TYPED_HOOK='^# ai-dotfiles hook: (applypatch-msg|commit-msg|post-checkout|post-merge|pre-applypatch|pre-commit|pre-push|reference-transaction)$'
+LEGACY_HOOK='^# (ai-dotfiles-hook:|strip-ai-attribution - git commit-msg hook|pre-commit - universal output-hygiene gate|Keeps the project harness current)'
 LINKED="bin engine rules config skills shell agents RULES.md"
 # Only these are copied from bin/, so a stray file there (a patch reject, an editor backup) never
 # ships as a command.
-TOOLS="check-deps content-hygiene context-manager.py harness"
+TOOLS="check-deps commit-gate content-hygiene context-manager.py gate-excluded harness"
 
 cleanup() {
   [ -n "$STAGE" ] && rm -rf "$STAGE"
@@ -172,6 +181,26 @@ install_release() {
   cp -R "$SRC/engine" "$SRC/rules" "$SRC/config" "$SRC/skills" "$SRC/shell" "$STAGE/" || return 1
   cp -R "$SRC/agents/definitions" "$STAGE/agents/" || return 1
   cp "$SRC/rules/RULES.md" "$STAGE/RULES.md" || return 1
+  # The git hooks get this install's folder and python3 written in where they say @AI_RULES_DIR@
+  # and @AI_RULES_PYTHON@, so an environment variable or PATH cannot point them at another gate,
+  # or at none. Every copy into a hooks folder, and every comparison with one, uses these files.
+  mkdir -p "$STAGE/hooks/git" || return 1
+  "$PYTHON" -I -c '
+import os, sys
+src, dst, home, python = sys.argv[1], sys.argv[2], os.path.abspath(sys.argv[3]), sys.argv[4]
+if not os.path.isabs(python):
+    sys.exit("python3 %r is not an absolute path" % python)
+# The hooks hold both in single quotes, where only a quote needs escaping.
+home, python = (v.replace("\x27", "\x27\\\x27\x27") for v in (home, python))
+for name in sorted(os.listdir(src)):
+    path = os.path.join(src, name)
+    if os.path.isfile(path):
+        with open(path, "rb") as fh:
+            data = fh.read().replace(b"@AI_RULES_DIR@", home.encode()).replace(b"@AI_RULES_PYTHON@", python.encode())
+        with open(os.path.join(dst, name), "wb") as fh:
+            fh.write(data)
+        os.chmod(os.path.join(dst, name), 0o755)
+' "$SRC/hooks/git" "$STAGE/hooks/git" "$SHARED" "$PYTHON" || return 1
   find "$STAGE" \( -name __pycache__ -o -name .DS_Store \) -prune -exec rm -rf {} + || return 1
   # Every file of the source must be in the copy, byte for byte, before it can become current.
   "$PYTHON" -I -c '
@@ -275,17 +304,37 @@ for folder, dirs, files in os.walk(old, topdown=False):
 }
 
 record_source() {
+  # The checkout whose files become the installed hooks: the guards treat it as the owner's.
   printf '%s\n' "$SRC" 2>/dev/null > "$SHARED/source" || return 1
+  mkdir -p "$SHARED/data" || return 1
+  # Where git and claude are for you, run in your own terminal: the hooks look programs up only in
+  # the system folders and here, never in a PATH a project can steer. git goes in programs.json
+  # (engine/gitsafe.py program), claude's folder in claude-path (engine/review.py _claude); with no
+  # claude found the old record goes, so the review falls back to its fixed folders.
+  OWNER_PATH="$OWNER_PATH" "$PYTHON" -I -c '
+import json, os, shutil, sys
+owner = os.pathsep.join(d for d in os.environ["OWNER_PATH"].split(os.pathsep) if os.path.isabs(d))
+git, claude = (shutil.which(n, path=owner) for n in ("git", "claude"))
+def put(path, text):
+    with open(path + ".new", "w") as fh:
+        fh.write(text)
+    os.replace(path + ".new", path)
+put(sys.argv[1] + "/programs.json", json.dumps({"git": git} if git and os.path.isabs(git) else {}))
+if claude and os.path.isabs(claude):
+    put(sys.argv[1] + "/claude-path", os.path.dirname(claude) + "\n")
+elif os.path.lexists(sys.argv[1] + "/claude-path"):
+    os.remove(sys.argv[1] + "/claude-path")
+' "$SHARED/data" || return 1
   if ! command -v git >/dev/null 2>&1; then
     echo "uncommitted" > "$SHARED/installed-commit" || return 1
-    echo "  note  git was not found: automatic updates stay off"
+    echo "  note  git was not found: no notice of new commits at session start"
   elif [ -z "$(git --no-optional-locks -C "$SRC" status --porcelain 2>/dev/null || echo dirty)" ] \
      && git -C "$SRC" rev-parse HEAD > "$SHARED/installed-commit.new" 2>/dev/null; then
     mv "$SHARED/installed-commit.new" "$SHARED/installed-commit" || return 1
   else
     rm -f "$SHARED/installed-commit.new"
     echo "uncommitted" > "$SHARED/installed-commit" || return 1
-    echo "  note  installed from uncommitted changes: automatic updates stay off until a clean ./install.sh"
+    echo "  note  installed from uncommitted changes: no notice of new commits until a clean ./install.sh"
   fi
   git -C "$SRC" symbolic-ref --short HEAD > "$SHARED/installed-branch" 2>/dev/null || echo "detached" > "$SHARED/installed-branch"
   if [ -x "$HOME/.fieldbook/bin/fieldbook" ]; then
@@ -303,7 +352,36 @@ seed_user_files() {
 EOT
     echo "  new   harness-exclude"
   fi
-  grep -qxF "$SRC" "$SHARED/harness-exclude" 2>/dev/null || printf '%s\n' "$SRC" 2>/dev/null >> "$SHARED/harness-exclude" || return 1
+  # The engine keeps out of this checkout, but the commit gate must still guard it: agents commit
+  # here most. engine-skip is the engine-only list; a line an older installer put in
+  # harness-exclude (which turns the gate off too) moves there.
+  grep -qxF "$SRC" "$SHARED/engine-skip" 2>/dev/null || printf '%s\n' "$SRC" 2>/dev/null >> "$SHARED/engine-skip" || return 1
+  if grep -qxF "$SRC" "$SHARED/harness-exclude" 2>/dev/null; then
+    grep -vxF "$SRC" "$SHARED/harness-exclude" > "$SHARED/harness-exclude.new" || true
+    mv "$SHARED/harness-exclude.new" "$SHARED/harness-exclude" || return 1
+    echo "  moved $SRC from harness-exclude to engine-skip: the commit gate now guards it"
+  fi
+  # The gate honours only confirmed harness-exclude lines. Lines from before confirmations existed
+  # are confirmed once, here, when the owner runs this in a terminal; otherwise `harness confirm`.
+  if [ ! -e "$SHARED/data/confirmed.json" ] && grep -qv '^[[:space:]]*\(#\|$\)' "$SHARED/harness-exclude" 2>/dev/null; then
+    if [ -t 0 ] && [ -z "${CLAUDECODE:-}${CLAUDE_CODE_SESSION_ID:-}${CLAUDE_CODE_ENTRYPOINT:-}" ]; then
+      "$PYTHON" -I - "$SHARED" <<'PY' || return 1
+import sys
+sys.path.insert(0, sys.argv[1] + "/current")
+from engine import project
+done = project.load_confirmed(sys.argv[1])
+done["exclude"] = sorted(set(done["exclude"]) | {project.line_hash(l) for l in project.pending_excludes(sys.argv[1])})
+project.save_confirmed(sys.argv[1], done)
+PY
+      echo "  ok    existing harness-exclude lines confirmed for the commit gate"
+    else
+      echo "  note  run \`harness confirm\` in your terminal: the commit gate waits for you on harness-exclude"
+    fi
+  fi
+  if [ ! -e "$SHARED/trusted-owners" ]; then
+    printf '%s\n' '# Host and account names whose fresh clones are trusted, one host/owner per line.' > "$SHARED/trusted-owners" || return 1
+    echo "  new   trusted-owners"
+  fi
 }
 
 zsh_trigger() {
@@ -331,6 +409,10 @@ write_rules() {  # $1 destination, $2 title
   if [ "$dest" -ef "$SRC/rules/RULES.md" ]; then
     echo "  keep  $(basename "$dest") is a link to this repo's rules/RULES.md"
     return 0
+  fi
+  if [ "${RULES_BLOCK:-}" = 1 ]; then
+    rules_block "$dest" "$2"
+    return
   fi
   mkdir -p "$(dirname "$dest")" "$SHARED/generated" 2>/dev/null || return 1
   new="$(mktemp)" || return 1
@@ -362,16 +444,54 @@ write_rules() {  # $1 destination, $2 title
   rm -f "$new"
 }
 
+# For a rules file the user also writes in (Codex's and Gemini's): the rules go between markers
+# and the rest of the file is left as it is, with no backup copies at each install.
+rules_block() {  # $1 destination, $2 title
+  local key
+  mkdir -p "$(dirname "$1")" "$SHARED/generated" 2>/dev/null || return 1
+  key="$SHARED/generated/$(printf '%s' "$1" | shasum | cut -c1-16)"
+  "$PYTHON" -I - "$1" "$2" "$SRC/rules/RULES.md" "$key" <<'PY'
+import hashlib, os, sys
+dest, title, src, key = sys.argv[1:5]
+BEGIN, END = "<!-- BEGIN ai-dotfiles:rules -->", "<!-- END ai-dotfiles:rules -->"
+with open(src, encoding="utf-8") as fh:
+    body = fh.read().split("\n", 1)[1]
+block = "%s\n# %s\n%s\n%s\n" % (BEGIN, title, body.rstrip("\n"), END)
+try:
+    with open(dest, encoding="utf-8") as fh:
+        text = fh.read()
+except FileNotFoundError:
+    text = ""
+try:
+    with open(key, encoding="utf-8") as fh:
+        last = fh.read().strip()
+except OSError:
+    last = ""
+if BEGIN in text and END in text.split(BEGIN, 1)[1]:
+    head, rest = text.split(BEGIN, 1)
+    new = head + block + rest.split(END, 1)[1].lstrip("\n")
+elif not text.strip() or hashlib.sha1(text.encode("utf-8")).hexdigest() == last:
+    new = block                       # empty, or all of it is what an earlier install wrote
+else:
+    new = text.rstrip("\n") + "\n\n" + block
+    print("  note  %s: your text stays; the rules now go in a marked block at its end "
+          "(delete any older copy of them above it)" % os.path.basename(dest))
+if new != text:
+    with open(dest, "w", encoding="utf-8") as fh:
+        fh.write(new)
+PY
+}
+
 # One agent. Every step is checked, so a failure here is reported and the install goes on
 # with the next agent instead of stopping half way.
 install_agent() {  # $1 agent folder
   local AGENT_DIR="$1" name skill s list
   name="$(basename "$AGENT_DIR")"
-  DETECT="" RULES_FILE="" RULES_TITLE="" SKILLS_DIR=""
+  DETECT="" RULES_FILE="" RULES_TITLE="" RULES_BLOCK="" SKILLS_DIR=""
   # shellcheck disable=SC1090
   . "$AGENT_DIR/agent.env" || return 1
   echo
-  # Empty DETECT installs unconditionally, so the rules are in place before the tool is.
+  # Empty DETECT runs always: the chat apps and Devin write no file and only print a step.
   if [ -n "$DETECT" ] && [ ! -e "$DETECT" ]; then
     echo "$name: not installed ($DETECT missing), skipped"
     return 0
@@ -437,7 +557,12 @@ install_agents() {
 # symlinked hook is never written through: it may point outside the repo.
 # Returns 0 installed, 3 left alone, 1 failed.
 is_ours() {  # $1 file: one of our hooks, by the header lines only we write
-  head -n 6 "$1" 2>/dev/null | grep -qE "$OURS"
+  local header name
+  header="$(head -n 6 "$1" 2>/dev/null)"
+  name="$(basename "$1")"
+  printf '%s\n' "$header" | grep -qxF "# ai-dotfiles hook: $name" && return 0
+  printf '%s\n' "$header" | grep -qE "$TYPED_HOOK" && return 1
+  printf '%s\n' "$header" | grep -qE "$LEGACY_HOOK"
 }
 
 put_hook() {  # $1 source hook, $2 destination dir
@@ -499,8 +624,8 @@ put_hooks() {  # $1 destination dir
       return 1
     fi
     if [ "$rc" = 3 ]; then LEFT_HOOKS="$LEFT_HOOKS $name"; else DONE_HOOKS="$DONE_HOOKS $name"; fi
-  done < <(for h in "$SRC"/hooks/git/*; do [ -n "$(am_partner "$(basename "$h")")" ] || printf '%s\n' "$h"; done
-           for h in "$SRC"/hooks/git/*; do [ -z "$(am_partner "$(basename "$h")")" ] || printf '%s\n' "$h"; done)
+  done < <(for h in "$HOOKS_SRC"/*; do [ -n "$(am_partner "$(basename "$h")")" ] || printf '%s\n' "$h"; done
+           for h in "$HOOKS_SRC"/*; do [ -z "$(am_partner "$(basename "$h")")" ] || printf '%s\n' "$h"; done)
 }
 
 git_hooks() {
@@ -516,7 +641,7 @@ git_hooks() {
   fi
   if [ -n "$current" ] && [ "$norm" != "$want" ]; then
     echo "git hooks: init.templateDir is already $current; left as is."
-    echo "  note  copy $SRC/hooks/git/* into its hooks/ folder if you want them in new repos"
+    echo "  note  copy $HOOKS_SRC/* into its hooks/ folder if you want them in new repos"
     [ -z "$hooked" ] || echo "  note  a global core.hooksPath or GIT_TEMPLATE_DIR is set, so git will not use template hooks"
     return 0
   fi
@@ -535,9 +660,20 @@ git_hooks() {
     return 1
   fi
   mkdir -p "$want/hooks" 2>/dev/null || { echo "  fail  could not create $want/hooks" >&2; return 1; }
+  # Template hooks that change mean an upgrade, and repos hooked by the earlier release keep
+  # their old copies: only new inits and clones get the template.
+  local h upgraded=""
+  for h in "$HOOKS_SRC"/*; do
+    if [ -f "$want/hooks/$(basename "$h")" ] && is_ours "$want/hooks/$(basename "$h")" \
+      && ! cmp -s "$h" "$want/hooks/$(basename "$h")"; then upgraded=1; fi
+  done
   if ! put_hooks "$want/hooks"; then
     echo "  fail  could not write $FAILED_HOOK in $want/hooks" >&2
     return 1
+  fi
+  if [ -n "$upgraded" ] && [ "${WANT_REPOS:-0}" != 1 ]; then
+    echo "  note  the git hooks changed; repos hooked before keep the old ones until you run"
+    echo "        $SRC/install.sh --existing-repos DIR (harness doctor in a repo says when it needs this)"
   fi
   if [ -z "$current" ]; then
     if ! command -v git >/dev/null 2>&1; then
@@ -565,30 +701,65 @@ hook_repo() {  # $1 .git folder
 }
 
 existing_repos() {  # $1 root
-  local root="$1" g repo rc
+  local root="$1" g repo gitdir rc engine found=0
   echo
   if [ ! -d "$root" ]; then
     echo "existing repos: $root is not a folder" >&2
     return 1
   fi
   echo "existing repos under $root"
+  engine="$SHARED/current/engine/project.py"
+  [ -f "$engine" ] || engine="$SRC/engine/project.py"
   # -maxdepth 5 finds a .git up to five levels down, which is a repo up to four levels below DIR.
   local failed=0
   while IFS= read -r -d '' g; do
     repo="${g%/.git}"
+    found=1
+    # A worktree's .git is a file: its hooks live in the main checkout's .git, used only when it
+    # provably belongs to this worktree (a hostile .git file can name any repository) and that
+    # checkout is not excluded either.
+    rc=0
+    gitdir="$("$PYTHON" -I - "$engine" "$SHARED/harness-exclude" "$repo" <<'PY'
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(sys.argv[1]).parent.parent))
+from engine import project
+excludes = project.load_excludes(sys.argv[2])
+if project.is_excluded(sys.argv[3], excludes):
+    raise SystemExit(2)
+layout = project.git_layout(sys.argv[3])
+if layout is None or layout[1].name != ".git":
+    raise SystemExit(3)
+if project.is_excluded(layout[1].parent, excludes):
+    raise SystemExit(2)
+print(layout[1])
+PY
+)" || rc=$?
+    if [ "$rc" = 2 ]; then
+      echo "  skip  $repo (excluded)"
+      continue
+    elif [ "$rc" != 0 ] || [ -z "$gitdir" ]; then
+      echo "  skip  $repo (its .git does not lead to a checkout's own .git folder)"
+      continue
+    fi
     if [ -n "$(git -C "$repo" config --get core.hooksPath 2>/dev/null)" ]; then
       echo "  skip  $repo (uses core.hooksPath; its hook manager owns the hooks)"
       continue
     fi
     rc=0
-    hook_repo "$g" || rc=$?
+    hook_repo "$gitdir" || rc=$?
     case "$rc" in
       0) echo "  hooked $repo" ;;
       3) echo "  partly hooked $repo (see the skipped hooks above)" >&2; failed=1 ;;
       2) echo "  skip  $repo (its hooks folder is a symlink)" ;;
       *) echo "  fail  $repo" >&2; failed=1 ;;
     esac
-  done < <(find "$root/" -maxdepth 5 -type d -name .git -print0 2>/dev/null)
+  done < <(find "$root/" -maxdepth 5 \( -type d -o -type f \) -name .git -print0 2>/dev/null)
+  if [ "$found" = 0 ]; then
+    echo "existing repos: none found under $root" >&2
+    return 1
+  fi
   [ "$failed" = 0 ]
 }
 
@@ -605,7 +776,7 @@ main() {
         if [ $# -lt 2 ] || [ -z "$2" ]; then
           echo "--existing-repos needs a folder" >&2; usage >&2; exit 2
         fi
-        want_repos=1; repos="$2"; shift 2 ;;
+        want_repos=1; WANT_REPOS=1; repos="$2"; shift 2 ;;
       *) echo "unknown argument: $1" >&2; usage >&2; exit 2 ;;
     esac
   done

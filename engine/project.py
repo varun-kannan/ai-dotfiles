@@ -13,9 +13,12 @@ from __future__ import annotations
 
 import fcntl
 import fnmatch
+import hashlib
 import json
 import os
 import re
+import time
+import unicodedata
 from pathlib import Path
 
 from . import safefs
@@ -50,9 +53,18 @@ MANIFESTS = {
 }
 GLOB_MANIFESTS = {".csproj": "dotnet", ".fsproj": "dotnet", ".sln": "dotnet"}
 STAMP_FILES = list(MANIFESTS) + ["AGENTS.md", "Makefile", "Rakefile", "mypy.ini", "package-lock.json", "pnpm-lock.yaml",
-                                 "yarn.lock", "bun.lock", "bun.lockb", "uv.lock", "poetry.lock", "mvnw", "gradlew"]
+                                 "yarn.lock", "bun.lock", "bun.lockb", "uv.lock", "poetry.lock", "mvnw", "gradlew",
+                                 "tox.ini", "alembic.ini", "manage.py"]
 EXISTENCE_ONLY = [".github/workflows", "migrations", "prisma", "alembic", "CLAUDE.md",
-                  ".claude/CLAUDE.md", ".fieldbook/config.yml", ".fieldbook/bank/04-decisions.md"]
+                  ".claude/CLAUDE.md", ".fieldbook/config.yml", ".fieldbook/bank/04-decisions.md",
+                  ".harness/memory/config.yml", ".harness/memory/bank/04-decisions.md"]
+# What .harness/context.md and the area rules are built from, in either store location, so an
+# edit to the bank or the profile regenerates them. The bank folders are listed too: a new
+# pitfall file (any name with error, pitfall or gotcha) changes the folder, not a listed file.
+CONTEXT_SOURCES = [".harness/profile.md", ".harness/decisions.md", ".harness/memory/bank", ".fieldbook/bank"] + [
+    "%s/bank/%s" % (store, name) for store in (".harness/memory", ".fieldbook")
+    for name in ("03-conventions.md", "04-decisions.md", "06-gotchas.md", "07-project-brief.md",
+                 "08-system-patterns.md", "10-security.md", "12-progress.md", "13-errors.md", "memory-index.md")]
 DB_DIRS = ("migrations", "prisma", "alembic")
 HOME_CONTAINERS = {"desktop", "documents", "downloads", "movies", "music", "pictures", "public", "applications",
                    "developer", "projects", "code", "src", "dev", "repos", "sites", "work", "github", "git",
@@ -252,6 +264,70 @@ def load_excludes(path):
     return out
 
 
+def engine_excludes(shared):
+    """Patterns the engine keeps out of: harness-exclude (engine and commit gate) and engine-skip (the
+    engine only; the installer lists its own checkout there, so the gate still guards it)."""
+    return load_excludes(Path(shared) / "harness-exclude") + load_excludes(Path(shared) / "engine-skip")
+
+
+# What the owner confirmed in a terminal (`harness confirm`, `harness exclude`). The commit gate
+# honours a harness-exclude line or a repository's .harness/config.json only once it is here, so a
+# change an agent slips in waits for the owner. A line is hashed stripped; a config file whole.
+CONFIRMED = "data/confirmed.json"
+
+
+def line_hash(line):
+    return hashlib.sha256(line.strip().encode("utf-8")).hexdigest()
+
+
+def file_hash(path):
+    """sha256 of a regular file's bytes, or None when it is missing, a link or not a file."""
+    try:
+        if os.path.islink(path) or not os.path.isfile(path):
+            return None
+        with open(path, "rb") as fh:
+            return hashlib.sha256(fh.read()).hexdigest()
+    except OSError:
+        return None
+
+
+def load_confirmed(shared):
+    try:
+        data = json.loads((Path(shared) / CONFIRMED).read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        data = {}
+    data = data if isinstance(data, dict) else {}
+    exclude = data.get("exclude") if isinstance(data.get("exclude"), list) else []
+    config = data.get("config") if isinstance(data.get("config"), dict) else {}
+    since = data.get("since")
+    # since is the gate's upgrade baseline (engine/review.py gate_confirmations): kept as it is,
+    # and set the first time this file is written.
+    return {"exclude": [h for h in exclude if isinstance(h, str)],
+            "config": {k: v for k, v in config.items() if isinstance(k, str) and isinstance(v, str)},
+            "since": since if isinstance(since, (int, float)) and not isinstance(since, bool) else time.time()}
+
+
+def save_confirmed(shared, data):
+    path = Path(shared) / CONFIRMED
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, str(path))
+
+
+def pending_excludes(shared):
+    """harness-exclude lines the owner has not confirmed."""
+    try:
+        lines = (Path(shared) / "harness-exclude").read_text(encoding="utf-8").split("\n")
+    except OSError:
+        return []
+    done = set(load_confirmed(shared)["exclude"])
+    return [l.strip() for l in lines if l.strip() and not l.strip().startswith("#") and line_hash(l) not in done]
+
+
 def _canonical_glob(pattern):
     """A glob with the part before its first wildcard folder spelled as on disk, so a pattern
     written through a symlinked home, or in another letter case, still matches."""
@@ -263,11 +339,18 @@ def _canonical_glob(pattern):
     return str(base.joinpath(*parts[fixed:]))
 
 
+def _nfc(text):
+    """One Unicode spelling: a folder name can be stored decomposed (e accent as two code points)
+    while the exclude line was typed composed, and the disk treats both as one name."""
+    return unicodedata.normalize("NFC", text)
+
+
 def _glob_match(path, pattern):
-    """fnmatch, ignoring letter case where the disk does."""
-    if fnmatch.fnmatchcase(path, pattern):
+    """fnmatch, ignoring letter case where the disk does, and Unicode normalization always."""
+    folded, pattern = _nfc(path), _nfc(pattern)
+    if fnmatch.fnmatchcase(folded, pattern):
         return True
-    return getattr(fcntl, "F_GETPATH", None) is not None and fnmatch.fnmatchcase(path.lower(), pattern.lower()) \
+    return getattr(fcntl, "F_GETPATH", None) is not None and fnmatch.fnmatchcase(folded.lower(), pattern.lower()) \
         and _same_ignoring_case(path)
 
 
@@ -281,12 +364,38 @@ def _same_ignoring_case(path):
 
 
 def is_excluded(root, patterns, skip_file=True):
-    s = str(canonical(root))
-    for pat in patterns:
-        pat = pat.rstrip("/")
-        if s == pat or s.startswith(pat + "/") or _glob_match(s, pat):
-            return True
+    """True when root, a folder above it, or the repository its checkout belongs to (a worktree's
+    main repository, a submodule's superproject) is listed. Excluded wins over everything, so the
+    owners are read leniently: a .git file naming an excluded repository only keeps the engine out."""
+    paths = [str(canonical(root))] + [str(canonical(p)) for p in _git_owners(Path(root))]
+    for path in paths:
+        s = _nfc(path)
+        folders = [path] + [str(p) for p in Path(path).parents]
+        for pat in patterns:
+            pat = _nfc(pat.rstrip("/"))
+            if s == pat or s.startswith(pat + "/") or any(_glob_match(f, pat) for f in folders):
+                return True
     return skip_file and os.path.lexists(os.path.join(root, ".harness-skip"))
+
+
+def _git_owners(root):
+    """The git folders that .git files at or above root name, and the common dir each names in
+    turn. A worktree's is <repo>/.git/worktrees/<name>, a submodule's <superproject>/.git/modules/<name>."""
+    out = []
+    for folder in [root] + list(root.parents):
+        dot = folder / ".git"
+        raw = safefs.read_small(dot, 4096) if os.path.isfile(dot) else None
+        if not raw or not raw.startswith(b"gitdir:"):
+            continue
+        named = raw[len(b"gitdir:"):].decode("utf-8", "replace").strip()
+        if not named:
+            continue
+        gitdir = os.path.realpath(os.path.join(str(folder), named))
+        out.append(gitdir)
+        common = safefs.read_small(os.path.join(gitdir, "commondir"), 4096)
+        if common and common.strip():
+            out.append(os.path.realpath(os.path.join(gitdir, common.decode("utf-8", "replace").strip())))
+    return out
 
 
 def code_root(root):
@@ -338,12 +447,32 @@ def detect_tags(root):
     pkg = _read_json(root, "package.json")
     deps = dict(_dict(pkg.get("dependencies")))
     deps.update(_dict(pkg.get("devDependencies")))
+    for dependency, framework in (("next", "Next.js"), ("vite", "Vite"), ("express", "Express")):
+        if dependency in deps:
+            tags.add(framework)
     if "react" in deps:
         tags.add("react")
     if "typescript" in deps:
         tags.add("typescript")
     if "nodejs" in tags and "typescript" not in tags:
         tags.add("javascript")
+    python = _code_lines("\n".join(_read(root, name) for name in
+                                    ("pyproject.toml", "requirements.txt", "setup.py", "setup.cfg", "Pipfile")))
+    for dependency, framework in (("fastapi", "FastAPI"), ("flask", "Flask"), ("django", "Django")):
+        # A requirement: a quoted spec or a line starting with the name, then a version, extras or the end.
+        # A description that merely mentions the name does not count.
+        if re.search(r"(?im)(?:^[ \t]*|[\"'])%s[ \t]*(?:\[[^\]\n]*\][ \t]*)?(?:[<>=!~;@#,\"']|$)" % dependency, python):
+            tags.add(framework)
+    jvm = _read(root, "pom.xml") + "\n" + _read(root, "build.gradle") + "\n" + _read(root, "build.gradle.kts")
+    if re.search(r"(?i)(?:spring-boot|org\.springframework)", jvm):
+        tags.add("Spring")
+    go = _read(root, "go.mod")
+    for dependency, framework in (("github.com/gin-gonic/gin", "Gin"), ("github.com/go-chi/chi", "chi"),
+                                  ("github.com/gofiber/fiber", "fiber")):
+        if dependency in go:
+            tags.add(framework)
+    if re.search(r"(?m)^\s*gem\s+['\"]rails['\"]", _read(root, "Gemfile")):
+        tags.add("Rails")
     if "dart" in tags and re.search(r"(?m)^[ \t]{0,40}flutter[ \t]{0,8}:", _read(root, "pubspec.yaml")):
         tags.add("flutter")
     if safefs.is_dir(root, root / ".github" / "workflows"):
@@ -379,6 +508,54 @@ def _executable(path):
     return os.path.isfile(path) and os.access(path, os.X_OK) and not os.path.islink(path)
 
 
+def makefile_targets(root):
+    """Target names the Makefile defines, in order. Variable assignments (a := b, a ::= b) are not targets."""
+    makefile = "\n".join(l[:300] for l in _read(root, "Makefile").split("\n"))     # a target line is short
+    out = []
+    for line in re.findall(r"(?m)^([A-Za-z][\w.-]{0,80}(?:[ \t]{1,8}[A-Za-z][\w.-]{0,80}){0,20})[ \t]{0,8}:(?![=:])", makefile):
+        out += [t for t in line.split() if t not in out]
+    return out
+
+
+def console_scripts(root):
+    """Console script names declared by pyproject's project.scripts table."""
+    text = _read(code_root(root)[0], "pyproject.toml")
+    match = re.search(r"(?ms)^\[project\.scripts\]\s*$\n(.*?)(?=^\[|\Z)", text)
+    if not match:
+        return []
+    return re.findall(r"(?m)^\s*([A-Za-z0-9][A-Za-z0-9._-]{0,79})\s*=\s*['\"][^'\"\n]+['\"]\s*$", match.group(1))[:12]
+
+
+def package_dirs(root):
+    """Direct children of packages/ that hold a manifest, at most 8. Their names end up in AGENTS.md,
+    so only plain names qualify."""
+    project_root = Path(root)
+    folder = code_root(root)[0] / "packages"
+    try:
+        safefs.inside(project_root, folder)
+        entries, _ = _child_dirs(folder)
+    except (OSError, safefs.Unsafe):
+        return []
+    out = []
+    for entry in sorted(entries, key=lambda p: p.name):
+        if not SAFE_NAME.match(entry.name):
+            continue
+        try:
+            safefs.inside(project_root, entry)
+        except safefs.Unsafe:
+            continue
+        if has_manifest(entry):
+            out.append(entry)
+            if len(out) == 8:
+                break
+    return out
+
+
+def package_facts(root):
+    """(name, stack tags, console scripts) for each package under packages/, read from its manifests."""
+    return [(p.name, detect_tags(p)[:6], console_scripts(p)[:4]) for p in package_dirs(root)]
+
+
 def detect_commands(root):
     """Commands read from the project's own files. Nothing is listed that the files do not define."""
     root, prefix = code_root(root)
@@ -400,11 +577,9 @@ def detect_commands(root):
         if key in composer:
             cmds.setdefault(key, "composer run %s" % key)
 
-    makefile = "\n".join(l[:300] for l in _read(root, "Makefile").split("\n"))     # a target line is short
-    for line in re.findall(r"(?m)^([A-Za-z][\w.-]{0,80}(?:[ \t]{1,8}[A-Za-z][\w.-]{0,80}){0,20})[ \t]{0,8}:(?![=:])", makefile):
-        for target in line.split():
-            if target in ("test", "build", "lint", "check", "format", "fmt"):
-                cmds.setdefault("format" if target == "fmt" else target, "make %s" % target)
+    for target in makefile_targets(root):
+        if target in ("test", "build", "lint", "check", "format", "fmt"):
+            cmds.setdefault("format" if target == "fmt" else target, "make %s" % target)
 
     py = _code_lines(_read(root, "pyproject.toml") + "\n" + _read(root, "requirements.txt") + "\n"
                      + _read(root, "setup.cfg") + "\n" + _read(root, "Pipfile"))
@@ -418,6 +593,13 @@ def detect_commands(root):
             cmds.setdefault("lint", run + "ruff check .")
         if "[tool.mypy]" in py or os.path.lexists(root / "mypy.ini"):
             cmds.setdefault("typecheck", run + "mypy .")
+        for name in console_scripts(root)[:4]:
+            cmds.setdefault("script %s" % name, run + name)
+
+    if os.path.lexists(root / "manage.py"):
+        cmds.setdefault("run", "python manage.py runserver")
+        cmds.setdefault("migrate", "python manage.py migrate")
+        cmds.setdefault("test", "python manage.py test")
 
     if os.path.lexists(root / "Cargo.toml"):
         cmds.setdefault("test", "cargo test")
@@ -497,19 +679,69 @@ def enclosing_repo(root):
         if a == h or h not in a.parents:
             return None
         if os.path.lexists(a / ".git"):
+            if is_container(a) and empty_git_repo(a):
+                continue
             return a
     return None
+
+
+def empty_git_repo(root):
+    """True for a plain repository with no commit and no tracked paths."""
+    from . import gitsafe
+
+    if git_layout(root) != (Path(root) / ".git", Path(root) / ".git"):
+        return False
+    head = gitsafe.run(root, "rev-parse", "-q", "--verify", "HEAD")
+    tracked = gitsafe.run(root, "ls-files", "-z")
+    return head is not None and head.returncode == 1 and tracked is not None \
+        and tracked.returncode == 0 and not tracked.stdout
+
+
+def discover(folder, max_depth=4):
+    """Project roots found at or below folder without following links."""
+    start = canonical(folder)
+    found, seen = [], set()
+    pending = [(start, 0)]
+    while pending:
+        current, depth = pending.pop(0)
+        root, _ = locate(current)
+        if root is not None and root not in seen and root == current:
+            found.append(root)
+            seen.add(root)
+            continue
+        if depth >= max_depth:
+            continue
+        children, _ = _child_dirs(current)
+        pending.extend((child, depth + 1) for child in children
+                       if child.name.lower() not in SKIP_PARTS)
+    return found
 
 
 def is_trusted(root, trusted):
     """True when the repository holding root, or the repository a worktree belongs to, is on the list."""
     repo = enclosing_repo(root) or Path(root)
+    if trust_target(root, repo) != repo:
+        return _listed(root, trusted)
     if _listed(repo, trusted):
         return True
     layout = git_layout(repo)
     if layout and layout[0] != layout[1] and layout[1].name == ".git":      # a worktree of a trusted repo
         return _listed(layout[1].parent, trusted)
     return False
+
+
+def trust_target(root, repo):
+    """The folder whose trust decides for root: its repository, except for a folder below a
+    repository that holds several checkouts (a folder of projects) whose files that repository
+    does not track. Anything can be dropped into such a folder, so the container's trust says
+    nothing about what lands there; the folder can be trusted on its own."""
+    from . import gitsafe
+
+    root = Path(root)
+    if repo is None or Path(repo) == root or not is_container(repo):
+        return repo
+    tracked = gitsafe.scan(repo, ["ls-files", "-z", "--", ":(literal)" + os.path.relpath(root, repo)], lambda r: True)
+    return repo if tracked is True else root
 
 
 def _same(a, b):
@@ -664,8 +896,16 @@ def stamp(root):
     root = Path(root)
     code, _ = code_root(root)
     parts = _stat_parts(root, "")
+    for name in CONTEXT_SOURCES:
+        try:
+            st = os.lstat(root / name)
+            parts.append("%s:%d:%d" % (name, st.st_mtime_ns, st.st_size))
+        except OSError:
+            pass
     if code != root:
         parts += _stat_parts(code, code.name + "/")
+    for package in package_dirs(root):
+        parts += _stat_parts(package, "packages/%s/" % package.name)
     parts.append("git:%d" % os.path.lexists(root / ".git"))
     layout = git_layout(root)
     if layout:

@@ -17,10 +17,12 @@ class UserHookWithArguments(Installed):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         commands = [h["command"] for g in self.settings()["hooks"]["PreToolUse"] for h in g["hooks"]]
         self.assertIn(mine, commands)
-        self.assertEqual(len(commands), 2, commands)
+        # ours: write guard, commit review hook, review guard for writes and for MCP tools
+        self.assertEqual(len(commands), 5, commands)
         self.assertEqual(self.install().returncode, 0)
         commands = [h["command"] for g in self.settings()["hooks"]["PreToolUse"] for h in g["hooks"]]
-        self.assertEqual(len(commands), 2, commands)
+        # ours: write guard, commit review hook, review guard for writes and for MCP tools
+        self.assertEqual(len(commands), 5, commands)
 
 
 class GitTemplates(Installed):

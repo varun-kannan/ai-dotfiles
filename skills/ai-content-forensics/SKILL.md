@@ -1,6 +1,6 @@
 ---
 name: ai-content-forensics
-description: Determine whether text, code, images, audio, video, documents, or datasets were AI-generated or AI-assisted, and interpret detection results correctly. Use when asked to check if something was written by AI, verify content provenance, evaluate an AI-detector score, check C2PA or watermark status, investigate suspected AI-generated code or citations, respond to an AI-use accusation, or design an AI-detection policy. Also use when producing content that must be verifiable — checking that dependencies, citations, and sources actually resolve.
+description: Check whether content was AI-generated, read detector scores, C2PA and watermarks correctly, and confirm citations and dependencies resolve. Use for provenance questions or AI-use claims.
 ---
 
 # AI Content Forensics

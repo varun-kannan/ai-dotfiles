@@ -155,6 +155,7 @@ class PlacementCrash(Guard):
                            "def place(before, edits):\n" + patch, sys.executable, sys.executable))
         os.chmod(stub, 0o755)
         home = make(self.tmp / "patched-home")
+        make(home / ".ai-rules" / "data", {"python": str(stub) + "\n"})
         env = dict(os.environ, HOME=str(home), AI_RULES_HOME=str(home / ".ai-rules"),
                    CONTENT_HYGIENE_BIN=str(ROOT / "bin" / "content-hygiene"),
                    PATH=str(bindir) + os.pathsep + os.environ.get("PATH", "/usr/bin:/bin"))

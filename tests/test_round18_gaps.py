@@ -114,10 +114,10 @@ class InstallLock(Installed):
         real = "/usr/bin/readlink"
         if not os.path.exists(real):
             self.skipTest("no /usr/bin/readlink to stand in front of")
-        bindir = make(self.tmp / "shim")
+        # The installer runs under a fixed PATH, so the stand-in readlink is a function bash loads first.
         flag = self.tmp / "swapped"
-        shim = bindir / "readlink"
-        shim.write_text("""#!/bin/sh
+        shim = make(self.tmp / "shim") / "readlink.sh"
+        shim.write_text("""readlink() {
 for last; do :; done
 if [ "$last" = "%(lock)s" ] && [ ! -e "%(flag)s" ]; then
   stale="$(%(real)s "$last")"
@@ -125,12 +125,12 @@ if [ "$last" = "%(lock)s" ] && [ ! -e "%(flag)s" ]; then
   rm -f "$last"
   ln -s "%(live)s" "$last"
   echo "$stale"
-  exit 0
+  return 0
 fi
-exec %(real)s "$@"
+%(real)s "$@"
+}
 """ % {"lock": lock, "flag": flag, "real": real, "live": live})
-        os.chmod(shim, 0o755)
-        r = self.install(env={"AI_INSTALL_LOCK_WAIT": "2", "PATH": "%s:%s" % (bindir, os.environ["PATH"])})
+        r = self.install(env={"AI_INSTALL_LOCK_WAIT": "2", "BASH_ENV": str(shim)})
         self.assertTrue(flag.exists(), "the stand-in readlink ran")
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertEqual(os.readlink(lock), live)

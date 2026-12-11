@@ -9,31 +9,45 @@
 # Exit 2 prevents the tool call and feeds stderr back to the model, so it gets
 # one chance to fix the content instead of the defect landing on disk.
 #
-# It fails open only where there is nothing to check with: no scanner installed, no python3,
-# or hook input it cannot read. A scanner or guard that fails part way blocks (not-checked).
+# No scanner or no python3 holds the write. It fails open only on hook input it cannot read. A scanner or guard that fails part way blocks (not-checked).
 #
 # CLAUDE.md sections 8, 11, 12.
 
 # Only absolute PATH entries: an empty or relative one could pick up a program from the repo.
 _p=""; _ifs="$IFS"; IFS=:
 for _d in $PATH; do case "$_d" in /*) _p="${_p:+$_p:}$_d" ;; esac; done
-IFS="$_ifs"; PATH="${_p:-/usr/bin:/bin}"; export PATH
+IFS="$_ifs"; PATH="${_p:-/usr/bin:/bin}"
+# System folders come first: a user-writable folder such as /opt/homebrew/bin must not decide
+# which python3 judges the call.
+PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH"; export PATH
 
-HYGIENE="${CONTENT_HYGIENE_BIN:-${AI_RULES_HOME:-$HOME/.ai-rules}/bin/content-hygiene}"
-[ -x "$HYGIENE" ] || exit 0
-command -v python3 >/dev/null 2>&1 || exit 0
+HYGIENE="${AI_RULES_HOME:-$HOME/.ai-rules}/bin/content-hygiene"
+# Another scanner counts only where none is installed, or as a copy of the installed one:
+# CONTENT_HYGIENE_BIN pointing at a stand-in must not turn the write checks off.
+if [ -n "${CONTENT_HYGIENE_BIN:-}" ] && { [ ! -e "$HYGIENE" ] || cmp -s "$CONTENT_HYGIENE_BIN" "$HYGIENE"; }; then
+  HYGIENE="$CONTENT_HYGIENE_BIN"
+fi
+_rec="${AI_RULES_HOME:-$HOME/.ai-rules}"/data/python
+# The installer may record the python3 to use (data/python, an owner file like claude-path);
+# without one, the first python3 on the system-first PATH.
+PY=""; [ -f "${_rec:-}" ] && PY="$(head -n 1 "$_rec")"
+[ -x "$PY" ] || PY="$(command -v python3 2>/dev/null)"
+if [ ! -x "$HYGIENE" ] || [ ! -x "$PY" ]; then
+  echo "The content scanner or python3 is missing, so this write was held. Run ./install.sh again from your ai-dotfiles checkout." >&2
+  exit 2
+fi
 
 # Hooks start in the project folder, which may hold look-alike programs and modules: leave it,
 # and run Python isolated (-I) so nothing is imported from there. The hook input stays on
 # stdin and the text to scan is piped to the scanner, so no command line limits the size (the
-# scanner reads the first 2 MB).
+# scanner reads the first 2 MB, so a larger text is held).
 # A relative tool path is read from where the hook started (the project), unless the hook input
 # names its own cwd.
 GUARD_CWD="$PWD"
 cd / 2>/dev/null || exit 0
 # The guard's own code is not trusted to be right: if it crashes (exit other than 0 or 2), the
 # write is blocked rather than let through, since Claude Code reads any other exit as "go on".
-GUARD_SECONDS="$SECONDS" GUARD_CWD="$GUARD_CWD" HYGIENE="$HYGIENE" python3 -I -c '
+GUARD_SECONDS="$SECONDS" GUARD_CWD="$GUARD_CWD" HYGIENE="$HYGIENE" "$PY" -I -c '
 import array, bisect, difflib, errno, json, os, pickle, re, select, signal, subprocess, sys, threading, time
 
 # The hook has 15 seconds. A guard that has not decided by 12 blocks the write as not checked,
@@ -434,22 +448,28 @@ if not whole and edits and not late:
     elif in_place == NOFIT:
         in_place = None                   # Claude Code refuses it: its new text is scanned on its own
 
-# Never police the hygiene tooling itself or the forensics reference material: both quote the
-# characters scanned for. The tooling is matched by file name, the reference files by their
-# folder. A path with ".." or "." segments gets no exemption, since it can name any file. The
-# tooling is exempt only where it is installed: a file of that name elsewhere is checked.
+# Never police the installed hygiene tooling, forensics reference material, or trash previews:
+# they quote the characters scanned for. A path with ".." or "." segments gets no exemption,
+# since it can name any file. Every exemption is limited to an installed root.
 segments = path.split("/")
-TOOL_HOMES = tuple(os.path.realpath(d) + "/" for d in (
-    os.environ.get("AI_RULES_HOME") or os.path.expanduser("~/.ai-rules"), os.path.expanduser("~/.claude/hooks")))
+RULES_ROOT = os.path.realpath(os.environ.get("AI_RULES_HOME") or os.path.expanduser("~/.ai-rules"))
+HOOKS_ROOT = os.path.realpath(os.path.expanduser("~/.claude/hooks"))
+SKILLS_ROOT = os.path.realpath(os.path.expanduser("~/.claude/skills"))
 
 
 def exempt(p):
     parts = p.split("/")
     if ".." in parts or "." in parts:
         return False
-    return "/skills/ai-content-forensics/reference/forensics-" in p or "/.trash-preview/" in p \
-        or (parts[-1] in ("content-hygiene", "pre-write-guard.sh", "post-write-audit.sh")
-            and os.path.realpath(p).startswith(TOOL_HOMES))
+    resolved = os.path.realpath(p)
+    roots = (RULES_ROOT, HOOKS_ROOT, SKILLS_ROOT) if "/skills/ai-content-forensics/reference/forensics-" in resolved \
+        else (RULES_ROOT, HOOKS_ROOT)
+    if not any(resolved == root or resolved.startswith(root + "/") for root in roots):
+        return False
+    resolved_parts = resolved.split("/")
+    return "/skills/ai-content-forensics/reference/forensics-" in resolved \
+        or "/.trash-preview/" in resolved \
+        or resolved_parts[-1] in ("content-hygiene", "pre-write-guard.sh", "post-write-audit.sh")
 
 
 # A symlink is exempt only when what it points to is too: a link named content-hygiene does not
@@ -563,6 +583,11 @@ def parse(row):
 
 if late:
     lines = ["HARD  %s:1:1  not-checked  %s" % (scan_name, late)]
+elif in_place is None and len(body.encode("utf-8", "surrogatepass")) > MAX_SCAN_BYTES:
+    # The scanner reads only the first MAX_SCAN_BYTES, and the whole text would not fit in the
+    # time the hook has: a text this large is held rather than passed half read.
+    lines = ["HARD  %s:1:1  not-checked  the text is larger than the %d bytes the guard can check in time; "
+             "write it in smaller parts" % (scan_name, MAX_SCAN_BYTES)]
 elif in_place is None:
     # The new text on its own. A row that cannot be read is kept: it blocks rather than slipping through.
     lines = [row for row in scan(body, flags) if row.startswith("HARD")]

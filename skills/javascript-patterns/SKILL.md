@@ -1,6 +1,6 @@
 ---
 name: javascript-patterns
-description: Modern JavaScript (ES2020+) idioms and pitfalls for browser and Node code, covering equality, immutability, async iteration, modules, optional chaining, and common traps. Use when writing or reviewing plain JavaScript, not TypeScript.
+description: Modern JavaScript (ES2020+) idioms and pitfalls for browser and Node code: equality, immutability, async iteration, modules, optional chaining. Use when writing or reviewing plain JavaScript, not TypeScript.
 ---
 
 # JavaScript Patterns

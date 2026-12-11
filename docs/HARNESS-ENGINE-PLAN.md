@@ -4,9 +4,9 @@ Goal: a root-level engine that sets up every project on its own, keeps that setu
 
 Status: this is the original design document, kept for the reasoning and the Jev comparison. It is not a description of what exists. `docs/ENGINE.md` is.
 
-Built: project detection, the two setup modes, the triggers, generation and regeneration, the token caps and `harness doctor`, the decision engine in a reduced form (three flag questions, a local scorer, outcome labelling for two of them, calibration, bounded refits), the split of the global rules, and self-update of the install.
+Built: project detection, the two setup modes, the triggers, generation and regeneration, the token caps and `harness doctor`, the decision engine in a reduced form (four flag questions, a local scorer, outcome labelling for two of them, calibration, bounded refits), the split of the global rules, the context mapper with its shadow mode, and a session-start notice when the install's checkout has commits that are not installed (the install never updates itself).
 
-Not built, and described below as if planned: model backends (Haiku, Jev), the `score` and `choice` question types, cost fields on answers, expected-value gating, thresholds derived from outcomes, shadow mode, proposed diffs for rule text, retry or revert outcome signals, a `post-commit` trigger, and context selection or regeneration running through the decision engine (they use the loader's scoring and a change stamp). Model suggestions are not limited to conversation or subagent boundaries: a stronger model can be suggested on any prompt.
+Not built, and described below as if planned: model backends (Haiku, Jev), the `score` and `choice` question types, cost fields on answers, expected-value gating, thresholds derived from outcomes, shadow mode for new decision logic (the context mapper's shadow mode is a separate thing), proposed diffs for rule text, retry or revert outcome signals, a `post-commit` trigger, and context selection or regeneration running through the decision engine (they use the loader's scoring and a change stamp). Model suggestions are not limited to conversation or subagent boundaries: a stronger model can be suggested on any prompt.
 
 ## Decided
 

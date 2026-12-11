@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 
-from helpers import ME, ROOT, Sandbox, commit_all, git, git_env, git_init, make
+from helpers import ME, ROOT, Sandbox, commit_all, git, git_env, git_init, installed_hook, make
 
 OLD_HOOK = "#!/usr/bin/env bash\n# strip-ai-attribution - git commit-msg hook\nexit 0\n"
 FOREIGN = "#!/bin/sh\n# someone else's hook\nexit 0\n"
@@ -48,18 +48,28 @@ class Install(Installed):
         r = self.install()
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(self.settings(), first)
-        for event in ("PreToolUse", "PostToolUse", "UserPromptSubmit", "SessionStart"):
+        for event in ("UserPromptSubmit", "PreCompact", "SubagentStart", "SessionEnd"):
             self.assertEqual(len(first["hooks"][event]), 1, event)
+        # Round 2: review-guard.sh (the commit gate's own files and records) beside the others.
+        self.assertEqual(len(first["hooks"]["SessionStart"]), 2, "session start and the review guard")
+        self.assertEqual(len(first["hooks"]["Stop"]), 2, "the lifecycle hook and the review guard")
+        self.assertEqual(len(first["hooks"]["PreToolUse"]), 4,
+                         "the write guard, the commit review hook, the review guard for writes and for terminal tools")
+        self.assertEqual(len(first["hooks"]["ConfigChange"]), 1, "the review guard")
+        self.assertEqual(len(first["hooks"]["PostToolUse"]), 3, "the write audit, the lifecycle hook, the review guard")
         self.assertNotIn("matcher", first["hooks"]["UserPromptSubmit"][0])
         self.assertTrue(first["hooks"]["SessionStart"][0]["hooks"][0]["command"].split()[0].startswith("/"))
         zshrc = (self.home / ".zshrc").read_text()
         self.assertEqual(zshrc.count("BEGIN ai-dotfiles:harness"), 1)
         self.assertTrue(zshrc.startswith("# mine\nexport FOO=1\n"))
-        self.assertIn(str(ROOT), (self.shared / "harness-exclude").read_text())
+        # G1-17: the checkout is kept out of the engine only; harness-exclude would turn the gate off too.
+        self.assertIn(str(ROOT), (self.shared / "engine-skip").read_text())
+        self.assertNotIn(str(ROOT), (self.shared / "harness-exclude").read_text())
         self.assertEqual(git(self.home, "config", "--global", "--get", "init.templateDir").stdout.strip(),
                          str(self.home / ".git-templates"))
         self.assertEqual(sorted(os.listdir(self.home / ".git-templates" / "hooks")),
-                         ["applypatch-msg", "commit-msg", "post-checkout", "post-merge", "pre-applypatch", "pre-commit"])
+                         ["applypatch-msg", "commit-msg", "post-checkout", "post-merge", "pre-applypatch", "pre-commit",
+                          "pre-push", "reference-transaction"])
 
     def test_releases_are_pruned_to_three(self):
         for _ in range(5):
@@ -79,8 +89,9 @@ class Install(Installed):
         self.assertEqual(cfg["permissions"]["deny"], ["Read(.env)"])
         commands = [h["command"] for g in cfg["hooks"]["SessionStart"] for h in g["hooks"]]
         self.assertIn("/me/my/session-start.py", commands)
-        self.assertEqual(len(commands), 2)
-        self.assertEqual(cfg["hooks"]["Stop"], mine["hooks"]["Stop"])
+        self.assertEqual(len(commands), 3, "yours, session-start.py and review-guard.sh")
+        self.assertEqual(cfg["hooks"]["Stop"][0], mine["hooks"]["Stop"][0])
+        self.assertEqual(len(cfg["hooks"]["Stop"]), 3, "the lifecycle hook and the review guard are added beside yours")
 
     def test_broken_settings_file_is_left_alone(self):
         broken = '{"permissions":{"allow":["X"]},"model":"opus",}'
@@ -288,7 +299,7 @@ class Install(Installed):
         prompt = [h["command"] for g in hooks["UserPromptSubmit"] for h in g["hooks"]]
         start = [h["command"] for g in hooks["SessionStart"] for h in g["hooks"]]
         self.assertEqual(len(prompt), 1, prompt)
-        self.assertEqual(sorted(c.split("/")[-1] for c in start), ["mine.sh", "session-start.py"])
+        self.assertEqual(sorted(c.split("/")[-1] for c in start), ["mine.sh", "review-guard.sh", "session-start.py"])
 
     def test_custom_template_dir_is_respected(self):
         (self.home / ".gitconfig").write_text("[user]\n\temail = %s\n[init]\n\ttemplateDir = ~/my-templates\n" % ME)
@@ -311,7 +322,7 @@ class Install(Installed):
         self.assertIn("ai-dotfiles-hook", (hooks / "commit-msg").read_text())
         # an earlier buggy upgrade may have left our own hook as .local: it is cleaned up
         # an earlier upgrade may have left an exact copy of our hook as .local: it would run twice, so it goes
-        (hooks / "pre-commit.local").write_bytes((ROOT / "hooks" / "git" / "pre-commit").read_bytes())
+        (hooks / "pre-commit.local").write_bytes(installed_hook("pre-commit", self.shared))
         self.install()
         self.assertFalse((hooks / "pre-commit.local").exists())
 
@@ -522,12 +533,9 @@ class GitHooks(Installed):
         r = self.commit(repo, "x")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("Commit blocked", r.stderr)
-        broken = self.tmp / "broken-rules"
-        make(broken / "bin")
-        (broken / "bin" / "content-hygiene").write_text("#!/bin/sh\nexit 2\n")
-        os.chmod(broken / "bin" / "content-hygiene", 0o755)
+        # AI_RULES_HOME no longer chooses the hook's folder (G1-3): the installed scanner is broken.
+        (self.shared / "bin" / "content-hygiene").write_text("#!/bin/sh\nexit 2\n")
         env = git_env()
-        env["AI_RULES_HOME"] = str(broken)
         # A scanner that starts and then fails blocks with a clear message rather than crashing
         # the hook or letting the files through unchecked.
         r = self.commit(repo, "x", env=env)
@@ -602,15 +610,16 @@ class DoctorAndCli(Installed):
         self.assertEqual(r.returncode, 1)
         self.assertIn("MISS Claude Code hook session-start.py", r.stdout)
 
-    def test_doctor_counts_local_mode_and_flags_oversized_project_files(self):
+    def test_doctor_counts_local_mode_without_charging_user_project_text(self):
         self.install()
         team = git_init(self.docs / "team", authors=(ME, "b@x.com"), files={"package.json": "{}", "CLAUDE.md": "x " * 4000})
         commit_all(team)
         self.harness("auto", "--trigger", "cd", "--cwd", str(team))
         r = self.harness("doctor", str(team))
         self.assertIn("generated block (local mode)", r.stdout)
-        self.assertIn("OVER project files", r.stdout)
-        self.assertEqual(r.returncode, 1)
+        self.assertIn("ok   engine project files", r.stdout)
+        self.assertIn("your CLAUDE.md text and imports", r.stdout)
+        self.assertEqual(r.returncode, 0, r.stdout)
 
     def test_doctor_ignores_hostile_project_files(self):
         self.install()

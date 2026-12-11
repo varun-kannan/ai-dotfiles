@@ -1,10 +1,15 @@
 """Shared test scaffolding: an isolated HOME and shared folder per test, and real git repos."""
+import hashlib
 import json
 import os
+import pty
+import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -128,3 +133,65 @@ class Sandbox(unittest.TestCase):
     def write_json(self, path, data):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def confirm(shared, exclude=(), config=None):
+    """What `harness confirm` records: the owner confirmed these lines and configs in a terminal."""
+    path = shared / "data" / "confirmed.json"
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        data = {"exclude": [], "config": {}, "since": 0}
+    data["exclude"] = sorted(set(data["exclude"]) | {hashlib.sha256(l.strip().encode()).hexdigest() for l in exclude})
+    data["config"].update(config or {})
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data))
+
+
+def installed_hook(name, shared):
+    """A git hook as install.sh writes it into a hooks folder: the shared folder and python3 filled
+    in where the source says @AI_RULES_DIR@ and @AI_RULES_PYTHON@, quoted for the single quotes
+    around them. doctor and the Claude hook count only this copy as the release's."""
+    from engine import gitsafe
+    quote = lambda v: v.replace("'", "'\\''").encode()
+    data = (ROOT / "hooks" / "git" / name).read_bytes()
+    return data.replace(b"@AI_RULES_DIR@", quote(os.path.abspath(str(shared)))).replace(
+        b"@AI_RULES_PYTHON@", quote(gitsafe.program("python3") or ""))
+
+
+def owner_run(command, cwd, env, timeout=180):
+    """Run a shell command the way the owner does from a terminal outside Claude Code: in the
+    foreground of a terminal of its own (a pty) and with no CLAUDE* variable. AI_GATE_BYPASS=1
+    counts only there (review.gate_bypass_allowed), so this is how a test asks for the owner's
+    bypass; a plain subprocess asking for it is refused. stdout and stderr are the one terminal
+    stream, returned as both."""
+    env = {k: v for k, v in env.items() if not k.startswith("CLAUDE")}
+    pid, fd = pty.fork()
+    if pid == 0:
+        try:
+            os.chdir(str(cwd))
+            os.execve("/bin/bash", ["bash", "-c", command], env)
+        finally:
+            os._exit(127)
+    out, deadline = bytearray(), time.monotonic() + timeout
+    try:
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+                raise subprocess.TimeoutExpired(command, timeout, bytes(out))
+            if not select.select([fd], [], [], min(left, 1.0))[0]:
+                continue
+            try:
+                chunk = os.read(fd, 65536)
+            except OSError:
+                break
+            if not chunk:
+                break
+            out += chunk
+    finally:
+        os.close(fd)
+    _, status = os.waitpid(pid, 0)
+    text = out.decode("utf-8", "replace").replace("\r\n", "\n")
+    return subprocess.CompletedProcess(["bash", "-c", command], os.waitstatus_to_exitcode(status), text, text)

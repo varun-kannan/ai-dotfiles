@@ -1,6 +1,6 @@
 ---
 name: database-patterns
-description: Relational and document database design and query practice, covering schema normalization, indexing, transactions and isolation, N+1 avoidance, pagination, migrations, and choosing SQL vs NoSQL. Use when designing a schema, writing or reviewing queries, adding an index, or writing a migration.
+description: Schema design, indexing, transactions, N+1 avoidance, pagination and migrations, SQL or NoSQL. Use when designing a schema, writing queries or adding a migration.
 ---
 
 # Database Patterns

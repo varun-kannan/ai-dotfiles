@@ -9,7 +9,7 @@
     "model-router": {
       "tier": "core",
       "cost": "low",
-      "relevance": "always"
+      "relevance": "task-dependent"
     },
     "testing-guide": {
       "tier": "universal",
@@ -110,6 +110,11 @@
       "tier": "infra",
       "cost": "low",
       "relevance": "frontend-ui"
+    },
+    "rare-case-catalogue": {
+      "tier": "universal",
+      "cost": "low",
+      "relevance": "code-changes"
     }
   }
 }

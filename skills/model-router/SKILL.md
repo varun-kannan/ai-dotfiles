@@ -31,10 +31,10 @@ python3 ~/.ai-rules/skills/model-router/router.py suggest "format this json" cla
 `install.sh` registers `prompt-route.py` as a `UserPromptSubmit` hook. On every prompt it keeps the project's setup current. For prompts of 20 characters or more that are not slash commands it also:
 
 - finds the model in use: a `/model` switch newer than the last reply, else the last reply's model in the main conversation, else the model recorded at session start,
-- scores the prompt and, when the decision engine judges it worth saying, prints a `[model-router]` note to you only, so it costs no tokens,
+- reads the prompt's task type, the files it names and the project's stage, and, when the decision engine judges it worth saying, prints a one-line `[model-router]` note with a model and an effort level to you only, so it costs no tokens,
 - names rules, skills, subagents or project memory the prompt's words point to, when the decision engine judges the note useful and the items were not named earlier in the session.
 
-A model note appears at most once per 5 prompts. With the shipped weights a cheaper model is never suggested after the third counted prompt of a session (prompts under 20 characters and slash commands are not counted) or for a prompt over 1,500 characters, because switching then discards the prompt cache; a stronger model can be suggested at any point.
+A model note appears at most once per conversation, on the first counted prompt or on the second or third when the task moves to another tier (prompts under 20 characters and slash commands are not counted). A prompt that hands work to a subagent can get a note for the subagent later on. A cheaper model is never suggested after the third counted prompt or for a prompt over 1,500 characters, because switching then discards the prompt cache.
 
 `touch ~/.ai-rules/router.off` or `AI_ROUTER_OFF=1` turns the two notes off and leaves project setup running. Each prompt adds one line to `~/.ai-rules/logs/routing.jsonl` (no prompt text).
 
@@ -42,5 +42,5 @@ A model note appears at most once per 5 prompts. With the shipped weights a chea
 
 - The tier comes from keyword scoring and does not improve with use. Whether a note is shown does: `harness learn` recalibrates that from whether you switched. When a note is wrong, ignore it.
 - A short prompt can hide a hard task, and a long one can be simple. Judge the task, not the length.
-- A prompt with no keyword the router knows ("yes, go ahead", "what does this regex do") gets no model note at all, even when it carries code.
+- A prompt with no task word the loader knows ("yes, go ahead", "implement the login page") gets no model note at all. Feature work has no task type of its own yet.
 - Detail, tuning, and troubleshooting: `reference.md`.

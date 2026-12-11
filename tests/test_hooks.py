@@ -256,10 +256,10 @@ class Router(Sandbox):
 
 class Tools(Sandbox):
     def test_loader_and_scanner_self_tests(self):
-        for cmd in ([sys.executable, str(ROOT / "bin" / "context-manager.py"), "--self-test"],
-                    [sys.executable, str(ROOT / "bin" / "content-hygiene"), "--self-test"]):
-            r = subprocess.run(cmd, capture_output=True, text=True)
-            self.assertEqual(r.returncode, 0, r.stdout[-600:] + r.stderr)
+        # The scanner's cases moved to test_hygiene_cases.py; the loader keeps its built-in ones.
+        r = subprocess.run([sys.executable, str(ROOT / "bin" / "context-manager.py"), "--self-test"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout[-600:] + r.stderr)
 
     def test_loader_survives_a_hostile_project_config(self):
         root = make(self.docs / "cfg", {"package.json": "{}"})
@@ -423,7 +423,7 @@ class Tools(Sandbox):
             self.assertEqual(self.guard({"file_path": path, "content": dirty}).returncode, 2, path)
         # The tooling's names are exempt only where it is installed.
         for path in (str(self.shared / "bin" / "content-hygiene"), str(self.home / ".claude" / "hooks" / "pre-write-guard.sh"),
-                     "/h/.claude/skills/ai-content-forensics/reference/forensics-text.md"):
+                     str(self.home / ".claude" / "skills" / "ai-content-forensics" / "reference" / "forensics-text.md")):
             self.assertEqual(self.guard({"file_path": path, "content": dirty}).returncode, 0, path)
 
     def test_opt_out_marker_must_be_in_the_file_not_in_the_edit(self):

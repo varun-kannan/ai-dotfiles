@@ -41,6 +41,7 @@ MAX_WEIGHT_SHIFT = 1.5   # a refit may move a weight at most this far from its c
 UNSURE_BAND = 0.15
 LOG_LIMIT = 2_000_000
 KEEP_ROTATED = 5
+KEPT_WEIGHTS = ("context_mapper",)   # weights.json keys learn() keeps although no question has them
 
 
 def _load(path, default):
@@ -254,7 +255,8 @@ def learn():
     data = labelled()
     changes = []
     learned = _load(DATA / "weights.json", {})
-    learned = {k: v for k, v in learned.items() if k in base and base[k].get("learn")}
+    # Entries that are not decision questions (the context mapper's per-kind weights) are kept as they are.
+    learned = {k: v for k, v in learned.items() if (k in base and base[k].get("learn")) or k in KEPT_WEIGHTS}
 
     for q, rows in data.items():
         spec = base.get(q)

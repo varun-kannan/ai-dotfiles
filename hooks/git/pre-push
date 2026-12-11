@@ -1,0 +1,63 @@
+#!/bin/bash
+# ai-dotfiles hook: pre-push
+# ai-dotfiles-hook: a hook that was here before is kept as <name>.local and runs first;
+# if it fails, so does this one.
+# Only absolute PATH entries: an empty or relative one could pick up a program from the repo.
+_p=""; _ifs="$IFS"; IFS=:
+for _d in $PATH; do case "$_d" in /*) _p="${_p:+$_p:}$_d" ;; esac; done
+IFS="$_ifs"; PATH="${_p:-/usr/bin:/bin}"; export PATH
+# pre-push - the commit gate's second net, before commits leave this machine.
+#
+# Every commit a push sends that the remote does not hold yet is scanned for secrets (in files
+# and in commit and tag messages), conflict markers and files with an open critical or high
+# review finding (bin/commit-gate --push). What the remote holds is only what it says itself: the
+# values it reported for the refs pushed to and, when that leaves many commits, the ref list
+# git ls-remote gets from the push URL. Local branches, remote-tracking refs and the gate's own
+# records count for nothing, so a commit that got past the other hooks (written by a program that
+# turned the hooks off, or by a hand edit inside .git) is stopped here.
+#
+# The owner may skip it for one command:
+#   AI_GATE_BYPASS=1 git push ...
+# git push --no-verify skips every pre-push hook; CI is the backstop for that.
+# /bin/cat by path: PATH is not reset yet and could name a planted cat that drops the input.
+input="$(/bin/cat)"
+if [ -x "$0.local" ]; then printf '%s\n' "$input" | "$0.local" "$@" || exit $?; fi
+# From here on only fixed system folders, after the git-core folder git puts first: an inherited
+# PATH entry (a virtualenv, a folder of the repository) could put another grep or awk in front.
+case "$PATH" in */git-core:*) PATH="${PATH%%:*}:/usr/bin:/bin:/usr/sbin:/sbin" ;; *) PATH=/usr/bin:/bin:/usr/sbin:/sbin ;; esac
+[ -n "$input" ] || exit 0
+# The install writes its own folder and Python here. A hook copied by hand falls back to
+# ~/.ai-rules; no variable chooses them, so none can point the gate at an empty folder.
+SHARED='@AI_RULES_DIR@'
+case "$SHARED" in /*) ;; *) SHARED="$HOME/.ai-rules" ;; esac
+# AI_GATE_BYPASS counts only from the owner's own terminal outside Claude Code (engine
+# review.gate_bypass_allowed); without a working engine, only when its errors go to a terminal.
+bypass_ok() {
+  [ "${AI_GATE_BYPASS:-0}" = "1" ] || return 1
+  env | grep -q '^CLAUDE' && return 1
+  _bp='@AI_RULES_PYTHON@'; [ -x "$_bp" ] || _bp=/usr/bin/python3
+  { [ -x "$_bp" ] && [ -f "$SHARED/engine/review.py" ]; } || { [ -t 2 ]; return $?; }
+  "$_bp" -I -c 'import sys; sys.path.insert(0, sys.argv[1]); from engine import review; sys.exit(0 if review.gate_bypass_allowed() else 1)' "$SHARED" 2>/dev/null
+}
+AI_RULES_HOME="$SHARED"; export AI_RULES_HOME
+# A repository in ~/.ai-rules/harness-exclude is left alone.
+EXCL="$SHARED/bin/gate-excluded"
+[ -x "$EXCL" ] && "$EXCL" && exit 0
+if bypass_ok; then
+  echo "pre-push: AI_GATE_BYPASS=1, so the commit gate did not check this push" >&2
+  exit 0
+fi
+blocked() {
+  echo "pre-push: $1, so this push was blocked (the commit gate could not check it). Run ./install.sh" \
+       "again from your ai-dotfiles checkout; the owner may run AI_GATE_BYPASS=1 git push ... in a terminal." >&2
+  exit 1
+}
+GATE="$SHARED/bin/commit-gate"
+[ -f "$GATE" ] || blocked "$GATE is missing"
+PY='@AI_RULES_PYTHON@'
+[ -x "$PY" ] || PY=""
+for _c in /usr/bin/python3 /usr/local/bin/python3 /opt/homebrew/bin/python3; do
+  [ -z "$PY" ] && [ -x "$_c" ] && PY="$_c"
+done
+[ -n "$PY" ] || blocked "python3 was not found"
+printf '%s\n' "$input" | "$PY" -I "$GATE" --push "${1:-}" "${2:-}"

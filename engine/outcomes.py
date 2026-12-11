@@ -17,6 +17,7 @@ import calendar
 import json
 import os
 import re
+import stat
 import time
 
 from . import decide
@@ -51,10 +52,13 @@ def _ts(value):
 
 def _entries(path):
     try:
-        if os.path.getsize(path) > MAX_TRANSCRIPT_BYTES:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)            # a FIFO or device must not hang or flood us
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_TRANSCRIPT_BYTES:
+            os.close(fd)
             return None
         out = []
-        with open(path, encoding="utf-8", errors="replace") as fh:
+        with os.fdopen(fd, encoding="utf-8", errors="replace") as fh:
             for line in fh:
                 try:
                     o = json.loads(line)
@@ -124,7 +128,7 @@ def _uses(turn):
 
 def pointer_hit(turn, names):
     rules = {"/rules/domains/%s.md" % n for n in names.get("rules", [])}
-    memory = {"/.fieldbook/bank/%s" % n for n in names.get("memory", [])}
+    memory = {"%s/bank/%s" % (store, n) for n in names.get("memory", []) for store in ("/.harness/memory", "/.fieldbook")}
     skills, agents = set(names.get("skills", [])), set(names.get("agents", []))
     for tool, inp in _uses(turn):
         if tool == "Read":

@@ -1,6 +1,6 @@
 ---
 name: deployment-patterns
-description: Release and deployment strategies covering rolling, blue-green, and canary releases, health checks, database migration ordering, feature flags, and rollback procedure. Use when planning a deploy, writing a release runbook, or deciding how to roll back a bad release.
+description: Rolling, blue-green and canary releases, health checks, migration order, feature flags and rollback. Use when planning a deploy or a rollback.
 ---
 
 # Deployment Patterns

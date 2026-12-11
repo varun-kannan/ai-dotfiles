@@ -1,5 +1,5 @@
 {
-  "_note": "Weights for bin/context-manager.py. A candidate scores weight x min(1, 0.5 + 0.25 x tag hits), plus its priority bonus; tags and task words are stemmed. Items with always: true are kept in plan() regardless of budget and never named by task_matches(). memory maps to a fieldbook bank (.fieldbook/bank/); 00-overview.md is excluded because the project AGENTS.md already imports it.",
+  "_note": "Weights for bin/context-manager.py. A candidate scores weight x min(1, 0.5 + 0.25 x tag hits), plus its priority bonus; tags and task words are stemmed. Items with always: true are kept in plan() regardless of budget and never named by task_matches(). memory maps to a fieldbook bank (.harness/memory/bank/, or .fieldbook/bank/ before fieldbook has moved it); 00-overview.md is excluded because the project AGENTS.md already imports it. Any other bank file not listed here is still a candidate, matched on the words of its name at weight 0.5.",
   "priority_bonus": {
     "high": 0.3,
     "medium": 0.15,
@@ -56,7 +56,9 @@
         "design",
         "adr",
         "scale",
-        "service"
+        "service",
+        "profile",
+        "scope"
       ],
       "weight": 0.8,
       "priority": "medium"
@@ -83,6 +85,41 @@
       ],
       "weight": 0.6,
       "priority": "low"
+    },
+    "qc-analyst": {
+      "tags": [
+        "qc",
+        "test",
+        "case",
+        "regression",
+        "edge"
+      ],
+      "weight": 0.8,
+      "priority": "medium"
+    },
+    "clean-code": {
+      "tags": [
+        "cleanup",
+        "dead",
+        "unused",
+        "duplication",
+        "lint",
+        "tidy"
+      ],
+      "weight": 0.7,
+      "priority": "medium"
+    },
+    "api-documenter": {
+      "tags": [
+        "api",
+        "openapi",
+        "swagger",
+        "endpoint",
+        "route",
+        "schema"
+      ],
+      "weight": 0.7,
+      "priority": "medium"
     }
   },
   "skills": {
@@ -99,10 +136,12 @@
     },
     "model-router": {
       "tags": [
-        "model",
-        "routing",
-        "cost",
-        "tokens"
+        "haiku",
+        "sonnet",
+        "opus",
+        "llm",
+        "tier",
+        "model-router"
       ],
       "weight": 0.8,
       "priority": "medium"
@@ -311,6 +350,19 @@
       ],
       "weight": 0.5,
       "priority": "low"
+    },
+    "rare-case-catalogue": {
+      "tags": [
+        "qc",
+        "edge",
+        "network",
+        "payment",
+        "offline",
+        "retry",
+        "race"
+      ],
+      "weight": 0.7,
+      "priority": "medium"
     }
   },
   "rules": {
@@ -424,6 +476,91 @@
         "debug",
         "flaky",
         "gotcha"
+      ],
+      "weight": 0.9
+    },
+    "07-project-brief.md": {
+      "tags": [
+        "purpose",
+        "overview",
+        "structure",
+        "entry",
+        "identity",
+        "brief"
+      ],
+      "weight": 0.5
+    },
+    "08-system-patterns.md": {
+      "tags": [
+        "endpoint",
+        "route",
+        "api",
+        "handler",
+        "model",
+        "schema",
+        "migration",
+        "database",
+        "db",
+        "queue",
+        "job",
+        "service",
+        "flag"
+      ],
+      "weight": 0.8
+    },
+    "09-active-context.md": {
+      "tags": [
+        "branch",
+        "todo",
+        "current",
+        "recent",
+        "activity"
+      ],
+      "weight": 0.4
+    },
+    "10-security.md": {
+      "tags": [
+        "security",
+        "auth",
+        "secret",
+        "token",
+        "crypto",
+        "permission",
+        "cors",
+        "infra"
+      ],
+      "weight": 0.8
+    },
+    "11-product-context.md": {
+      "tags": [
+        "product",
+        "user",
+        "customer",
+        "feature",
+        "need"
+      ],
+      "weight": 0.5
+    },
+    "12-progress.md": {
+      "tags": [
+        "progress",
+        "next",
+        "status",
+        "roadmap",
+        "milestone"
+      ],
+      "weight": 0.5
+    },
+    "13-errors.md": {
+      "tags": [
+        "bug",
+        "fix",
+        "error",
+        "fail",
+        "broken",
+        "debug",
+        "flaky",
+        "pitfall"
       ],
       "weight": 0.9
     }

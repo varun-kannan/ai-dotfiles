@@ -5,15 +5,28 @@ Projects are set up and kept current automatically: at Claude Code session start
 on each prompt, on cd in zsh, and after git clone, checkout and merge. These
 commands are for looking and for overrides.
 
-    harness status [DIR]            what the engine sees and has done here
-    harness doctor [DIR]            session-start token load against the caps, install health (exit 1 on a failure)
+    harness status [--all] [DIR]    what the engine sees and has done here, memory freshness, or list projects
+    harness doctor [DIR]            session-start token load and context caps, memory freshness, install health (exit 1 on a failure)
+    harness tokens [--project PATH] [--since 7d] [--compare YYYY-MM-DD] [--json]
+                                    measured tokens per project from Claude Code transcripts (numbers only)
     harness trust [DIR]             this repo is yours: the engine may write AGENTS.md and CLAUDE.md and run fieldbook
     harness untrust [DIR]           back to local mode: nothing git tracks is touched
-    harness init [DIR]              set a project up now, even if the engine declined or you removed the block
+    harness exclude PATH            keep the engine and the commit gate out of PATH (owner terminal only)
+    harness confirm [DIR]           confirm harness-exclude lines and DIR's .harness/config.json for the
+                                    commit gate, which waits for the owner (owner terminal only)
+    harness init [--all] [DIR]      set one project up now, or every project under DIR
     harness remove [DIR]            delete what the engine wrote here and keep it out (.harness-skip)
     harness plan --task TEXT [DIR]  which rules, skills, agents and memory fit a task
+    harness review [--status] [DIR] QC and security review of what is staged (--status: read the stamp only)
+    harness review --accept ID[,ID] | --accept-all [DIR]
+                                    accept the risk of open review findings as the owner (asks to confirm)
+    harness review --repair-ledger [DIR]
+                                    put the review ledger and its copy under ~/.ai-rules back in step (owner)
     harness eval                    decision engine report from labelled outcomes
     harness learn                   label outcomes, refit weights, rebuild calibration
+    harness context QUERY|AREA [--cwd DIR] [--budget N]   the .harness/ sections a query or area points to
+    harness context --full | --build [--cwd DIR]          every indexed section with its size, or rebuild the index
+    harness context --eval          the context mapper's (would-)send against what Claude read, next to the pointer note
     harness auto [--trigger T] [--cwd DIR] what the triggers run (T: session, prompt, cd, git or manual, the default); prints nothing
 
 A git repo is set up in local mode unless you trust it. Nothing inside a repo can
@@ -25,7 +38,8 @@ Keep it out of one project with a .harness-skip file, or a line in ~/.ai-rules/h
 init and trust respect both: they set nothing up while the engine is off or the project is listed.
 
 Exit: 0 done; 1 a check or a write failed, or init could not set the project up and says why
-(skipped, busy); 3 usage error,
+(skipped, busy); review: 1 the stamp blocks the commit or no valid stamp came back, 2 Claude Code
+cannot run it; 3 usage error,
 no project here, or init refused (engine off, project excluded). status exits 0 when there is
 no project; trust and untrust exit 0 when they record the change but may not set the project up
 now, and say why.
@@ -44,10 +58,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import engine  # noqa: E402
-from engine import decide, doctor, generate, outcomes, project, safefs  # noqa: E402
+from engine import decide, doctor, generate, mapper, memory, outcomes, project, review, token_usage  # noqa: E402
 
 
-OPTIONS = {"plan": ("--task",), "auto": ("--trigger", "--cwd")}
+OPTIONS = {"plan": ("--task",), "auto": ("--trigger", "--cwd", "--previous-head"),
+           "status": ("--all",), "init": ("--all",), "excluded": ("--cwd", "--gate"),
+           "tokens": ("--project", "--since", "--compare", "--json"), "review": ("--status", "--accept", "--accept-all", "--repair-ledger"),
+           "context": ("--full", "--eval", "--build", "--cwd", "--budget")}
+FLAGS = ("--all", "--json", "--status", "--full", "--eval", "--build", "--gate", "--accept-all", "--repair-ledger")
 FAILED_ACTIONS = ("unsafe", "damaged", "skipped", "busy", "error")
 
 
@@ -64,6 +82,10 @@ def parse(cmd, args):
         if a == "--":
             positional += args[i + 1:]
             break
+        if a in FLAGS and a in allowed:
+            options[a] = True
+            i += 1
+            continue
         if a.split("=", 1)[0] in allowed and "=" in a:
             options[a.split("=", 1)[0]] = a.split("=", 1)[1]
             i += 1
@@ -78,8 +100,8 @@ def parse(cmd, args):
         else:
             positional.append(a)
             i += 1
-    limit = 0 if cmd in ("eval", "learn", "auto") else 1
-    if len(positional) > limit:
+    limit = 0 if cmd in ("eval", "learn", "auto", "excluded", "tokens") else 1
+    if len(positional) > limit and cmd != "context":       # a context query is free text
         raise Usage("too many arguments for %s" % cmd)
     return positional, options
 
@@ -91,35 +113,100 @@ def _folder(positional):
     return target
 
 
+def owner_record(cmd, target):
+    """harness exclude and harness confirm: what only the owner, in a terminal, may tell the gate."""
+    ok, why = review.owner_terminal()
+    if not ok:
+        print("harness %s: only the owner may run this, in a terminal, and %s" % (cmd, why), file=sys.stderr)
+        return 3
+    shared = engine.SHARED
+    confirmed = project.load_confirmed(shared)
+    if cmd == "exclude":
+        line = str(project.canonical(target))
+        listed = shared / "harness-exclude"
+        lines = listed.read_text(encoding="utf-8").split("\n") if listed.exists() else []
+        if line not in (l.strip() for l in lines):
+            with open(listed, "a", encoding="utf-8") as fh:
+                fh.write(("" if not lines or lines[-1] == "" else "\n") + line + "\n")
+        confirmed["exclude"] = sorted(set(confirmed["exclude"]) | {project.line_hash(line)})
+        project.save_confirmed(shared, confirmed)
+        print("excluded and confirmed: %s" % line)
+        return 0
+    lines = project.pending_excludes(shared)
+    pending = ["harness-exclude line: %s" % memory.clean(l, 300) for l in lines]
+    repo = project.enclosing_repo(target)
+    config_key = config_hash = None
+    if repo is not None:
+        config_key = str(project.canonical(repo))
+        config_hash = project.file_hash(Path(repo) / ".harness" / "config.json")
+        if config_hash and confirmed["config"].get(config_key) != config_hash:
+            text = (Path(repo) / ".harness" / "config.json").read_text(encoding="utf-8", errors="replace")
+            pending.append("%s/.harness/config.json:\n%s" % (config_key, "\n".join(
+                "    " + memory.clean(l, 200) for l in text.splitlines()[:40])))
+    if not pending:
+        print("nothing waits for confirmation")
+        return 0
+    print("The commit gate waits for you on:\n" + "\n".join("  " + p for p in pending))
+    try:
+        answer = input("Confirm all of these? [y/N] ")
+    except EOFError:
+        answer = ""
+    if answer.strip().lower() not in ("y", "yes"):
+        print("nothing confirmed")
+        return 1
+    # Only what was shown: a line added while the question was open stays pending.
+    confirmed["exclude"] = sorted(set(confirmed["exclude"]) | {project.line_hash(l) for l in lines})
+    if config_hash:
+        confirmed["config"][config_key] = config_hash
+    project.save_confirmed(shared, confirmed)
+    print("confirmed")
+    return 0
+
+
 def status(root, why):
     state = generate._load(generate._state_path(root), {})
-    excluded = project.is_excluded(root, project.load_excludes(engine.SHARED / "harness-exclude"))
+    excluded = project.is_excluded(root, project.engine_excludes(engine.SHARED))
     repo = project.enclosing_repo(root)
     trusted = generate.is_trusted(root)
     print("project   %s (%s)" % (root, why))
     print("excluded  %s" % ("yes" if excluded else "no"))
     print("mode      %s" % ("full (no git yet)" if repo is None else
+                            "full (trusted (clone from trusted owner))" if trusted and state.get("trust_reason") == "clone from trusted owner" else
                             "full (trusted)" if trusted else
                             "local: nothing git tracks is touched. Run `harness trust` if this repo is yours"))
     print("state     %s" % ("you removed the block; the engine stays out until `harness init`" if state.get("removed") else
                             "skipped: %s" % (state.get("blocked_why") or state["blocked"]) if state.get("blocked") else
-                            "set up" if state.get("setup") else
+                            "set up" if generate.status_setup(root, state) else
                             "undecided; asked again later" if state.get("abstained") else
                             "not treated as a project yet" if state.get("declined") else "not set up yet"))
     print("stack     %s" % (", ".join(project.detect_tags(root)) or "none detected"))
     for k, v in project.detect_commands(root).items():
         print("command   %s: %s" % (k, v))
-    memory = ("fieldbook" if generate._has_fieldbook(root) else
-              ".harness/decisions.md" if safefs.exists(root, root / ".harness" / "decisions.md") else "none yet")
-    print("memory    %s" % memory)
+    for _, text in doctor.memory_lines(root, state, doctor.fieldbook_status(root, state)):
+        print("memory    %s" % text)
     if engine.harness_off():
         print("engine    switched off (~/.ai-rules/harness.off or AI_HARNESS_OFF=1)")
 
 
+def _all_line(root, want):
+    """Print one status --all line; True when the repo's git hooks are from an older release."""
+    excluded = project.is_excluded(root, project.engine_excludes(engine.SHARED))
+    state = generate._load_state(root)
+    repo = project.enclosing_repo(root)
+    mode = "full" if repo is None or generate.is_trusted(root) else "local"
+    label = "removed" if state.get("removed") else "set-up" if state.get("setup") else "not-set-up"
+    hooks = doctor.repo_hooks(repo, want)[0] if repo is not None else "none"
+    print("%s\tmode=%s\tstate=%s\texcluded=%s\thooks=%s" %
+          (root, mode, label, "yes" if excluded else "no",
+           {"current": "yes", "none": "no"}.get(hooks, hooks)))
+    return hooks == "stale" and not excluded
+
+
 def _report(r, root):
-    print("%s: %s%s" % (r["action"], root, " (%s mode)" % r["mode"] if r.get("mode") else ""))
+    print("%s: %s%s" % (r["action"], memory.clean(str(root), 300),
+                         " (%s mode)" % memory.clean(r["mode"], 40) if r.get("mode") else ""))
     for note in r["notes"]:
-        print("  " + note)
+        print("  " + memory.clean(note, 500))
     return 1 if r["action"] in FAILED_ACTIONS else 0
 
 
@@ -131,11 +218,50 @@ def _blocked(root, init=False):
     """
     if engine.harness_off():
         return "the engine is switched off (~/.ai-rules/harness.off or AI_HARNESS_OFF=1)"
-    if project.is_excluded(root, project.load_excludes(engine.SHARED / "harness-exclude"), skip_file=False):
-        return "%s is listed in ~/.ai-rules/harness-exclude; remove that line first" % root
+    if project.is_excluded(root, project.engine_excludes(engine.SHARED), skip_file=False):
+        return "%s is listed in ~/.ai-rules/harness-exclude or engine-skip; remove that line first" % root
     if not init and generate.skip_file_holds(root):
         return "%s has a .harness-skip file; run `harness init` to let the engine back in" % root
     return None
+
+
+def context(words, options):
+    if options.get("--eval"):
+        print(json.dumps(mapper.evaluate(), indent=2))
+        return 0
+    try:
+        budget = int(options.get("--budget", mapper.DEFAULT_BUDGET))
+    except ValueError:
+        raise Usage("--budget takes a number of tokens")
+    text = " ".join(words).strip()
+    if not (options.get("--full") or options.get("--build") or text):
+        raise Usage("context needs a query or area, --full, --build or --eval")
+    cwd = os.path.abspath(options.get("--cwd", os.getcwd()))
+    os.chdir("/")
+    root, why = project.locate(cwd)
+    if root is None:
+        print("no project here: %s" % why, file=sys.stderr)
+        return 3
+    if _blocked(root):                  # building writes .harness/index/ into the project
+        print("harness: %s" % _blocked(root), file=sys.stderr)
+        return 3
+    if not generate.index_allowed(root):
+        print("harness: %s is not a repository you trust (`harness trust`) or a folder the engine saw empty first; "
+              "no index built" % memory.clean(str(root), 300), file=sys.stderr)
+        return 3
+    stats = mapper.build(root)
+    if not stats.get("built"):
+        print("no index for %s: %s" % (root, stats.get("why")), file=sys.stderr)
+        return 1
+    if options.get("--build"):
+        print("indexed %d sections from %d files in %.0f ms (%d files re-read, %d removed)"
+              % (stats["cards"], stats["files"], stats["ms"], stats["reindexed"], stats["removed"]))
+        return 0
+    if options.get("--full"):
+        print(mapper.render_full(root) or "nothing indexed in %s/.harness yet" % root)
+        return 0
+    print(mapper.render(mapper.focus(root, text, budget)) or "nothing in the index matches: %s" % text)
+    return 0
 
 
 def main(argv):
@@ -143,11 +269,14 @@ def main(argv):
         print(__doc__.strip())
         return 0
     cmd, args = argv[0], argv[1:]
-    if cmd not in ("status", "doctor", "trust", "untrust", "init", "remove", "plan", "eval", "learn", "auto"):
+    if cmd not in ("status", "doctor", "trust", "untrust", "init", "remove", "plan", "eval", "learn", "auto", "excluded",
+                   "tokens", "review", "context", "confirm", "exclude"):
         print("harness: unknown command %r; `harness help` lists them" % cmd, file=sys.stderr)
         return 3
     try:
         positional, options = parse(cmd, args)
+        if cmd == "exclude" and len(positional) != 1:
+            raise Usage("exclude takes one PATH")
 
         if cmd == "auto":
             trigger = options.get("--trigger", "manual")
@@ -156,8 +285,27 @@ def main(argv):
                 return 3
             cwd = os.path.abspath(options.get("--cwd", os.getcwd()))
             os.chdir("/")        # never work from inside a folder that may be hostile
-            generate.auto(cwd, trigger)
+            generate.auto(cwd, trigger, options.get("--previous-head"))
             return 0
+
+        if cmd == "excluded":
+            cwd = os.path.abspath(options.get("--cwd", os.getcwd()))
+            if options.get("--gate"):
+                # For the git pre-commit hook, judged on the repository as the review gate judges it
+                # (one outside your home folder too): 0 listed in harness-exclude (skip everything),
+                # 4 a .harness-skip that is yours (skip the hygiene scan; secrets, conflict markers
+                # and findings in the review ledger still block), 1 neither.
+                top = review.toplevel(cwd)
+                if top is None:
+                    return 1
+                return {"listed": 0, "skip": 4}.get(review.gate_exclusion(top), 1)
+            root, _ = project.locate(cwd)
+            patterns = project.load_excludes(engine.SHARED / "harness-exclude")
+            if root is None:
+                # No project here (a worktree under a hidden folder, say), but the checkout can
+                # still belong to an excluded repository, and the git hooks ask this question.
+                return 0 if project.is_excluded(cwd, patterns, skip_file=False) else 1
+            return 0 if project.is_excluded(root, patterns) else 1
 
         if cmd == "learn":
             print("labelled %d new outcomes" % outcomes.label())
@@ -169,15 +317,72 @@ def main(argv):
             print(json.dumps(decide.evaluate(), indent=2))
             return 0
 
-        target = _folder(positional)
+        if cmd == "tokens":
+            # Without --since, a comparison looks at every session so both sides of the date are there.
+            since = options.get("--since") or (None if options.get("--compare") else "30d")
+            try:
+                print(token_usage.report(options.get("--project"), since, options.get("--compare"), bool(options.get("--json"))))
+            except token_usage.Usage as exc:
+                raise Usage(str(exc))
+            return 0
+
+        if cmd == "context":
+            return context(positional, options)
+
+        if options.get("--all") and not positional:
+            targets = sorted({child for child in Path.home().iterdir()
+                              if child.is_dir() and child.name.lower() in project.HOME_CONTAINERS})
+            if not targets:
+                targets = [Path.home() / "Documents"]
+        else:
+            targets = [Path(_folder(positional))]
+        target = str(targets[0])
         os.chdir("/")
     except Usage as exc:
         print("harness: %s" % exc, file=sys.stderr)
         return 3
 
+    if cmd in ("confirm", "exclude"):
+        return owner_record(cmd, target)
+
+    if cmd == "review":
+        ids = options.get("--accept")
+        return review.cli(target, status_only=bool(options.get("--status")),
+                          accept_ids=[i for i in ids.split(",") if i.strip()] if ids is not None else None,
+                          accept_all=bool(options.get("--accept-all")),
+                          repair=bool(options.get("--repair-ledger")))
+
     if cmd == "doctor":
         lines, failed = doctor.run(target)
         print("\n".join(lines))
+        return 1 if failed else 0
+
+    if options.get("--all"):
+        roots = []
+        for scan_root in targets:
+            if scan_root.is_dir():
+                roots.extend(root for root in project.discover(scan_root) if root not in roots)
+        if cmd == "status":
+            if not roots:
+                print("no projects found under %s; name a folder: harness status --all DIR"
+                      % ", ".join(str(t) for t in targets))
+                return 0
+            want = doctor.release_hooks()
+            stale = [found for found in sorted(roots) if _all_line(found, want)]
+            for scan_root in targets:
+                top = project.canonical(scan_root) if scan_root.is_dir() else scan_root
+                if any(top == found or top in found.parents for found in stale):
+                    print("hooks=stale: git hooks from an older release; update them with: %s"
+                          % doctor.update_hooks_command(scan_root))
+            return 0
+        failed = False
+        patterns = project.engine_excludes(engine.SHARED)
+        for found in roots:
+            if project.is_excluded(found, patterns):
+                print("skip: %s (excluded)" % found)
+                continue
+            result = generate.setup(found, "manual", force=True)
+            failed = bool(_report(result, found)) or failed
         return 1 if failed else 0
 
     root, why = project.locate(target)
@@ -200,7 +405,11 @@ def main(argv):
         status(root, why)
         return 0
     if cmd == "remove":
-        done = generate.remove(root)
+        try:
+            done = generate.remove(root)
+        except ValueError as e:          # an excluded repository is never written, not even to opt it out
+            print("harness: %s" % e, file=sys.stderr)
+            return 3
         print("\n".join(("done     " if " written" in x else "removed  ") + x if not x.startswith("FAILED") else x
                         for x in done) or "nothing to remove")
         return 1 if any(x.startswith("FAILED") for x in done) else 0
@@ -209,13 +418,24 @@ def main(argv):
         if repo is None:
             print("%s is not in a git repository, so there is nothing to trust: a folder without git is always in full mode" % root)
             return 0
+        repo = project.trust_target(root, repo)
         changed = generate.trust(repo) if cmd == "trust" else generate.untrust(repo)
         word = "trusted" if cmd == "trust" else "not trusted"
         print(("%s: %s" % ("trusted" if cmd == "trust" else "no longer trusted", repo)) if changed else "already %s: %s" % (word, repo))
+        if cmd == "trust" and review.owner_terminal()[0]:
+            # Typed by the owner in a terminal: the commit gate honours it even while a Claude Code
+            # session that started before it is open (engine/review.py confirmed_lines).
+            listed = engine.SHARED / "trusted"
+            for line in (listed.read_text(encoding="utf-8").split("\n") if listed.exists() else []):
+                if line.partition("\t")[0].strip() == str(project.canonical(repo)):
+                    review.owner_confirm("trusted", line)
         if _blocked(root):
             print("  not set up now: %s" % _blocked(root))
             return 0
-        return _report(generate.setup(root, "manual"), root)
+        # The change is recorded; a setup that is skipped or busy now is said, not a failure.
+        result = generate.setup(root, "manual")
+        _report(result, root)
+        return 1 if result["action"] in ("unsafe", "damaged", "error") else 0
 
     # init
     why_not = _blocked(root, init=True)

@@ -7,7 +7,7 @@ SRC="$(cd "$AGENT_DIR/../.." && pwd)"
 PYTHON="${PYTHON:-$(command -v python3)}"
 
 mkdir -p "$HOME/.claude/hooks"
-for f in pre-write-guard.sh post-write-audit.sh prompt-route.py session-start.py; do
+for f in pre-write-guard.sh post-write-audit.sh prompt-route.py session-start.py project-lifecycle.py pre-commit-review.sh review-guard.sh; do
   install -m 0755 "$AGENT_DIR/hooks/$f" "$HOME/.claude/hooks/$f"
 done
 
@@ -19,6 +19,19 @@ for f in "$SRC"/agents/definitions/*.md; do
 done
 for f in "$SRC"/commands/*.md; do
   install -m 0644 "$f" "$HOME/.claude/commands/$(basename "$f")"
+done
+# Earlier releases shipped /context, /plan, /review and /design, names Claude Code uses itself.
+# A copy goes only when it is byte for byte one a kept release shipped; one you edited stays,
+# and doctor names it.
+for name in context plan review design; do
+  old="$HOME/.claude/commands/$name.md"
+  [ -f "$old" ] && [ ! -L "$old" ] || continue
+  for shipped in "${AI_RULES_HOME:-$HOME/.ai-rules}"/releases/*/commands/"$name.md"; do
+    if [ -f "$shipped" ] && cmp -s "$old" "$shipped"; then
+      rm -f "$old" && echo "  gone  command /$name (renamed /harness-$name)"
+      break
+    fi
+  done
 done
 echo "  ok    subagents: $(ls "$SRC"/agents/definitions/*.md | wc -l | tr -d ' '), commands: $(ls "$SRC"/commands/*.md | wc -l | tr -d ' ')"
 
@@ -84,7 +97,8 @@ if os.path.lexists(path):
     try:
         with open(path, encoding="utf-8-sig") as fh:
             raw = fh.read()
-        cfg = json.loads(raw, object_pairs_hook=unique_keys, parse_float=Number) if raw.strip() else {}
+        cfg = json.loads(raw, object_pairs_hook=unique_keys, parse_float=Number,
+                         parse_int=Number) if raw.strip() else {}
     except Duplicate as exc:
         leave("the key %s appears more than once in one object, and only the last would be kept"
               % json.dumps(exc.args[0]))
@@ -102,7 +116,8 @@ if isinstance(cfg.get("permissions"), dict) and "allow" in cfg["permissions"] an
     leave('"permissions.allow" is not a list')
 if "hooks" in cfg and not isinstance(cfg["hooks"], dict):
     leave('"hooks" is not an object')
-for event in ("PreToolUse", "PostToolUse", "UserPromptSubmit", "SessionStart"):
+for event in ("PreToolUse", "PostToolUse", "UserPromptSubmit", "SessionStart", "PreCompact", "Stop", "SubagentStart",
+              "SessionEnd", "ConfigChange"):
     if isinstance(cfg.get("hooks"), dict) and event in cfg["hooks"] and not isinstance(cfg["hooks"][event], list):
         leave('"hooks.%s" is not a list' % event)
 
@@ -137,11 +152,26 @@ def ours(command, script_path):
     return want == os.path.realpath(os.path.normpath(os.path.expanduser(os.path.expandvars(parts[0]))))
 
 
+registered = set()
 for event, matcher, script, timeout in [
     ("PreToolUse",  "Write|Edit|NotebookEdit", "pre-write-guard.sh",  15),
+    ("PreToolUse",  "Bash|PowerShell|Monitor", "pre-commit-review.sh", 30),
     ("PostToolUse", "Write|Edit",              "post-write-audit.sh", 20),
     ("UserPromptSubmit", None,                 "prompt-route.py",     10),  # no matcher support
     ("SessionStart", None,                     "session-start.py",    30),
+    ("PostToolUse", "Write|Edit|NotebookEdit", "project-lifecycle.py", 5),
+    ("PreCompact", None,                       "project-lifecycle.py", 5),
+    ("Stop", None,                             "project-lifecycle.py", 5),
+    ("SubagentStart", None,                    "project-lifecycle.py", 5),
+    # The commit gate's own files and records (engine/review.py event_hook).
+    ("PreToolUse",  "Write|Edit|NotebookEdit", "review-guard.sh",     10),
+    # MCP command tools bypass the Bash hook. The guard lets data-only MCP calls pass.
+    ("PreToolUse",  "^mcp__.*$",                 "review-guard.sh",  10),
+    ("ConfigChange", "project_settings|local_settings", "review-guard.sh", 10),
+    ("PostToolUse", "Write|Edit",              "review-guard.sh",     20),
+    ("SessionStart", None,                     "review-guard.sh",     20),
+    ("Stop", None,                             "review-guard.sh",     20),
+    ("SessionEnd", None,                       "review-guard.sh",     10),
 ]:
     script_path = os.path.join(dest, "hooks", script)
     # Python hooks run with the absolute interpreter, so a python3 planted in a repo
@@ -155,15 +185,19 @@ for event, matcher, script, timeout in [
             kept.append(group)
             continue
         entries = group.get("hooks") if isinstance(group.get("hooks"), list) else []
-        rest = [h for h in entries if not (isinstance(h, dict) and isinstance(h.get("command"), str)
-                                           and ours(h["command"], script_path))]
+        rest = [h for h in entries if (event, script) in registered or not (
+            isinstance(h, dict) and isinstance(h.get("command"), str) and ours(h["command"], script_path))]
         if rest or not entries:
             kept.append(dict(group, hooks=rest) if entries else group)
-    new = {"hooks": [{"type": "command", "command": command, "timeout": timeout}]}
+    entry = {"type": "command", "command": command, "timeout": timeout}
+    if event in ("PreToolUse", "ConfigChange"):
+        entry["onFailure"] = "block"
+    new = {"hooks": [entry]}
     if matcher:
         new["matcher"] = matcher
     kept.append(new)
     hooks[event] = kept
+    registered.add((event, script))
 cfg["hooks"] = hooks
 
 # settings.json can hold tokens: keep its mode, and default to private for a new file.
@@ -190,5 +224,5 @@ except OSError as exc:
     except OSError:
         pass
     leave("cannot write a new copy in %s (%s)" % (os.path.dirname(path), exc.strerror or exc))
-print("  ok    hooks (write guard, write audit, prompt-route, session-start), settings.json")
+print("  ok    hooks (write guard, write audit, prompt-route, session-start, project-lifecycle, pre-commit review), settings.json")
 PY
