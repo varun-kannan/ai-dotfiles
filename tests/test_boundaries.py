@@ -1859,8 +1859,10 @@ class RoundFiveInstaller(Installed):
             self.assertEqual(r.returncode, 0, r.stderr)
         hooks = json.loads((self.home / ".claude" / "settings.json").read_text())["hooks"]
         for event, groups in hooks.items():
-            commands = [h["command"] for g in groups for h in g["hooks"]]
-            self.assertEqual(len(commands), len(set(os.path.basename(c.split()[-1]) for c in commands)), event)
+            # The review guard is registered twice on PreToolUse (Write family, MCP tools): a
+            # script counts once per matcher.
+            commands = [(g.get("matcher"), h["command"]) for g in groups for h in g["hooks"]]
+            self.assertEqual(len(commands), len(set((m, os.path.basename(c.split()[-1])) for m, c in commands)), event)
 
     def test_more_bot_addresses_are_removed(self):
         hook = ROOT / "hooks" / "git" / "commit-msg"

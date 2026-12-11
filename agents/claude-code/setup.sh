@@ -104,7 +104,7 @@ if isinstance(cfg.get("permissions"), dict) and "allow" in cfg["permissions"] an
 if "hooks" in cfg and not isinstance(cfg["hooks"], dict):
     leave('"hooks" is not an object')
 for event in ("PreToolUse", "PostToolUse", "UserPromptSubmit", "SessionStart", "PreCompact", "Stop", "SubagentStart",
-              "SessionEnd"):
+              "SessionEnd", "ConfigChange"):
     if isinstance(cfg.get("hooks"), dict) and event in cfg["hooks"] and not isinstance(cfg["hooks"][event], list):
         leave('"hooks.%s" is not a list' % event)
 
@@ -139,9 +139,10 @@ def ours(command, script_path):
     return want == os.path.realpath(os.path.normpath(os.path.expanduser(os.path.expandvars(parts[0]))))
 
 
+registered = set()
 for event, matcher, script, timeout in [
     ("PreToolUse",  "Write|Edit|NotebookEdit", "pre-write-guard.sh",  15),
-    ("PreToolUse",  "Bash",                    "pre-commit-review.sh", 30),
+    ("PreToolUse",  "Bash|PowerShell|Monitor", "pre-commit-review.sh", 30),
     ("PostToolUse", "Write|Edit",              "post-write-audit.sh", 20),
     ("UserPromptSubmit", None,                 "prompt-route.py",     10),  # no matcher support
     ("SessionStart", None,                     "session-start.py",    30),
@@ -151,6 +152,9 @@ for event, matcher, script, timeout in [
     ("SubagentStart", None,                    "project-lifecycle.py", 5),
     # The commit gate's own files and records (engine/review.py event_hook).
     ("PreToolUse",  "Write|Edit|NotebookEdit", "review-guard.sh",     10),
+    # MCP command tools bypass the Bash hook. The guard lets data-only MCP calls pass.
+    ("PreToolUse",  "^mcp__.*$",                 "review-guard.sh",  10),
+    ("ConfigChange", "project_settings|local_settings", "review-guard.sh", 10),
     ("PostToolUse", "Write|Edit",              "review-guard.sh",     20),
     ("SessionStart", None,                     "review-guard.sh",     20),
     ("Stop", None,                             "review-guard.sh",     20),
@@ -168,17 +172,19 @@ for event, matcher, script, timeout in [
             kept.append(group)
             continue
         entries = group.get("hooks") if isinstance(group.get("hooks"), list) else []
-        rest = [h for h in entries if not (isinstance(h, dict) and isinstance(h.get("command"), str)
-                                           and ours(h["command"], script_path))]
+        rest = [h for h in entries if (event, script) in registered or not (
+            isinstance(h, dict) and isinstance(h.get("command"), str) and ours(h["command"], script_path))]
         if rest or not entries:
             kept.append(dict(group, hooks=rest) if entries else group)
-    new = {"hooks": [{"type": "command", "command": command, "timeout": timeout}]}
-    if event == "PreToolUse" and matcher == "Bash":
-        new["hooks"][0]["onFailure"] = "block"
+    entry = {"type": "command", "command": command, "timeout": timeout}
+    if event in ("PreToolUse", "ConfigChange"):
+        entry["onFailure"] = "block"
+    new = {"hooks": [entry]}
     if matcher:
         new["matcher"] = matcher
     kept.append(new)
     hooks[event] = kept
+    registered.add((event, script))
 cfg["hooks"] = hooks
 
 # settings.json can hold tokens: keep its mode, and default to private for a new file.

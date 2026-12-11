@@ -52,6 +52,15 @@ case "$input" in *" refs/heads/"*|*" refs/tags/"*|*" refs/replace/"*) ;; *) exit
 # ~/.ai-rules; no variable chooses them, so none can point the gate at an empty folder.
 SHARED='@AI_RULES_DIR@'
 case "$SHARED" in /*) ;; *) SHARED="$HOME/.ai-rules" ;; esac
+# AI_GATE_BYPASS counts only from the owner's own terminal outside Claude Code (engine
+# review.gate_bypass_allowed); without a working engine only the session check applies.
+bypass_ok() {
+  [ "${AI_GATE_BYPASS:-0}" = "1" ] || return 1
+  env | grep -q '^CLAUDE' && return 1
+  _bp='@AI_RULES_PYTHON@'; [ -x "$_bp" ] || _bp=/usr/bin/python3
+  { [ -x "$_bp" ] && [ -f "$SHARED/engine/review.py" ]; } || return 0
+  "$_bp" -I -c 'import sys; sys.path.insert(0, sys.argv[1]); from engine import review; sys.exit(0 if review.gate_bypass_allowed() else 1)' "$SHARED" 2>/dev/null
+}
 AI_RULES_HOME="$SHARED"; export AI_RULES_HOME
 
 # The updates that are judged: a new value (not a deletion) for a branch, a tag or a replace ref.
@@ -63,7 +72,7 @@ symbolic="$(printf '%s\n' "$input" | awk '$2 ~ /^ref:/ && ($3 ~ /^refs\/heads\//
 EXCL="$SHARED/bin/gate-excluded"
 [ -x "$EXCL" ] && "$EXCL" && exit 0
 
-if [ "${AI_GATE_BYPASS:-0}" = "1" ]; then
+if bypass_ok; then
   echo "reference-transaction: AI_GATE_BYPASS=1, so the commit gate did not check this update" >&2
   exit 0
 fi

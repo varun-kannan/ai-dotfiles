@@ -40,6 +40,7 @@ import tempfile
 import threading
 import time
 import traceback
+import unicodedata
 from pathlib import Path
 
 from . import SHARED, gitsafe, harness_off, project, safefs
@@ -1288,6 +1289,13 @@ def owner_terminal():
     return True, ""
 
 
+def gate_bypass_allowed():
+    """True only for an explicit bypass from the owner's terminal outside Claude Code."""
+    if os.environ.get("AI_GATE_BYPASS") != "1" or any(k.startswith("CLAUDE") for k in os.environ):
+        return False
+    return owner_terminal()[0]
+
+
 def accept(top, ids=(), everything=False, dry_run=False):
     """Mark the open ledger findings with these ids (a finding id such as S1, or a ledger key)
     accepted, or every open one. Records what the stamps hold first. Returns [(key, entry)].
@@ -1983,7 +1991,7 @@ VARIABLE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]
 # lives, a fake terminal) and holds even in an excluded repository; OWNER_LOCAL is about the
 # repository the command works in. gate-excluded may only be asked, with no argument but --cached.
 OWNER_GLOBAL = (r"harness-exclude|harness\.off|\.ai-rules/trusted|\bharness\s+(?:un)?trust\b|AI_GATE_BYPASS"
-                r"|\bAI_RULES_HOME[ \t]*=|\b(?:export|declare|typeset|readonly|local|unset|env)\b[^;&|\n]*\bAI_RULES_HOME\b"
+                r"|\b(?:AI_RULES_HOME|GIT_EXEC_PATH)[ \t]*=|\b(?:export|declare|typeset|readonly|local|unset|env)\b[^;&|\n]*\b(?:AI_RULES_HOME|GIT_EXEC_PATH)\b"
                 r"|\bopenpty\b|\bforkpty\b|\bimport\s+pty\b|\bpty\.spawn\b|\bnode-pty\b")
 OWNER_LOCAL = r"\breview\b.*--(?:accept|repair)|review-ledger|repair-ledger|ai-dotfiles-(?:approved|pushed)"
 OWNER_ONLY = re.compile(r"(?is)" + OWNER_GLOBAL + "|" + OWNER_LOCAL)
@@ -4092,7 +4100,7 @@ def hook(stdin, default_cwd=None):
     running out of time, hold the command back (the hook entry also blocks on failure)."""
     try:
         payload = json.load(stdin)
-        if not isinstance(payload, dict) or payload.get("tool_name") not in (None, "Bash"):
+        if not isinstance(payload, dict) or payload.get("tool_name") not in (None, "Bash", "PowerShell", "Monitor"):
             return 0
         command = (payload.get("tool_input") or {}).get("command")
         if not isinstance(command, str):
@@ -4276,10 +4284,11 @@ def _allow_note(command):
 
 # --- the Claude Code guard and recorder hook ----------------------------------------------------
 
-# Git config syntax that moves hooks: a hooksPath key (after a [core] header on the same line or
-# on its own line) or an [include] / [includeIf "..."] section, any letter case. A .gitmodules or
-# TOML `path = ...` outside such a section is not one.
-CONFIG_HOOK_TEXT = re.compile(r"(?im)^[ \t]*(?:\[[^\]\n]*\][ \t]*)?hookspath[ \t]*(?:=|$)|^[ \t]*\[[ \t]*include(?:if)?\b")
+# Written text is judged as git reads config (engine _config_runs_program): PROGRAM_KEY, and
+# pager.<command>, which also names a program.
+PAGER_KEY = re.compile(r"(?i)^pager\..+$")
+# Project settings keys that turn the guards off or point git and the gate elsewhere.
+SETTINGS_ENV = re.compile(r"^(?:GIT_CONFIG.*|GIT_DIR|GIT_EXEC_PATH|AI_GATE_BYPASS|AI_HYGIENE_SKIP)$")
 GIT_DIR_FILES = (LEDGER, "ai-dotfiles-approved-tree", "ai-dotfiles-pushed-scanned", "ai-dotfiles-scanned-commits",
                  "ai-dotfiles-clone-baseline")
 
@@ -4288,12 +4297,14 @@ _HOME_OWNER = {}
 
 
 def _home_owner_paths():
-    """Real paths of the owner's own setup that decides which checks run: the whole shared folder
-    (the gate's code, its releases, harness-exclude, trusted, the ledger copies), Claude Code's
-    settings and hooks, the git hook templates, and the global git config files."""
+    """Real paths of the owner's own setup that decides which checks run or what runs as the
+    owner: the whole shared folder (the gate's code, its releases, harness-exclude, trusted, the
+    ledger copies), Claude Code's settings, hooks, agents, commands and session environment, the
+    shell startup files, fieldbook's program, the git hook templates and the global git config."""
     home = os.path.expanduser("~")
     xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
-    key = (home, str(SHARED), xdg, os.environ.get("GIT_CONFIG_GLOBAL"))
+    key = (home, str(SHARED), xdg, os.environ.get("GIT_CONFIG_GLOBAL"), os.environ.get("ZDOTDIR"),
+           os.environ.get("CLAUDE_ENV_FILE"))
     if key not in _HOME_OWNER:
         _HOME_OWNER.clear()
         _HOME_OWNER[key] = _read_home_owner_paths(home, xdg)
@@ -4301,9 +4312,28 @@ def _home_owner_paths():
 
 
 def _read_home_owner_paths(home, xdg):
-    folders = [str(SHARED), os.path.join(home, ".ai-rules"), os.path.join(home, ".claude", "hooks"),
+    claude = os.path.join(home, ".claude")
+    folders = [str(SHARED), os.path.join(home, ".ai-rules"), os.path.join(claude, "hooks"),
+               os.path.join(claude, "agents"), os.path.join(claude, "commands"),
+               os.path.join(claude, "session-env"), os.path.join(home, ".fieldbook", "bin"),
                os.path.join(home, ".git-templates")]
-    files = [os.path.join(home, ".gitconfig"), os.path.join(xdg, "git", "config")]
+    zdot = os.path.expanduser(os.environ.get("ZDOTDIR") or home)
+    files = [os.path.join(home, ".gitconfig"), os.path.join(xdg, "git", "config"),
+             os.path.join(home, ".claude.json"), os.path.join(home, ".bashrc"),
+             os.path.join(home, ".bash_profile"), os.path.join(home, ".profile"),
+             os.path.join(zdot, ".zshrc"), os.path.join(zdot, ".zshenv"), os.path.join(zdot, ".zprofile")]
+    import glob
+    files += glob.glob(os.path.join(claude, "settings*.json"))[:50]
+    # The ai-dotfiles checkout install.sh ran from: what it installs becomes the hooks and the
+    # gate at the next update. Its other worktrees are separate folders and stay editable.
+    for record in ("source", os.path.join("data", "source-checkout")):
+        source = (safefs.read_small(os.path.join(str(SHARED), record), 4096) or b"").decode("utf-8", "replace").strip()
+        if os.path.isabs(source):
+            folders += [os.path.join(source, n) for n in ("agents", "bin", "config", "engine", "hooks", "rules",
+                                                           "shell", "skills")]
+            files.append(os.path.join(source, "install.sh"))
+    if os.environ.get("CLAUDE_ENV_FILE"):
+        files.append(os.path.expanduser(os.environ["CLAUDE_ENV_FILE"]))
     if os.environ.get("GIT_CONFIG_GLOBAL"):
         files.append(os.path.expanduser(os.environ["GIT_CONFIG_GLOBAL"]))
     try:
@@ -4313,7 +4343,59 @@ def _read_home_owner_paths(home, xdg):
     except Exception:
         pass
     return ([os.path.realpath(f) for f in folders], [os.path.realpath(f) for f in files],
-            os.path.realpath(os.path.join(home, ".claude")))
+            os.path.realpath(claude))
+
+
+def _folder_ids(folders):
+    """(st_dev, st_ino) of each owner folder that exists."""
+    ids = set()
+    for f in folders:
+        try:
+            st = os.stat(f)
+        except OSError:
+            continue
+        ids.add((st.st_dev, st.st_ino))
+    return ids
+
+
+def _inside_by_identity(path, ids):
+    """Whether the nearest existing folder of path, or a folder above it, is one of ids. The file
+    system decides, not the spelling: on a case-insensitive volume a name with U+212A or U+017F,
+    or in another normalization form, is the same folder."""
+    current = os.path.dirname(path)
+    while True:
+        try:
+            st = os.stat(current)
+        except OSError:
+            st = None
+        if st is not None and (st.st_dev, st.st_ino) in ids:
+            return True
+        parent = os.path.dirname(current)
+        if parent == current:
+            return False
+        current = parent
+
+
+def _named(path, folder, names):
+    """True when path, as written or with links followed, is one of names in a folder named
+    folder (any letter case)."""
+    try:
+        written = os.path.abspath(os.path.expanduser(str(path)))
+        real = os.path.realpath(written)
+    except (OSError, ValueError):
+        return True
+    for p in (written, real):
+        name = unicodedata.normalize("NFC", os.path.basename(p)).casefold()
+        parent = unicodedata.normalize("NFC", os.path.basename(os.path.dirname(p))).casefold()
+        if parent == folder and name in names:
+            return True
+    return False
+
+
+def _project_settings(path):
+    """True for a .claude/settings.json or settings.local.json: Claude Code reads its env, hooks
+    and disableAllHooks."""
+    return _named(path, ".claude", ("settings.json", "settings.local.json"))
 
 
 def _git_dir_part(real):
@@ -4331,12 +4413,14 @@ def _git_dir_part(real):
     return None
 
 
-def owner_file(path):
+def owner_file(path, project_settings=True):
     """True for a file only the owner changes, links followed: anything under ~/.ai-rules (the
     gate's code and releases, harness-exclude, trusted, harness.off, the ledger copies), Claude
-    Code's settings*.json and hooks, ~/.git-templates, the global and XDG git config, and in any
-    git folder its config, its hooks and the gate's own files (the review ledger, the approved
-    tree, the scanned-commit records)."""
+    Code's settings*.json, ~/.claude.json, hooks, agents, commands and session-env, the shell
+    startup files, ~/.fieldbook/bin, ~/.git-templates, the global and XDG git config, in any git
+    folder its config, its hooks and the gate's own files (the review ledger, the approved tree,
+    the scanned-commit records), and with project_settings a project's .claude/settings*.json
+    (the Write guard judges those by content instead). Folders are compared by file identity."""
     try:
         written = os.path.abspath(os.path.expanduser(str(path)))
         real = os.path.realpath(written)
@@ -4356,21 +4440,26 @@ def owner_file(path):
     def below(a, b):
         return a.casefold().startswith(b.rstrip("/").casefold() + "/")
 
+    ids = _folder_ids(folders + home_folders)
     for p in (real, written):
         if any(same(p, f) for f in files) or any(same(p, f) or below(p, f) for f in folders + home_folders):
             return True
-    if same(os.path.dirname(real), claude) and re.match(r"(?i)^settings.*\.json$", os.path.basename(real)):
+        if _inside_by_identity(p, ids):
+            return True
+        if same(os.path.dirname(p), claude) and re.match(r"(?i)^settings.*\.json$", os.path.basename(p)):
+            return True
+    if project_settings and _project_settings(written):
+        return True
+    # A repository's gate settings: a session that loosens them would commit past its own gate.
+    if _named(written, ".harness", ("config.json",)):
         return True
     try:
         linked = os.stat(real).st_nlink > 1
     except OSError:
         linked = False
     if linked:
-        # A second hard link to Claude Code's settings, or to the hooks or config of the git
-        # folder of a repository the file sits in, is the same file under another name.
-        import glob
-        if any(same(real, f) for f in glob.glob(os.path.join(claude, "settings*.json"))):
-            return True
+        # A second hard link to the hooks or config of the git folder of a repository the file
+        # sits in is the same file under another name (one to an owner file is found above).
         if any(same(real, f) for f in _linked_git_files(os.path.dirname(real))):
             return True
     # Letter case is ignored throughout: on a case-insensitive volume .Git/Config is .git/config.
@@ -4418,39 +4507,94 @@ def _record_here(cwd):
 
 
 def event_hook(stdin):
-    """The Claude Code hook for Write and Edit, SessionStart, Stop and SessionEnd. Before a Write
-    or Edit: hold back one on a file only the owner changes (owner_file); no Bash hook sees those
-    tools. After one under .harness/reviews: record the stamp in the ledger at once. At session
-    start: record what harness-exclude and trusted hold (confirmed_lines) and read the stamps;
-    at each stop the same, at session end forget the session. Exit 2 holds the tool call."""
+    """The Claude Code hook for Write, Edit and NotebookEdit, command-running MCP tools,
+    ConfigChange, SessionStart, Stop and SessionEnd. Before a Write or Edit: hold back one on a
+    file only the owner changes (owner_file), a project settings change that turns the guards off
+    (_unsafe_settings), or text git would read as config that runs a program; no Bash hook sees
+    those tools. Before an MCP tool that runs a command in a terminal: hold it. On a project or
+    local settings change: block the reload when it turns the guards off. After a write under
+    .harness/reviews: record the stamp in the ledger at once. At session start: record what
+    harness-exclude and trusted hold (confirmed_lines), read the stamps and name project
+    settings that turn the guards off; at each stop the same, at session end forget the session.
+    Exit 2 holds the tool call or the reload, and so does an error while judging one."""
+    event = None
     try:
         payload = json.load(stdin)
     except (ValueError, UnicodeDecodeError):
-        return 0
+        return 2
     if not isinstance(payload, dict):
-        return 0
+        return 2
     event = payload.get("hook_event_name")
     tool = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
     cwd = payload.get("cwd") if isinstance(payload.get("cwd"), str) else None
     sid = payload.get("session_id")
     try:
         if event == "PreToolUse":
-            texts = [tool.get(k) for k in ("content", "new_string", "new_source")]
-            texts += [e.get("new_string") for e in tool.get("edits") or () if isinstance(e, dict)]
-            if any(isinstance(t, str) and CONFIG_HOOK_TEXT.search(t) for t in texts):
-                sys.stderr.write("Held back: the new text sets core.hooksPath or a config include ([include] or "
-                                 "[includeIf]) in git config syntax, which a git config setting could then load to "
-                                 "change which hooks git runs. Only the owner makes that change, in a terminal.\n")
+            name = payload.get("tool_name")
+            if isinstance(name, str) and name.startswith("mcp__"):
+                command_keys = ("command", "commands", "script", "shell", "code")
+                # The owner's MCP servers name their tools; a read_, list_ or get_ tool without a
+                # command field only reads (reading the terminal panel runs nothing).
+                reads = re.match(r"(?i)^(?:read|list|get)_", name.rsplit("__", 1)[-1]) is not None
+                terminal = "terminal" in name.casefold() and not reads
+                command_input = any(k in tool for k in command_keys)
+                if terminal or command_input:
+                    sys.stderr.write("Held back: %s can run a command where the Claude Code command guard does not "
+                                     "see it. Use the Bash tool, or ask the owner to run it.\n" % _plain(name, 100))
+                    return 2
+                return 0
+            value = tool.get("file_path") if isinstance(tool.get("file_path"), str) else tool.get("notebook_path")
+            target = None
+            if isinstance(value, str) and value:
+                expanded = os.path.expanduser(value)
+                target = expanded if os.path.isabs(expanded) else os.path.join(cwd or "/", expanded)
+            # Where the path leads now, links resolved; checked again at the end (see below).
+            first = os.path.realpath(target) if target is not None else None
+            after = _text_after(target, tool)
+            texts = [t for t in (after, tool.get("new_string"), tool.get("new_source")) if isinstance(t, str)]
+            if any(_config_runs_program(t) for t in texts):
+                sys.stderr.write("Held back: the new text is git config that loads another config file or names a "
+                                 "program git runs (hooksPath, include, fsmonitor, an alias with !, a filter, pager, "
+                                 "editor, credential helper and the like). Only the owner makes that change, in a "
+                                 "terminal.\n")
                 return 2
-            for key in ("file_path", "notebook_path", "path"):
-                value = tool.get(key)
-                if isinstance(value, str) and value and owner_file(value if os.path.isabs(value)
-                                                                  else os.path.join(cwd or "/", value)):
-                    sys.stderr.write("Held back: %s is a file only the owner changes (anything under ~/.ai-rules, "
-                                     "Claude Code's settings and hooks, ~/.git-templates, the global git config, or a git "
-                                     "folder's config, hooks and the commit gate's records). Ask the owner to make this "
-                                     "change in a terminal. To lift a block yourself, fix the finding and review again "
-                                     "with /precommit.\n" % _plain(value, 300))
+            if target is None:
+                return 0
+            if owner_file(target, project_settings=False):
+                sys.stderr.write("Held back: %s is a file only the owner changes (anything under ~/.ai-rules, "
+                                 "Claude Code's settings, hooks, agents and commands, ~/.claude.json, the shell startup "
+                                 "files, ~/.git-templates, the global git config, or a git folder's config, hooks and "
+                                 "the commit gate's records). Ask the owner to make this change in a terminal. To lift "
+                                 "a block yourself, fix the finding and review again with /precommit.\n"
+                                 % _plain(value, 300))
+                return 2
+            if _project_settings(target):
+                why = _unsafe_settings(after, _read_file(target, 1 << 20))
+                if why:
+                    sys.stderr.write("Held back: this change to %s %s. Only the owner makes that change.\n"
+                                     % (_plain(value, 300), why))
+                    return 2
+            # A link on the path that changed while the guard looked may now lead to an owner
+            # file. A swap after the hook returns and before the tool writes stays out of reach.
+            if os.path.realpath(target) != first:
+                sys.stderr.write("Held back: %s changed where it leads while the guard checked it. Try again.\n"
+                                 % _plain(value, 300))
+                return 2
+            return 0
+        if event == "ConfigChange":
+            source = payload.get("source")
+            if source in ("project_settings", "local_settings"):
+                # file_path is optional in the hook input: without it, the file the source names.
+                path = payload.get("file_path")
+                if not isinstance(path, str):
+                    path = os.path.join(cwd or "/", ".claude", "settings.json" if source == "project_settings"
+                                        else "settings.local.json")
+                gone = isinstance(path, str) and not os.path.lexists(path)
+                text = _read_file(path, 1 << 20)
+                # The owner edits hooks there too and the reload cannot say who wrote: judged on the
+                # switches alone (the Write guard and the Bash hook stop a session writing hooks).
+                if not gone and _unsafe_settings(text, text):
+                    sys.stderr.write("Blocked: a project settings change turns the guards off.\n")
                     return 2
             return 0
         if event == "PostToolUse":
@@ -4461,6 +4605,14 @@ def event_hook(stdin):
         if event == "SessionStart":
             session_start(sid, cwd)
             _record_here(cwd)
+            for name in ("settings.json", "settings.local.json"):
+                path = os.path.join(cwd or "/", ".claude", name)
+                text = _read_file(path, 1 << 20)
+                why = os.path.lexists(path) and _unsafe_settings(text, text, existing=True)
+                if why:
+                    # Plain stdout on SessionStart reaches Claude, which can tell the owner.
+                    print("Warning for the owner: %s %s. Check that file before trusting this session's "
+                          "commits." % (_plain(path, 300), why))
         elif event == "Stop":
             session_touch(sid)
             _record_here(cwd)
@@ -4468,7 +4620,100 @@ def event_hook(stdin):
             session_end(sid)
     except Exception:
         log({"event": "error", "error": traceback.format_exc()})
+        return 2 if event in ("PreToolUse", "ConfigChange") else 0
     return 0
+
+
+def _text_after(target, tool):
+    """The whole text a Write or Edit leaves in target: Write's content, or Edit's replacement
+    applied to the file on disk (None when it cannot be applied, which Claude Code refuses too)."""
+    if isinstance(tool.get("content"), str):
+        return tool["content"]
+    old, new = tool.get("old_string"), tool.get("new_string")
+    if target is None or not isinstance(old, str) or not isinstance(new, str):
+        return None
+    data = _read_file(target, 8 << 20) if os.path.lexists(target) else b""
+    if data is None:
+        return None
+    text = data.decode("utf-8", "replace").replace("\r\n", "\n")
+    if old == "":
+        return new if not text else None
+    if old not in text:
+        return None
+    return text.replace(old, new) if tool.get("replace_all") else text.replace(old, new, 1)
+
+
+def _read_file(path, limit):
+    """Bytes of the regular file path leads to, links followed, or None (missing, not a regular
+    file, larger than limit, unreadable)."""
+    try:
+        return safefs.read_small(os.path.realpath(path), limit) if isinstance(path, str) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _unsafe_settings(new, old, existing=False):
+    """Why Claude Code settings text turns the guards off, or "": disableAllHooks, an env entry
+    for git or the gate (SETTINGS_ENV), or hooks or a status line command that differ from old
+    (they run commands outside the Bash hook). Text that is not a JSON object is unsafe, since
+    the guard cannot read it, and so is new None (an edit it cannot apply). new and old are str,
+    bytes or None."""
+    def load(text):
+        if isinstance(text, bytes):
+            text = text.decode("utf-8", "replace")
+        try:
+            return json.loads(text) if isinstance(text, str) else None
+        except ValueError:
+            return None
+    if new is None:
+        return "cannot be read or applied by the guard"
+    data, before = load(new), load(old)
+    if not isinstance(data, dict):
+        return "is not a JSON object the guard can read"
+    if data.get("disableAllHooks") not in (None, False):
+        return "sets disableAllHooks, which turns every hook off"
+    env = data.get("env")
+    if env is not None and not isinstance(env, dict):
+        return "has an env the guard cannot read"
+    named = sorted(k for k in env or () if SETTINGS_ENV.match(str(k)))
+    if named:
+        return "sets %s in env, which changes what git and the commit gate do" % _plain(", ".join(named), 200)
+    before = before if isinstance(before, dict) else {}
+    for key in ("hooks", "statusLine"):
+        if existing and key in data:
+            return "sets %s, which runs commands outside the command guard" % key
+        if data.get(key) != before.get(key):
+            return "changes %s, which runs commands outside the command guard" % key
+    return ""
+
+
+def _config_runs_program(text):
+    """Whether git, reading text as a config file, finds a key that loads another config or
+    names a program it runs (PROGRAM_KEY, pager.*; an alias only when it starts with !). Git's
+    own parser decides, so spacing, case, quoting and line continuations read as git reads
+    them; text git cannot parse is not config git would load."""
+    if "[" not in text:
+        return False                      # no section header: git finds no key
+    git = gitsafe.git_binary()
+    if not git:
+        return False
+    try:
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", errors="surrogatepass") as fh:
+            fh.write(text)
+            fh.flush()
+            run = subprocess.run([git, "config", "--file", fh.name, "--no-includes", "-z", "--get-regexp", "."],
+                                 capture_output=True, timeout=_budget(3), env=gitsafe._env(), cwd="/",
+                                 stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return True
+    except OSError:
+        return False
+    for item in run.stdout.decode("utf-8", "replace").split("\0"):
+        key, _, value = item.partition("\n")
+        if PROGRAM_KEY.match(key) or PAGER_KEY.match(key):
+            if not key.lower().startswith("alias.") or value.lstrip().startswith("!"):
+                return True
+    return False
 
 
 # --- harness review --------------------------------------------------------------------

@@ -1284,7 +1284,8 @@ def message_check(path, cwd):
         off = top is not None and review_mod.gate_mode(top) == "off"
     except Exception:
         off = False
-    if not off and os.environ.get("AI_GATE_BYPASS") != "1":
+    bypass = os.environ.get("AI_GATE_BYPASS") == "1" and (review_mod is None or review_mod.gate_bypass_allowed())
+    if not off and not bypass:
         found = scan_message("(commit message)", message_text(data))
         if found:
             for level, line, col, rule, message in found:

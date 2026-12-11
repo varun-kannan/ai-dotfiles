@@ -126,6 +126,8 @@ def _latin_tricks():
     return found
 
 
+# A test file: tests/, __tests__/, spec/, test_x.py, x_test.go, x.test.js, x.spec.ts.
+TEST_FILE = re.compile(r"(?i)(?:^|/)(?:tests?|__tests__|spec)/|(?:^|/)test_[^/]*$|_test\.[^/.]+$|\.(?:test|spec)\.[^/.]+$")
 # Files of settings whose values are text, not names: a value is never an identifier.
 CONFIG_LIKE = {".yml", ".yaml", ".toml", ".ini", ".cfg", ".conf", ".properties", ".env", ".json", ".jsonc", ".json5"}
 # Letters that real orthographies and IPA use (Turkish dotless i, Kabiye open i, IPA letters,
@@ -3630,6 +3632,12 @@ def scan(text, name="<stdin>", marker=True, fragment=False, only_lines=None, cap
         out = [f for f in out if not in_code(f)] + [f for f in scan(code_only, os.path.splitext(name)[0] + ".gotmpl", False,
                                                                      fragment, cap=False)[0] if in_code(f)]
         out.sort(key=lambda f: (f.line, f.col))
+    if TEST_FILE.search(name.replace("\\", "/")):
+        # A test that feeds or strips an invisible character names it with a visible escape, and
+        # a test's strings are not shipped output: the escape is shown, not held.
+        for f in out:
+            if f.code == "hidden-escape":
+                f.sev = SOFT
     if only_lines is not None:
         # Report on these lines only, and apply the cap to them alone: the write guard uses it
         # to judge an edit in a file whose old findings would fill the list.
@@ -5233,7 +5241,12 @@ def main():
                           % type(e).__name__).fmt(path))
             hard += 1
             continue
-        if note and not skipped and not a.quiet:
+        if note and note.startswith("larger than") and a.security:
+            # The commit check: the part past the cap was never scanned for secrets, so it holds.
+            print(Finding(HARD, 1, 1, "not-checked", note.replace("only that much was scanned",
+                                                                   "the rest was not checked")).fmt(path))
+            hard += 1
+        elif note and not skipped and not a.quiet:
             print(Finding(SOFT, 1, 1, "encoding", note).fmt(path))
         for f in findings:
             if a.quiet and f.sev != HARD:

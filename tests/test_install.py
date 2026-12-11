@@ -53,7 +53,9 @@ class Install(Installed):
         # Round 2: review-guard.sh (the commit gate's own files and records) beside the others.
         self.assertEqual(len(first["hooks"]["SessionStart"]), 2, "session start and the review guard")
         self.assertEqual(len(first["hooks"]["Stop"]), 2, "the lifecycle hook and the review guard")
-        self.assertEqual(len(first["hooks"]["PreToolUse"]), 3, "the write guard, the commit review hook, the review guard")
+        self.assertEqual(len(first["hooks"]["PreToolUse"]), 4,
+                         "the write guard, the commit review hook, the review guard for writes and for terminal tools")
+        self.assertEqual(len(first["hooks"]["ConfigChange"]), 1, "the review guard")
         self.assertEqual(len(first["hooks"]["PostToolUse"]), 3, "the write audit, the lifecycle hook, the review guard")
         self.assertNotIn("matcher", first["hooks"]["UserPromptSubmit"][0])
         self.assertTrue(first["hooks"]["SessionStart"][0]["hooks"][0]["command"].split()[0].startswith("/"))

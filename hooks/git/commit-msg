@@ -10,6 +10,15 @@ IFS="$_ifs"; PATH="${_p:-/usr/bin:/bin}"; export PATH
 # ~/.ai-rules; no variable chooses them, so none can point the gate at an empty folder.
 SHARED='@AI_RULES_DIR@'
 case "$SHARED" in /*) ;; *) SHARED="$HOME/.ai-rules" ;; esac
+# AI_GATE_BYPASS counts only from the owner's own terminal outside Claude Code (engine
+# review.gate_bypass_allowed); without a working engine only the session check applies.
+bypass_ok() {
+  [ "${AI_GATE_BYPASS:-0}" = "1" ] || return 1
+  env | grep -q '^CLAUDE' && return 1
+  _bp='@AI_RULES_PYTHON@'; [ -x "$_bp" ] || _bp=/usr/bin/python3
+  { [ -x "$_bp" ] && [ -f "$SHARED/engine/review.py" ]; } || return 0
+  "$_bp" -I -c 'import sys; sys.path.insert(0, sys.argv[1]); from engine import review; sys.exit(0 if review.gate_bypass_allowed() else 1)' "$SHARED" 2>/dev/null
+}
 AI_RULES_HOME="$SHARED"; export AI_RULES_HOME
 # When this hook stops the commit, the tree pre-commit approved (hooks/git/pre-commit approve())
 # is no longer on its way to a branch: its record goes, so no later commit can use it.
@@ -54,7 +63,7 @@ if [ -f "${1:-}" ] && git rev-parse --git-dir >/dev/null 2>&1 && signal < "$1"; 
   for _c in /usr/bin/python3 /usr/local/bin/python3 /opt/homebrew/bin/python3; do
     [ -z "$PY" ] && [ -x "$_c" ] && PY="$_c"
   done
-  if { [ -z "$PY" ] || [ ! -f "$GATE" ]; } && [ "${AI_GATE_BYPASS:-0}" != "1" ]; then
+  if { [ -z "$PY" ] || [ ! -f "$GATE" ]; } && ! bypass_ok; then
     echo "commit-msg: ${PY:+$GATE is missing}${PY:-python3 was not found}, so the commit was blocked (the" \
          "message could not be checked for secrets). Run ./install.sh again from your ai-dotfiles checkout; the owner" \
          "may run AI_GATE_BYPASS=1 git commit ... in a terminal." >&2

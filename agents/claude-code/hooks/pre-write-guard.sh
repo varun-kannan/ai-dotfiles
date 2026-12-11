@@ -26,7 +26,7 @@ command -v python3 >/dev/null 2>&1 || exit 0
 # Hooks start in the project folder, which may hold look-alike programs and modules: leave it,
 # and run Python isolated (-I) so nothing is imported from there. The hook input stays on
 # stdin and the text to scan is piped to the scanner, so no command line limits the size (the
-# scanner reads the first 2 MB).
+# scanner reads the first 2 MB, so a larger text is held).
 # A relative tool path is read from where the hook started (the project), unless the hook input
 # names its own cwd.
 GUARD_CWD="$PWD"
@@ -569,6 +569,11 @@ def parse(row):
 
 if late:
     lines = ["HARD  %s:1:1  not-checked  %s" % (scan_name, late)]
+elif in_place is None and len(body.encode("utf-8", "surrogatepass")) > MAX_SCAN_BYTES:
+    # The scanner reads only the first MAX_SCAN_BYTES, and the whole text would not fit in the
+    # time the hook has: a text this large is held rather than passed half read.
+    lines = ["HARD  %s:1:1  not-checked  the text is larger than the %d bytes the guard can check in time; "
+             "write it in smaller parts" % (scan_name, MAX_SCAN_BYTES)]
 elif in_place is None:
     # The new text on its own. A row that cannot be read is kept: it blocks rather than slipping through.
     lines = [row for row in scan(body, flags) if row.startswith("HARD")]
