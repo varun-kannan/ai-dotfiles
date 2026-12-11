@@ -328,7 +328,8 @@ class Content(R3Base):
 
     def test_the_prefilter_matches_every_secret_rule(self):
         text = TX.read_text(encoding="utf-8")
-        pattern = re.search(r"grep -qE \\\s*'([^']+)'", text).group(1)
+        # The prefilter is now the case-insensitive SIGNAL shared with commit-msg (U2-4, U2-5).
+        pattern = re.search(r"^SIGNAL='([^']+)'", text, re.M).group(1)
         samples = [AWS, GHT, SENDGRID, "aws_secret_access_key = " + "Zx81aB9q" * 5, "glpat-" + "aB3dE6gH9jK2mN5pQ8sT",
                    "xox" + "b-1234567890-abcdefghij", "https://hooks.slack.com/services/T01AB/B01AB/" + "aB3d" * 6,
                    "sk_" + "live_" + "aB3dE6gH9jK2mN5pQ8sT", "AI" + "za" + "Zx81aB9q" * 4 + "abc",
@@ -341,7 +342,7 @@ class Content(R3Base):
                    "postgres://app:" + "s3cr3tPw9@db.prod.internal/app"]
         for sample in samples:
             self.assertTrue(GATE_MODULE.scan_message("m", sample.encode()), sample[:12])
-            r = subprocess.run(["grep", "-qE", pattern], input=sample + "\n", text=True)
+            r = subprocess.run(["grep", "-qiE", pattern], input=sample + "\n", text=True)
             self.assertEqual(r.returncode, 0, sample[:12])
 
 

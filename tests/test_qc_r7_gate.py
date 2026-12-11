@@ -9,7 +9,7 @@ import os
 import subprocess
 import time
 
-from helpers import git_env, make
+from helpers import confirm, git_env, make
 from test_qc_r1_gate import AWS, HOOK
 from test_qc_r5_gate import Remote
 
@@ -290,8 +290,10 @@ class ExcludedAnswerKey(Remote):
         work = self.tmp / "work"
         work.mkdir()
         (self.shared / "harness-exclude").write_text(str(work) + "\n", encoding="utf-8")
+        confirm(self.shared, exclude=[str(work)])
         tool = str(self.shared / "bin" / "gate-excluded")
         env = dict(git_env(), GIT_DIR=str(self.repo / ".git"), GIT_WORK_TREE=str(work))
-        self.assertEqual(subprocess.run([tool, "--record", "0"], cwd=str(work), env=env, capture_output=True).returncode, 0)
+        # The answer is the tool's own (no caller can hand it one any more: G1-1), kept for work.
+        subprocess.run([tool], cwd=str(work), env=env, capture_output=True)
         self.assertEqual(subprocess.run([tool, "--cached"], cwd=str(self.repo), env=git_env(),
                                         capture_output=True).returncode, 2)

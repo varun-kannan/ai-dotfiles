@@ -6,7 +6,7 @@ import json
 import os
 import subprocess
 
-from helpers import Sandbox, born_here, git, git_env, make
+from helpers import Sandbox, born_here, confirm, git, git_env, make
 from engine import generate, review
 from test_qc_r1_gate import AWS
 from test_qc_r3_gate import R3Base
@@ -84,7 +84,7 @@ class FetchedTipTrust(Remote):
                 self.assertNotEqual(result.returncode, 0, spoof)
                 self.assertFalse(self.landed("refs/heads/v%d" % n), spoof)
 
-    def test_a_tip_fetched_from_the_remote_is_trusted_only_for_the_same_push_url(self):
+    def test_what_the_remote_lists_counts_only_for_a_push_to_that_url(self):
         work = self.tmp / "teammate"
         subprocess.run(["git", "clone", "-q", self.url, str(work)], check=True, env=git_env(), capture_output=True)
         make(work, {"fixture.py": "k = '%s'\n" % AWS})
@@ -92,11 +92,8 @@ class FetchedTipTrust(Remote):
                      ["push", "-q", "origin", "HEAD:main"]):
             subprocess.run(["git", "-C", str(work)] + args, check=True, env=git_env(), capture_output=True)
         self.assertEqual(self.sh("git fetch -q origin").returncode, 0)
-        line = [l for l in self.record().splitlines() if l.startswith("refs/remotes/origin/main ")]
-        self.assertEqual(len(line), 1)
-        self.assertEqual(line[0].split()[2], "origin")
-        # The fetched tip is pushed as it is: a merge with AI_GATE_BYPASS=1 would be the owner's
-        # acceptance, which goes into the judged-commit cache and counts for any remote (J10-4).
+        # U2-6: the remote's own ref list (ls-remote of the push URL) says what it holds; the
+        # fetched tip vouches for nothing at another push URL.
         other = self.tmp / "other.git"
         subprocess.run(["git", "init", "-q", "--bare", str(other)], check=True, env=git_env())
         self.sh("git remote set-url --push origin host:%s" % other)
@@ -236,6 +233,7 @@ class HookManagerRepos(R3Base):
 
     def test_an_excluded_repository_is_left_alone(self):
         (self.shared / "harness-exclude").write_text(str(self.repo) + "\n", encoding="utf-8")
+        confirm(self.shared, exclude=[str(self.repo)])
         make(self.repo, {"s.py": "k = '%s'\n" % AWS})
         for command in ("git add s.py && git commit -qm s", "git push origin main"):
             with self.subTest(command=command):

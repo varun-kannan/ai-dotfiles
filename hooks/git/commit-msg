@@ -6,30 +6,67 @@
 _p=""; _ifs="$IFS"; IFS=:
 for _d in $PATH; do case "$_d" in /*) _p="${_p:+$_p:}$_d" ;; esac; done
 IFS="$_ifs"; PATH="${_p:-/usr/bin:/bin}"; export PATH
+# The install writes its own folder and Python here. A hook copied by hand falls back to
+# ~/.ai-rules; no variable chooses them, so none can point the gate at an empty folder.
+SHARED='@AI_RULES_DIR@'
+case "$SHARED" in /*) ;; *) SHARED="$HOME/.ai-rules" ;; esac
+AI_RULES_HOME="$SHARED"; export AI_RULES_HOME
+# When this hook stops the commit, the tree pre-commit approved (hooks/git/pre-commit approve())
+# is no longer on its way to a branch: its record goes, so no later commit can use it.
+forget_approval() {
+  local d id
+  d="$(cd "$(git rev-parse --absolute-git-dir 2>/dev/null)" 2>/dev/null && pwd -P)" || return 0
+  id="$(stat -c '%d:%i' "$d" 2>/dev/null || stat -f '%d:%i' "$d" 2>/dev/null)"
+  rm -f "$SHARED/data/git/approved-$(printf '%s %s' "$d" "$id" | cksum | awk '{ print $1 "-" $2 }')"
+}
 # A hook of yours kept as commit-msg.local is for commits; git never runs it for git am, so
 # neither does this when applypatch-msg calls it.
-if [ -x "$0.local" ] && [ "${AI_HYGIENE_AM:-0}" != "1" ]; then "$0.local" "$@" || exit $?; fi
-# One Python start: a secret in the message blocks the commit (exit 1); a repository kept out by
-# ~/.ai-rules/harness-exclude or a .harness-skip keeps its message as written (exit 3).
-GATE="${AI_RULES_HOME:-$HOME/.ai-rules}/bin/commit-gate"
-EXCL="${AI_RULES_HOME:-$HOME/.ai-rules}/bin/gate-excluded"
-[ -x "$EXCL" ] && "$EXCL" --cached && exit 0
-gitdir="$(git rev-parse --git-dir 2>/dev/null)" || gitdir=""
-plain_approved=0
-if [ -n "$gitdir" ] && [ -f "$gitdir/ai-dotfiles-approved-tree" ] && [ -f "${1:-}" ]; then
-  # pre-commit has already established that this is a checked, non-excluded commit. A message
-  # with no token, key, credential or secret-name signal cannot match the full scanner.
-  if ! LC_ALL=C grep -a -qE \
-    'AKIA|ASIA|ABIA|ACCA|gh[pousr]_|github_pat_|glpat-|xox[abposr]-|hooks\.slack\.com|[sr]k_live_|AIza|sk-ant-|npm_|pypi-|SG\.|hf_|SK[0-9a-fA-F]{32}|AccountKey=|SharedAccessKey=|PRIVATE|LS0tLS1CRUdJTi|PuTTY|T3BlbkFJ|[Aa][Cc][Cc][Ee][Ss][Ss]_?[Kk][Ee][Yy]|[Aa][Pp][Ii]_?[Kk][Ee][Yy]|[Ss][Ee][Cc][Rr][Ee][Tt]_?[Kk][Ee][Yy]|[Tt][Oo][Kk][Ee][Nn]|[Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|"auth"|://[^[:space:]/@]*:[^[:space:]/@]+@' \
-    "$1"; then
-    plain_approved=1
+if [ -x "$0.local" ] && [ "${AI_HYGIENE_AM:-0}" != "1" ]; then "$0.local" "$@" || { rc=$?; forget_approval; exit $rc; }; fi
+# From here on only fixed system folders, after the git-core folder git puts first: an inherited
+# PATH entry (a virtualenv, a folder of the repository) could put another grep or awk in front.
+case "$PATH" in */git-core:*) PATH="${PATH%%:*}:/usr/bin:/bin:/usr/sbin:/sbin" ;; *) PATH=/usr/bin:/bin:/usr/sbin:/sbin ;; esac
+# A message with no shape a secret must take (the same SIGNAL as hooks/git/reference-transaction,
+# a superset of bin/commit-gate's patterns in any letter case) cannot match the
+# scanner and needs no Python start. Any other message gets one: a secret in it blocks the commit
+# (exit 1). A repository kept out by ~/.ai-rules/harness-exclude keeps its message as written.
+GATE="$SHARED/bin/commit-gate"
+EXCL="$SHARED/bin/gate-excluded"
+# Not only a kept answer: with no signal below no gate runs, so this is the exclusion check.
+[ -x "$EXCL" ] && "$EXCL" && exit 0
+SIGNAL='akia|asia|abia|acca|gh[pousr]_|github_pat_|glpat-|xox[abposr]-|hooks\.slack\.com|[sr]k_live_|aiza|sk-ant-|npm_|pypi-|sg\.|hf_|sk[0-9a-f]{32}|access_?key|secret_key|accountkey=|private +key|ls0tls1crudjti|putty-user-key-file-|t3blbkfj|"auth"|://[^[:space:]/@]*:[^[:space:]/@]+@'
+# Python's (?i) also takes four letters outside ASCII for i, s and k (U+0130, U+0131, U+017F, the
+# Kelvin sign U+212A, here in UTF-8), and the scanner reads UTF-16 and UTF-32 too: those, and any
+# NUL byte (made \001 first), go to the full check.
+SIGNAL="$SIGNAL|$(printf '\001|\304[\260\261]|\305\277|\342\204\252')"
+signal() { LC_ALL=C tr '\000' '\001' | LC_ALL=C grep -aiqE "$SIGNAL"; }
+# Git refuses NUL in a commit message. Remove a stray one before either check; this also leaves
+# UTF-16 secret text visible to the byte-pattern signal without making grep treat it as binary.
+if [ -f "${1:-}" ]; then
+  _nul_tmp="$(mktemp)" || _nul_tmp=""
+  if [ -n "$_nul_tmp" ]; then
+    tr -d '\000' < "$1" > "$_nul_tmp" && cat "$_nul_tmp" > "$1"
+    rm -f "$_nul_tmp"
   fi
 fi
-if [ "$plain_approved" != 1 ] && [ -x "$GATE" ] && [ -f "${1:-}" ] && command -v python3 >/dev/null 2>&1; then
-  python3 -I "$GATE" --message "$1"
-  case $? in
-    1) exit 1 ;;
+if [ -f "${1:-}" ] && git rev-parse --git-dir >/dev/null 2>&1 && signal < "$1"; then
+  PY='@AI_RULES_PYTHON@'
+  [ -x "$PY" ] || PY=""
+  for _c in /usr/bin/python3 /usr/local/bin/python3 /opt/homebrew/bin/python3; do
+    [ -z "$PY" ] && [ -x "$_c" ] && PY="$_c"
+  done
+  if { [ -z "$PY" ] || [ ! -f "$GATE" ]; } && [ "${AI_GATE_BYPASS:-0}" != "1" ]; then
+    echo "commit-msg: ${PY:+$GATE is missing}${PY:-python3 was not found}, so the commit was blocked (the" \
+         "message could not be checked for secrets). Run ./install.sh again from your ai-dotfiles checkout; the owner" \
+         "may run AI_GATE_BYPASS=1 git commit ... in a terminal." >&2
+    forget_approval
+    exit 1
+  fi
+  rc=0
+  if [ -n "$PY" ] && [ -f "$GATE" ]; then "$PY" -I "$GATE" --message "$1"; rc=$?; fi
+  case $rc in
+    0) ;;
     3) exit 0 ;;
+    *) forget_approval; exit 1 ;;
   esac
 fi
 # strip-ai-attribution - git commit-msg hook

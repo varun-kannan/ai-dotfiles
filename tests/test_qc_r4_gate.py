@@ -236,25 +236,25 @@ class PushTrust(R3Base):
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn(commit, self.scanned())
 
-    def test_pre_push_reuses_the_reference_transaction_judgement(self):
+    def test_pre_push_judges_a_clean_commit_the_remote_lacks_and_passes_it(self):
         blob = self.sh("printf 'two\\n' | git hash-object -w --stdin").stdout.strip()
         tree = self.sh("printf '100644 blob %s\\ttwo.txt\\n' | git mktree" % blob).stdout.strip()
         head = self.sh("git commit-tree %s -p HEAD -m two" % tree).stdout.strip()
         self.sh("git update-ref refs/heads/side %s" % head)
-        self.assertIn(head, (self.repo / ".git" / "ai-dotfiles-scanned-commits").read_text(encoding="ascii"))
+        # U2-2, U2-11: the judgement is kept under ~/.ai-rules, not in .git, and pre-push judges
+        # what the remote does not hold itself; a clean commit passes.
+        self.assertEqual([p.name for p in (self.repo / ".git").iterdir() if p.name.startswith("ai-dotfiles-")], [])
         result = self.pre_push("refs/heads/main %s refs/heads/main %s\n" % (head, "0" * 40))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn(head, self.scanned())        # taken from the cache, not read again
 
-    def test_a_commit_left_out_by_what_the_remote_reported_is_not_recorded_as_scanned(self):
+    def test_a_commit_left_out_by_what_the_remote_reported_is_never_recorded(self):
         older = self.sh("git commit-tree HEAD^{tree} -p HEAD -m older").stdout.strip()
         newer = self.sh("git commit-tree HEAD^{tree} -p %s -m newer" % older).stdout.strip()
         result = self.pre_push("refs/heads/x %s refs/heads/x %s\n" % (older, newer))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn(older, self.scanned())
         result = self.pre_push("refs/heads/x %s refs/heads/x %s\n" % (newer, "0" * 40))
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(newer, self.scanned())
+        self.assertEqual(self.scanned(), "")        # U2-7: no pushed-scanned record at all
 
     def ssh_remote(self):
         """origin over ssh (a stand-in ssh from the owner's global config): only a fetch from
@@ -269,16 +269,14 @@ class PushTrust(R3Base):
         self.sh("git remote add origin host:%s" % upstream)
         return upstream
 
-    def test_a_fetch_records_the_values_of_its_own_remote_only(self):
+    def test_a_local_fetch_into_remote_tracking_refs_vouches_for_nothing(self):
+        # U2-6: only what the remote advertises counts, never a local fetch record.
         self.ssh_remote()
         self.assertEqual(self.sh("git fetch -q origin").returncode, 0)
-        record = self.repo / ".git" / "ai-dotfiles-fetched-refs"
-        self.assertIn("refs/remotes/origin/main ", record.read_text(encoding="ascii"))
         commit = self.secret_commit()
         result = self.sh("git fetch -q . %s:refs/remotes/origin/forged" % commit)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn("forged", record.read_text(encoding="ascii"))
-        self.assertNotIn(commit, record.read_text(encoding="ascii"))
+        self.assertNotEqual(self.sh("git push -q origin %s:refs/heads/side" % commit).returncode, 0)
 
     def test_upstream_content_a_fetch_brought_does_not_stop_a_later_push(self):
         upstream = self.ssh_remote()
@@ -422,9 +420,10 @@ class HookLatency(R3Base):
         text = (ROOT / "hooks/git/post-checkout").read_text(encoding="utf-8")
         self.assertNotIn('"$H" excluded --cwd', text)
 
-    def test_plain_commit_messages_use_the_pre_commit_approval_fast_path(self):
+    def test_plain_commit_messages_start_no_python(self):
+        # U2-5: the fast path is the secret-shape signal over the message itself.
         text = (ROOT / "hooks/git/commit-msg").read_text(encoding="utf-8")
-        self.assertIn("ai-dotfiles-approved-tree", text)
+        self.assertIn('signal < "$1"', text)
 
     def test_the_hygiene_scan_starts_before_the_engine_query_is_awaited(self):
         text = (ROOT / "hooks/git/pre-commit").read_text(encoding="utf-8")

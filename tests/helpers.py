@@ -1,4 +1,5 @@
 """Shared test scaffolding: an isolated HOME and shared folder per test, and real git repos."""
+import hashlib
 import json
 import os
 import shutil
@@ -128,3 +129,16 @@ class Sandbox(unittest.TestCase):
     def write_json(self, path, data):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def confirm(shared, exclude=(), config=None):
+    """What `harness confirm` records: the owner confirmed these lines and configs in a terminal."""
+    path = shared / "data" / "confirmed.json"
+    try:
+        data = json.loads(path.read_text())
+    except (OSError, ValueError):
+        data = {"exclude": [], "config": {}, "since": 0}
+    data["exclude"] = sorted(set(data["exclude"]) | {hashlib.sha256(l.strip().encode()).hexdigest() for l in exclude})
+    data["config"].update(config or {})
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(data))

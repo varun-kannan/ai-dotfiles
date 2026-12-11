@@ -529,12 +529,9 @@ class GitHooks(Installed):
         r = self.commit(repo, "x")
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("Commit blocked", r.stderr)
-        broken = self.tmp / "broken-rules"
-        make(broken / "bin")
-        (broken / "bin" / "content-hygiene").write_text("#!/bin/sh\nexit 2\n")
-        os.chmod(broken / "bin" / "content-hygiene", 0o755)
+        # AI_RULES_HOME no longer chooses the hook's folder (G1-3): the installed scanner is broken.
+        (self.shared / "bin" / "content-hygiene").write_text("#!/bin/sh\nexit 2\n")
         env = git_env()
-        env["AI_RULES_HOME"] = str(broken)
         # A scanner that starts and then fails blocks with a clear message rather than crashing
         # the hook or letting the files through unchecked.
         r = self.commit(repo, "x", env=env)

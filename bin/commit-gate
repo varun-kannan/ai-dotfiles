@@ -62,7 +62,6 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from urllib.parse import quote
 
 MAX_BYTES = 20_000_000
 # Secret patterns run over overlapping windows, never a whole long line at once: a pattern's
@@ -673,13 +672,15 @@ def review(root, levels, use_shared=True):
 
 # --- new commits: the reference-transaction and pre-push hooks ---------------------------------
 #
-# What is judged: the new content of the commits (and annotated tags) a branch or tag update
-# points to, against what refs/heads/* and refs/tags/* held before the update. Remote-tracking
-# refs are never a reason to trust content: an update to refs/remotes/* itself is not judged (a
-# fetch stays free), and what it brought is judged when it first lands on a branch or a tag. Only
-# a clone's own updates, in a repository that has no branch or tag yet, are let through: the
-# clone is the starting point. Commits judged once are kept in <git-common-dir>/JUDGED, so a
-# branch deleted and made again, or a reset back to a judged commit, is not read twice.
+# What is judged: the new content of the commits (and annotated tags) a branch, tag or replace
+# ref update points to, against what the branches held before the update. Only plain branches
+# count as judged: a tag can arrive with a fetch unjudged, and a symbolic branch can point into
+# refs/remotes, so neither vouches for content. An update to refs/remotes/* is not judged (a fetch
+# stays free), nor is a tag a fetch or clone writes; what they brought is judged when it first
+# lands on a branch. A clone's own first branches, in a repository with no branch yet, are let
+# through: the clone is the starting point. Commits judged once are kept under ~/.ai-rules (keyed
+# by the git folder, out of reach of git commands run in the repository), so a branch deleted and
+# made again, or a reset back to a judged commit, is not read twice.
 
 ZERO = re.compile(r"^0+$")
 OID = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
@@ -690,12 +691,15 @@ TRANSACTION_DEADLINE = 60
 PUSH_DEADLINE = 120
 PER_OBJECT = 0.004          # seconds a long history gets per new object, over the fixed deadline
 MAX_DEADLINE = 900
-SCANNED = "ai-dotfiles-pushed-scanned"
 JUDGED = "ai-dotfiles-scanned-commits"
 JUDGED_KEEP = 2000
-BASELINE = "ai-dotfiles-clone-baseline"
-FETCHED = "ai-dotfiles-fetched-refs"
-FETCHED_KEEP = 5000
+# Gate records older installs kept in the git folder, where any git command can write them.
+# They are never read; the first run removes them.
+LEGACY_RECORDS = ("ai-dotfiles-pushed-scanned", JUDGED, "ai-dotfiles-clone-baseline", "ai-dotfiles-fetched-refs",
+                  "ai-dotfiles-approved-tree")
+# A push whose new commits, counted against what the remote reported for the refs pushed to,
+# are more than this asks the remote for all its refs (git ls-remote) before judging them.
+PUSH_ASK_REMOTE = 200
 
 
 class NotChecked(Exception):
@@ -714,20 +718,21 @@ def _run(root, args, data=None, timeout=60):
     return r.stdout
 
 
-def _tips(root, prefixes=("refs/heads", "refs/tags")):
-    """(objects, commits): what the refs under prefixes point to, and the commits among them or
-    that their tags peel to. Raises NotChecked."""
-    out = _run(root, ["for-each-ref", "--format=%(objectname) %(objecttype) %(*objectname) %(*objecttype)"]
-               + list(prefixes)).decode("ascii", "replace")
+def _tips(root):
+    """(objects, commits): what the plain (not symbolic) branches point to, and the commits among
+    them or that their tags peel to. Raises NotChecked."""
+    out = _run(root, ["for-each-ref", "--format=%(if)%(symref)%(then)S%(else)R%(end) %(objectname) %(objecttype) "
+                      "%(*objectname) %(*objecttype)", "refs/heads"]).decode("ascii", "replace")
     objects, commits = [], []
     for line in out.splitlines():
         parts = line.split()
-        if parts and OID.match(parts[0]):
-            objects.append(parts[0])
-            if parts[1:2] == ["commit"]:
-                commits.append(parts[0])
-            elif len(parts) >= 4 and parts[3] == "commit" and OID.match(parts[2]):
-                commits.append(parts[2])
+        if len(parts) < 3 or parts[0] != "R" or not OID.match(parts[1]):
+            continue
+        objects.append(parts[1])
+        if parts[2] == "commit":
+            commits.append(parts[1])
+        elif len(parts) >= 5 and parts[4] == "commit" and OID.match(parts[3]):
+            commits.append(parts[3])
     return list(dict.fromkeys(objects)), list(dict.fromkeys(commits))
 
 
@@ -747,15 +752,15 @@ def _existing(root, shas, kind="commit"):
 
 def new_objects(root, positives, negatives, tree_commits=(), listed_out=None):
     """(blobs, others): blobs [(blob, path)] and others [(sha, type)] for the commits and annotated
-    tags reachable from positives and not from negatives (object ids, or rev-list words such as
-    --branches). The trees of tree_commits are left out by name too: rev-list leaves out what an
+    tags reachable from positives and not from negatives (object ids). The trees of tree_commits are left out by name too: rev-list leaves out what an
     excluded commit's own tree holds only when its walk reaches that commit, so content on a tip
     the new commits do not descend from (a rebase onto another branch) would otherwise count as
     new. Each object once. Raises NotChecked when git cannot say."""
     if not positives:
         return [], []
     trees = [c + "^{tree}" for c in dict.fromkeys(tree_commits) if OID.match(c)]
-    revs = "\n".join(list(positives) + ["--not"] + list(negatives) + trees).encode() + b"\n"
+    # ^ rather than a --not line: rev-list reads --not from its input only since git 2.42.
+    revs = "\n".join(list(positives) + ["^" + n for n in negatives] + ["^" + t for t in trees]).encode() + b"\n"
     listed = _run(root, ["rev-list", "--objects", "--stdin"], revs, timeout=120)
     names = {}
     for line in listed.decode("utf-8", "surrogateescape").splitlines():
@@ -900,7 +905,7 @@ def scaled_deadline(deadline, started, count):
 def judge_commits(root, positives, levels=None, deadline=None, negatives=None, tree_commits=None, use_cache=True,
                   watchdog=None, walked=None):
     """[(level, path, line, col, rule, message)] for the content positives (commit or tag ids)
-    bring that refs/heads/* and refs/tags/* do not hold yet: secrets and conflict markers in new
+    bring that the plain branches do not hold yet: secrets and conflict markers in new
     files, secrets in new commit and tag messages, and the review ledger's open findings. The
     commits in the judged cache are left out too. With a watchdog, its deadline grows with the
     number of new objects (scaled_deadline). walked, a list, receives the new commits and tags that
@@ -983,11 +988,6 @@ def _git_subcommand(argv):
     return _subcommand_at(argv)[0]
 
 
-def _is_clone(pid):
-    """True when the git process pid is a clone (git clone, or the clone a submodule add runs)."""
-    return _git_subcommand(_argv(pid)) == "clone"
-
-
 def _excluded(root):
     """True when the repository is listed in ~/.ai-rules/harness-exclude: the gate stays out."""
     shared = _engine("review")
@@ -1007,11 +1007,29 @@ def _report(where, found, footer):
     return 1 if hard else 0
 
 
-BYPASS_NOTE = ("Fix what is listed and commit again. Content brought in from another repository (a pull, a merge "
-               "or a checkout of a remote branch) is judged when it first lands on a branch or a tag, so an upstream "
-               "test fixture that looks like a secret stops here too. Only the owner may let it through, in a "
-               "terminal: AI_GATE_BYPASS=1 git ... for one command, or harness review --accept ID for a review "
-               "finding.")
+OWNER_ROUTE = ("Content brought in from another repository (a pull, a merge or a checkout of a remote branch) is "
+               "judged when it first lands on a branch, so an upstream test fixture that looks like a secret stops "
+               "here too. Only the owner may let it through, in a terminal: AI_GATE_BYPASS=1 git ... for one "
+               "command, or harness review --accept ID for a review finding.")
+FIX_FIRST = {
+    "commit": "Fix what is listed and commit again.",
+    "fetch": "This fetch writes a local branch or replace ref (not only refs/remotes); fetch into remote-tracking "
+             "refs instead (git fetch <remote>) and merge once the content is fixed.",
+    "push": "Amend or rebase the commits, then push again.",
+}
+
+
+def _footer(sub):
+    """What to do after a block, for the git subcommand that made the update."""
+    if sub in ("fetch", "clone"):
+        first = FIX_FIRST["fetch"]
+    elif sub == "push":
+        first = FIX_FIRST["push"]
+    elif sub in (None, "commit", "am", "commit-tree"):
+        first = FIX_FIRST["commit"]
+    else:
+        first = "The %s was stopped; fix what is listed first." % sub
+    return first + " " + OWNER_ROUTE
 
 
 def _recovery_note(root, git_pid=None):
@@ -1035,42 +1053,42 @@ def _recovery_note(root, git_pid=None):
 def transaction(root, lines, git_pid=None):
     """The reference-transaction check: lines are "old new ref" of the updates git is about to make.
     Exit 0 lets them through, 1 aborts the whole transaction."""
-    positives, fetched = [], []
+    argv = _argv(git_pid or os.getppid())
+    sub = _git_subcommand(argv)
+    positives = []
     for line in lines:
         parts = line.split()
-        if len(parts) != 3 or not OID.match(parts[1]) or ZERO.match(parts[1]):
+        if len(parts) != 3 or not OID.match(parts[1]) or ZERO.match(parts[1]) or not parts[2].startswith(JUDGED_REFS):
             continue
-        if parts[2].startswith(JUDGED_REFS):
-            positives.append(parts[1])
-        elif parts[2].startswith("refs/remotes/"):
-            fetched.append((parts[2], parts[1]))
-    if (positives or fetched) and _excluded(root):
+        # A tag that a fetch or clone writes is upstream's; it is not trusted (_tips) and is
+        # judged when a branch takes its commits, so a fetch is never held by upstream history.
+        if sub in ("fetch", "clone") and parts[2].startswith("refs/tags/"):
+            continue
+        positives.append(parts[1])
+    if not positives or _excluded(root):
         return 0                          # left alone: nothing judged, nothing recorded
-    if fetched:
-        _record_fetched(root, fetched, _argv(git_pid or os.getppid()))
-    if not positives:
-        return 0
     deadline = time.monotonic() + TRANSACTION_DEADLINE
     levels = load_config(root)
     cache = _judged_path(root)
-    done = []
+    done, walked = [], []
     try:
         objects, commits = _tips(root)
-        if not objects and _is_clone(git_pid or os.getppid()):
-            # A clone's own first branches and tags: the starting point. pre-push leaves them out too.
-            _write_scanned(root, _baseline_path(root), [], _existing(root, positives), JUDGED_KEEP)
-            return 0
+        if not objects and sub == "clone":
+            return 0                      # a clone's own first branches: the starting point
         done = _existing(root, _read_scanned(cache))
         with _watchdog(deadline) as dog:
-            found = judge_commits(root, positives, levels, deadline, objects + done, commits, watchdog=dog)
+            found = judge_commits(root, positives, levels, deadline, objects + done, commits, watchdog=dog,
+                                  walked=walked)
     except (NotChecked, Deadline) as exc:
         detail = str(exc) or "the deadline passed"
         found = [("HARD", "(new commits)", 0, 0, "not-checked", "files were not checked: %s" % _plain(detail, 300))]
     if not any(f[0] == "HARD" for f in found):
-        _write_scanned(root, cache, done, _existing(root, positives), JUDGED_KEEP)
+        # Only tips whose new commits this run walked: one let through because a branch already
+        # held it says nothing about its history.
+        _write_scanned(root, cache, done, [p for p in _existing(root, positives) if p in set(walked)], JUDGED_KEEP)
         return _report("", found, "")
     return _report("Branch update blocked by the commit gate (reference-transaction hook): the new commits hold "
-                   "what a commit may not.", found, BYPASS_NOTE + _recovery_note(root, git_pid))
+                   "what a commit may not.", found, _footer(sub) + _recovery_note(root, git_pid))
 
 
 def _repair_lines(root):
@@ -1090,11 +1108,12 @@ def _run_ok(root, args):
 
 
 def push(root, lines, remote=None, url=None):
-    """The pre-push check: lines are "local-ref local-sha remote-ref remote-sha". Commits that the
-    remote does not hold yet (by what it reported for the refs pushed to) and that were not
-    judged at a branch update or scanned at an earlier push are judged. Mutable local
-    remote-tracking refs are never evidence of what the remote holds."""
-    positives, negatives = [], []
+    """The pre-push check: lines are "local-ref local-sha remote-ref remote-sha". Every commit the
+    push sends that the remote does not hold is judged. What the remote holds is only what it
+    says itself: the values it reported for the refs pushed to, and, when that leaves many
+    commits, what git ls-remote of the push URL lists. Local branches, remote-tracking refs and
+    the gate's own records are never evidence of what a remote holds."""
+    positives, negatives, new_ref = [], [], False
     for line in lines:
         parts = line.split()
         if len(parts) != 4 or not OID.match(parts[1]) or ZERO.match(parts[1]):
@@ -1102,232 +1121,57 @@ def push(root, lines, remote=None, url=None):
         positives.append(parts[1])
         if OID.match(parts[3]) and not ZERO.match(parts[3]):
             negatives.append(parts[3])
+        else:
+            new_ref = True
     if not positives or _excluded(root):
-        return 0
-    cache = _scanned_path(root)
-    done = _read_scanned(cache)
-    judged = _read_scanned(_judged_path(root))
-    positives = [p for p in dict.fromkeys(positives) if p not in done and p not in judged]
-    if not positives:
         return 0
     deadline = time.monotonic() + PUSH_DEADLINE
     levels = load_config(root)
-    walked = []
     try:
-        negatives = _existing(root, negatives + done + judged + _read_scanned(_baseline_path(root))
-                              + _fetched_tips(root, remote, url), "commit")
+        negatives = remote_held(root, positives, negatives, url, new_ref)
         with _watchdog(deadline) as dog:
-            found = judge_commits(root, positives, levels, deadline, negatives,
-                                  _existing(root, negatives, "commit"), watchdog=dog, walked=walked)
+            found = judge_commits(root, positives, levels, deadline, negatives, negatives, watchdog=dog)
     except (NotChecked, Deadline) as exc:
         detail = str(exc) or "the deadline passed"
         found = [("HARD", "(commits to push)", 0, 0, "not-checked", "files were not checked: %s" % _plain(detail, 300))]
     if any(f[0] == "HARD" for f in found):
         return _report("Push blocked by the commit gate (pre-push hook): commits that are not on the remote yet "
-                       "hold what a commit may not.", found, BYPASS_NOTE.replace("commit again", "amend or rebase "
-                                                                                     "the commits, then push"))
-    # Only what was read: a commit left out because the remote, a fetch or a cache already held
-    # it is no evidence for a push to another remote.
-    _write_scanned(root, cache, done, [p for p in positives if p in set(walked)])
+                       "hold what a commit may not.", found, _footer("push"))
     return _report("", found, "")
 
 
-# Transports that reach another machine. "file://", a path, "." and a bundle file are this
-# machine: what a fetch from them writes into refs/remotes says nothing about the remote.
-REMOTE_URL = re.compile(r"^(?:ssh|git|http|https|git\+ssh|ssh\+git)://(?:[^@/]*@)?(\[[^\]/]*\]|[^/:?#]+)", re.I)
-SCP_URL = re.compile(r"^(?:[^@/:]+@)?(\[[^\]/]*\]|[^/:\[]+):")
-HELPER_URL = re.compile(r"^[A-Za-z0-9][A-Za-z0-9+.-]*::")
-LOOPBACK = re.compile(r"(?i)^\[?(?:localhost(?:\.localdomain)?|127(?:\.\d+){1,3}|0(?:\.0){0,3}|::1?|0:0:0:0:0:0:0:[01])\]?$")
-# Settings and variables that put another program in place of the transport (a "remote" that
-# answers from this machine). The owner's global and system config are trusted.
-TRANSPORT_KEYS = re.compile(r"(?i)^(?:core\.sshcommand|core\.gitproxy|ssh\.variant|remote\..+\.uploadpack|"
-                            r"remote\..+\.vcs|protocol\..+|http\.proxy|http\..+\.proxy|url\..+)$")
-TRANSPORT_ENV = ("GIT_SSH", "GIT_SSH_COMMAND", "GIT_SSH_VARIANT", "GIT_PROXY_COMMAND")
-
-
-def _remote_url(url):
-    """True when url (after insteadOf rewriting) names a transport to another machine."""
-    if not url or url.startswith("-") or HELPER_URL.match(url) or any(c in url for c in "\0\n\r"):
-        return False
-    m = REMOTE_URL.match(url) or SCP_URL.match(url)
-    return bool(m) and not LOOPBACK.match(m.group(1))
-
-
-def _config_scoped(root, pattern):
-    """[(scope, key, value)] of the config entries whose key matches pattern, from every scope
-    including the command line (git -c, GIT_CONFIG_PARAMETERS), without this file's own -c."""
-    env = dict(os.environ, LC_ALL="C")
+def remote_held(root, positives, reported, url, new_ref=False):
+    """The commits known to be on the remote a push goes to (positives: what it sends; reported:
+    the remote's values for the refs pushed to). When a pushed ref is new there (or its old value
+    is not here) and some commit would be new against reported alone, or more than
+    PUSH_ASK_REMOTE would, the remote's whole ref list is asked for once, without a prompt.
+    The URL is asked as given only when no insteadOf rewrites it, so the answer comes from the
+    place the push goes. Raises NotChecked."""
+    held = _existing(root, reported)
+    new_ref = new_ref or len(held) < len(set(reported))
+    revs = "".join(s + "\n" for s in positives) + "".join("^" + s + "\n" for s in held)
+    count = _run(root, ["rev-list", "--count", "--stdin"], revs.encode(), timeout=60).decode().strip()
+    if not url or not count.isdigit() or int(count) == 0 or (int(count) <= PUSH_ASK_REMOTE and not new_ref):
+        return held
     try:
-        r = subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", str(root), "config", "-z", "--show-scope",
-                            "--get-regexp", pattern], capture_output=True, timeout=20, env=env,
-                           stdin=subprocess.DEVNULL)
+        same = _run(root, ["ls-remote", "--get-url", url], timeout=20).decode("utf-8", "replace").strip() == url
+    except NotChecked:
+        same = False
+    if not same:
+        return held
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", GIT_ASKPASS="/usr/bin/false", SSH_ASKPASS="/usr/bin/false",
+               SSH_ASKPASS_REQUIRE="never", LC_ALL="C")
+    try:
+        # The transport the push itself uses (HARDEN would turn it off), in a session of its own:
+        # no terminal, so ssh cannot ask for a passphrase either.
+        r = subprocess.run(["git", "-c", "core.fsmonitor=false", "-C", str(root), "ls-remote", "--", url], capture_output=True,
+                           stdin=subprocess.DEVNULL, timeout=30, env=env, start_new_session=True)
     except (OSError, subprocess.TimeoutExpired):
-        return None
-    if r.returncode not in (0, 1):
-        return None
-    out = []
-    parts = r.stdout.decode("utf-8", "replace").split("\0")
-    for scope, entry in zip(parts[0::2], parts[1::2]):
-        key, _, value = entry.partition("\n")
-        out.append((scope, key, value))
-    return out
-
-
-def _fetch_url(root, name):
-    """The URL a fetch of remote name uses (insteadOf applied) when it is a transport to another
-    machine that no repository setting, command-line setting or variable redirects; else None."""
-    if any(os.environ.get(v) for v in TRANSPORT_ENV):
-        return None
-    try:
-        url = _run(root, ["ls-remote", "--get-url", name], timeout=20).decode("utf-8", "replace").strip()
-    except NotChecked:
-        return None
-    if not _remote_url(url):
-        return None
-    entries = _config_scoped(root, r"^(core\.sshcommand|core\.gitproxy|ssh\.variant|remote\..*\.(uploadpack|vcs|url"
-                                   r"|pushurl)|protocol\..*|http\..*proxy|url\..*)$")
-    if entries is None:
-        return None
-    for scope, key, _value in entries:
-        if scope in ("global", "system"):
-            continue
-        low = key.lower()
-        if scope == "command" or (TRANSPORT_KEYS.match(low) and not low.startswith(("url.", "protocol."))):
-            return None
-    return url
-
-
-def _push_url(root, name):
-    """The URL a push to remote name uses (pushurl and pushInsteadOf applied), or None."""
-    try:
-        return _run(root, ["remote", "get-url", "--push", name], timeout=20).decode("utf-8", "replace").strip() or None
-    except NotChecked:
-        return None
-
-
-def _glob_match(pattern, ref):
-    """The part of ref that the one * in a refspec side stands for ("" for an exact match), or None."""
-    if "*" not in pattern:
-        return "" if pattern == ref else None
-    head, _, tail = pattern.partition("*")
-    if ref.startswith(head) and ref.endswith(tail) and len(ref) >= len(head) + len(tail):
-        return ref[len(head):len(ref) - len(tail)]
-    return None
-
-
-def _fetched_source(ref, refspecs):
-    """True when some refspec writes ref from a branch or tag of the remote."""
-    for spec in refspecs:
-        spec = spec.lstrip("+")
-        if spec.startswith("^") or ":" not in spec:
-            continue
-        src, dst = spec.split(":", 1)
-        star = _glob_match(dst, ref)
-        if star is None:
-            continue
-        source = src.replace("*", star, 1) if "*" in src else src
-        if source.startswith(("refs/heads/", "refs/tags/")) and ".." not in source:
-            return True
-    return False
-
-
-def _record_fetched(root, updates, argv):
-    """Keep the remote-tracking values a real fetch (or clone) writes: what that remote held,
-    with the URL it came from. Recorded only for a fetch that names a configured remote (or
-    none) whose URL reaches another machine (not ".", a path, file:// or a bundle; no setting
-    of the repository, the command line or the environment swaps in another transport or URL),
-    and only for refs written from that remote's branches and tags. A fetch from a path, a URL
-    or "." (which can write any local commit into refs/remotes) records nothing, nor does one
-    naming a remote other than the refs' own."""
-    sub, i = _subcommand_at(argv)
-    if sub not in ("fetch", "clone"):
-        return
-    try:
-        names = set(_run(root, ["remote"]).decode("utf-8", "replace").split())
-    except NotChecked:
-        return
-    explicit = []
-    allowed = names
-    if sub == "fetch":
-        words, multiple = [], False
-        while i < len(argv):
-            a = argv[i]
-            if a == "--":
-                words.extend(argv[i + 1:])
-                break
-            if a in ("--multiple", "--all"):
-                multiple = True
-            elif a in ("--refmap", "--upload-pack") or a.startswith(("--refmap=", "--upload-pack=")):
-                return              # another mapping or program: no evidence of what the remote holds
-            elif a in ("--depth", "--deepen", "--shallow-since", "--shallow-exclude", "--jobs", "-j",
-                       "--negotiation-tip", "--server-option", "-o", "--recurse-submodules-default",
-                       "--submodule-prefix", "--filter"):
-                i += 1
-            elif not a.startswith("-"):
-                words.append(a)
-            i += 1
-        allowed = set(words if multiple else words[:1]) or names
-        if not allowed <= names:
-            return
-        if not multiple:
-            explicit = words[1:]
-            # A refspec whose destination is not a full ref name is resolved by git in ways this
-            # check does not repeat.
-            if any(":" in w and not w.split(":", 1)[1].startswith("refs/") and w.split(":", 1)[1] for w in explicit):
-                return
-    keep = []
-    for name in sorted(allowed):
-        url = _fetch_url(root, name)
-        if url is None:
-            continue
-        try:
-            configured = _run(root, ["config", "--get-all", "remote.%s.fetch" % name]).decode(
-                "utf-8", "replace").split()
-        except NotChecked:
-            configured = []
-        for ref, sha in updates:
-            if not OID.match(sha):
-                continue
-            # A ref an explicit refspec writes is judged by that refspec alone; the others are the
-            # remote-tracking updates the configured refspecs make along the way.
-            named = [w for w in explicit if ":" in w and _glob_match(w.lstrip("+").split(":", 1)[1], ref) is not None]
-            if _fetched_source(ref, named if named else configured):
-                keep.append("%s %s %s %s" % (ref, sha, name, quote(url, safe="")))
-    path = _common_dir(root)
-    safefs = _engine("safefs")
-    if not keep or path is None or safefs is None:
-        return
-    old = (safefs.read_small(path / FETCHED, 1 << 20) or b"").decode("ascii", "replace").splitlines()
-    lines = list(dict.fromkeys([l for l in old if len(l.split()) == 4] + keep))[-FETCHED_KEEP:]
-    try:
-        safefs.write_text(path, path / FETCHED, "".join(l + "\n" for l in lines))
-    except Exception:
-        pass
-
-
-def _fetched_tips(root, remote, push_url=None):
-    """The current remote-tracking tips of remote whose value a fetch of that remote wrote
-    (_record_fetched), when the push goes to the very URL that fetch read and the remote's
-    fetch URL is still that one. A tip moved by update-ref or anything else is not one, nor is
-    one read from another URL than the push goes to."""
-    if not remote or not push_url or not re.match(r"^[A-Za-z0-9][A-Za-z0-9._/-]*$", remote) or ".." in remote:
-        return []
-    path = _common_dir(root)
-    safefs = _engine("safefs")
-    if path is None or safefs is None:
-        return []
-    url = _fetch_url(root, remote)
-    if url is None or url != push_url or _push_url(root, remote) != url:
-        return []
-    wanted = " %s %s" % (remote, quote(url, safe=""))
-    recorded = set(l[:-len(wanted)] for l in (safefs.read_small(path / FETCHED, 1 << 20) or b"").decode(
-        "ascii", "replace").splitlines() if l.endswith(wanted))
-    try:
-        out = _run(root, ["for-each-ref", "--format=%(refname) %(objectname)", "refs/remotes/"])
-    except NotChecked:
-        return []
-    return [line.split()[1] for line in out.decode("utf-8", "replace").splitlines()
-            if line in recorded and len(line.split()) == 2]
+        return held
+    if r.returncode != 0:
+        return held
+    listed = [l.split()[0] for l in r.stdout.decode("ascii", "replace").splitlines() if l.split()]
+    return held + [s for s in _existing(root, listed) if s not in held]
 
 
 def _common_dir(root):
@@ -1338,19 +1182,35 @@ def _common_dir(root):
     return Path(common if os.path.isabs(common) else os.path.join(str(root), common))
 
 
-def _scanned_path(root):
-    common = _common_dir(root)
-    return None if common is None else common / SCANNED
-
-
 def _judged_path(root):
+    """The judged-commit record of the repository holding root: under ~/.ai-rules/data/git, named
+    by its common git folder's real path and inode, so a repository made again at the same path is
+    a new one. Records older installs left in the git folder are removed unread."""
     common = _common_dir(root)
-    return None if common is None else common / JUDGED
-
-
-def _baseline_path(root):
-    common = _common_dir(root)
-    return None if common is None else common / BASELINE
+    shared = _engine("review")
+    if common is None or shared is None:
+        return None
+    try:
+        real = common.resolve()
+        inode = os.stat(str(real)).st_ino
+    except OSError:
+        return None
+    key = hashlib.sha256(("%s:%d" % (real, inode)).encode("utf-8", "surrogateescape")).hexdigest()[:32]
+    folder = Path(shared.SHARED) / "data" / "git"
+    path = folder / (key + ".judged")
+    if not path.exists():
+        for name in LEGACY_RECORDS:
+            legacy = real / name
+            if legacy.is_file() and not legacy.is_symlink():
+                try:
+                    legacy.unlink()
+                except OSError:
+                    pass
+        try:
+            folder.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            return None
+    return path
 
 
 def _read_scanned(path):
