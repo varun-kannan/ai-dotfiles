@@ -2,10 +2,15 @@
 # review-guard.sh - Claude Code hook for the commit gate's own files and records.
 #
 # PreToolUse on Write, Edit and NotebookEdit: holds back a change to a file only the owner makes
-# (anything under ~/.ai-rules, Claude Code's settings*.json and hooks, ~/.git-templates, the
-# global and XDG git config, and a git folder's config, hooks and the gate's records there). The
-# Bash hook never sees these tools, so without this a Write call could clear the ledger, turn the
-# git hooks off or exclude a repository.
+# (anything under ~/.ai-rules, Claude Code's settings, hooks, agents and commands, the shell
+# startup files, ~/.git-templates, the global and XDG git config, and a git folder's config, hooks
+# and the gate's records there), a project settings change that turns the guards off, and text
+# git would read as config that runs a program. The Bash hook never sees these tools, so without
+# this a Write call could clear the ledger, turn the git hooks off or exclude a repository. Every
+# call goes to the engine: the file system, not a reading of the path here, decides which file
+# a name reaches (case folding, links, JSON escapes).
+# PreToolUse on MCP tools that run a command in a terminal: holds them back.
+# ConfigChange on project and local settings: blocks a reload that turns the guards off.
 # PostToolUse on Write and Edit: a review stamp written under .harness/reviews goes into the
 # review ledger at once, before anything can delete it.
 # SessionStart, Stop and SessionEnd: records what harness-exclude and trusted hold when a
@@ -23,34 +28,10 @@ SHARED="${AI_RULES_HOME:-$HOME/.ai-rules}"
 [ -f "$SHARED/engine/review.py" ] || exit 0
 command -v python3 >/dev/null 2>&1 || exit 0
 input="$(cat)"
-# Most Write and Edit calls touch none of this: those go on without Python. A file that is a
-# symbolic link may lead anywhere, so it gets the full look.
 case "$input" in
-  *'"PreToolUse"'*)
-    file=""
-    if [[ "$input" =~ \"(file_path|notebook_path)\"[[:space:]]*:[[:space:]]*\"([^\"]*)\" ]]; then file="${BASH_REMATCH[2]}"; fi
-    # The folder with its links resolved, so a link to ~/.ai-rules or a git folder is seen too.
-    real=""
-    if [ -n "$file" ]; then
-      real="$(cd "$(dirname -- "$file")" 2>/dev/null && pwd -P)/$(basename -- "$file")" || real=""
-    fi
-    # Letter case is ignored: on a case-insensitive volume ~/.GITCONFIG and .Git/Config are the
-    # owner's files. Text naming hooksPath or a config include gets the content check.
-    shopt -s nocasematch
-    case "$input $real" in
-      *ai-rules*|*ai-dotfiles-*|*harness-exclude*|*trusted*|*harness.off*|*.claude/settings*|*.claude/hooks*|\
-      *git-templates*|*gitconfig*|*.config/git*|*/hooks/*|*/hooks|*/config|*/config.worktree|\
-      *hookspath*|*include*) ;;
-      *)
-        # A second hard link to an owner's file has a name of its own: such a file gets the full look.
-        case "$file" in /*) path="$file" ;; *) path="./$file" ;; esac
-        if [ -n "$file" ] && [ ! -L "$file" ] && { [ ! -f "$path" ] || [ -z "$(find "$path" -maxdepth 0 -links +1 2>/dev/null)" ]; }; then
-          exit 0
-        fi ;;
-    esac
-    shopt -u nocasematch ;;
   *'"PostToolUse"'*)
-    case "$input" in *.harness/reviews/*) ;; *) exit 0 ;; esac ;;
+    # A tool call or reload whose own text says "PostToolUse" (a file of that name) is not skipped.
+    case "$input" in *.harness/reviews/*|*'"PreToolUse"'*|*'"ConfigChange"'*) ;; *) exit 0 ;; esac ;;
 esac
 cd / 2>/dev/null || exit 0
 python3 -I -c '
@@ -59,10 +40,13 @@ sys.path.insert(0, sys.argv[1])
 try:
     from engine import review
 except Exception:
-    sys.exit(0)
+    sys.exit(1)
 sys.exit(review.event_hook(sys.stdin))
 ' "$SHARED" <<HOOKINPUT
 $input
 HOOKINPUT
-[ $? -eq 2 ] && exit 2
+rc=$?
+[ $rc -eq 0 ] && exit 0
+# A failure while judging a tool call or a settings reload holds it; elsewhere it is ignored.
+case "$input" in *'"PreToolUse"'*|*'"ConfigChange"'*) exit 2 ;; esac
 exit 0
