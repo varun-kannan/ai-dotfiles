@@ -2837,10 +2837,17 @@ class _Reader:
         if name in WRAPPERS:
             for j, word in enumerate(rest):
                 base = os.path.basename(word)
-                if (GIT_NAME.match(base) or base in SHELLS or base in ("eval", "env") or base in RUNNERS
+                # Every program class the reader handles bare is read behind a wrapper too, so
+                # "nice make deploy" gets the same look as "make deploy".
+                if (GIT_NAME.match(base) or base in SHELLS or base in EDITORS or base in TASK_RUNNERS
+                        or base in ("eval", "env") or base in RUNNERS or base in WRAPPERS
                         or INTERPRETER.match(base) or "$" in word or "`" in word or "/" in word):
                     self.command(rest[j:], env, redirs, depth)
                     return
+            return
+        if name == "busybox" and rest and not rest[0].startswith("-"):
+            # busybox <applet> ...: the first word picks the program, as if it were run by name.
+            self.command(rest, env, redirs, depth)
             return
         if name in SHELLS:
             flags = [a for a in rest if a.startswith("-") and not a.startswith("--")]

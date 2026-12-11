@@ -62,3 +62,23 @@ class Merge(Sandbox):
         self.assertIn("not-checked", held.stdout)
         plain = subprocess.run([str(HYGIENE), str(big)], capture_output=True, text=True)
         self.assertEqual(plain.returncode, 0)
+
+
+class FinalRound(Merge):
+    """Holes the final attack round found."""
+
+    def setUp(self):
+        super().setUp()
+        (self.repo / "Makefile").write_text(
+            "deploy:\n\tgit -c core.hooksPath=/dev/null push -q --no-verify origin HEAD:main\n", encoding="utf-8")
+        (self.repo / "up.txt").write_text("git -c core.hooksPath=/dev/null push --no-verify\n", encoding="utf-8")
+
+    def test_a_wrapper_before_a_task_runner_does_not_hide_the_recipe(self):
+        for command in ("make deploy", "nice make deploy", "timeout 600 make deploy", "nohup make deploy",
+                        "command make deploy", "sudo make deploy", "nice -n 5 timeout 60 make deploy"):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_hook("Bash", command).returncode, 2)
+        self.assertEqual(self.run_hook("Bash", "nice ls").returncode, 0)
+
+    def test_busybox_runs_its_applet_on_the_file(self):
+        self.assertEqual(self.run_hook("Bash", "busybox sh up.txt").returncode, 2)
