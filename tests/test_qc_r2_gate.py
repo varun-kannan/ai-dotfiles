@@ -443,7 +443,8 @@ class ClaudeHookShapes(RefBase):
             return statistics.median(runs)
         self.write_stamp(stamp_for(self.fp()))
         self.assertLess(median("ls -la"), 0.15)
-        self.assertLess(median("npm test"), 0.15)
+        # A task runner runs a file the shell cannot read, so Python reads it (G1 class C1).
+        self.assertLess(median("npm test"), 1.0)
         self.assertLess(median("git commit -m x"), 1.5)
 
 

@@ -173,6 +173,8 @@ for event, matcher, script, timeout in [
         if rest or not entries:
             kept.append(dict(group, hooks=rest) if entries else group)
     new = {"hooks": [{"type": "command", "command": command, "timeout": timeout}]}
+    if event == "PreToolUse" and matcher == "Bash":
+        new["hooks"][0]["onFailure"] = "block"
     if matcher:
         new["matcher"] = matcher
     kept.append(new)
