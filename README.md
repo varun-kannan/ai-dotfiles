@@ -27,12 +27,12 @@ agents/
   definitions/              ten subagents, installed to ~/.claude/agents
   claude-code/              agent.env, setup.sh, hooks/
   codex/                    agent.env
-  gemini-cli/               agent.env (installed even before Gemini CLI is)
-  opencode/                 agent.env (installed even before OpenCode is)
+  gemini-cli/               agent.env (installed when ~/.gemini exists)
+  opencode/                 agent.env (installed when ~/.config/opencode exists)
   cursor/                   agent.env, setup.sh (prints the paste step)
   hermes/                   agent.env (skills only)
   devin/                    agent.env, setup.sh (repo AGENTS.md, written by the engine)
-  chatgpt-app/              agent.env, setup.sh (prints the paste step; keeps a local copy)
+  chatgpt-app/              agent.env, setup.sh (prints the paste step)
   claude-app/               agent.env, setup.sh (prints the paste step)
 commands/                   15 slash commands, installed to ~/.claude/commands
 skills/                     23 skills, one folder each with SKILL.md
@@ -46,10 +46,12 @@ bin/                        only these six are installed
   check-deps                imports not declared in the project manifest
   context-manager.py        picks which agents, skills and rules fit a task and tier budget
   gate-excluded             fast answer for the git hooks: is this repository in harness-exclude
-  harness                   project engine CLI: status, doctor, tokens, trust, untrust, init, remove, plan, review, eval, learn, context
+  harness                   project engine CLI: status, doctor, tokens, trust, untrust, exclude, confirm, init, remove, plan, review, eval, learn, context
 hooks/git/
   pre-commit                blocks hygiene violations, secrets and conflict markers in the staged content
   commit-msg                strips AI attribution trailers
+  reference-transaction     checks every branch and tag update, --no-verify commits included
+  pre-push                  checks the commits a push sends that the remote does not hold
   pre-applypatch,
   applypatch-msg            hand git am patches to our pre-commit and commit-msg, when those are ours
   post-checkout, post-merge keep a project's setup current after clone, checkout and pull
@@ -65,11 +67,11 @@ tool list and a model; each slash command hands the request to one of them.
 
 | Command | Subagent |
 |---|---|
-| `/plan` | planner |
-| `/review` | code-reviewer |
+| `/harness-plan` | planner |
+| `/harness-review` | code-reviewer |
 | `/test` | tester |
 | `/security` | security-reviewer |
-| `/design`, `/architecture` | architect |
+| `/harness-design`, `/architecture` | architect |
 | `/scope` | architect |
 | `/explain-architecture` | architect |
 | `/qc` | qc-analyst |
@@ -78,7 +80,11 @@ tool list and a model; each slash command hands the request to one of them.
 | `/clean` | clean-code |
 | `/api-docs` | api-documenter |
 | `/precommit` | qc-analyst, then security-reviewer; writes the review stamp |
-| `/context` | none; runs `harness context` and reads the sections it points to |
+| `/harness-context` | none; runs `harness context` and reads the sections it points to |
+
+The four `harness-` names replace `/plan`, `/review`, `/design` and `/context`, which clash with
+Claude Code's own commands. The installer removes an unchanged copy of an old one; `harness doctor`
+names one you edited.
 
 The architect owns a project's `.harness/profile.md` (purpose, stage, requirements
 marked stated or inferred, growth plan), its design decisions and
@@ -101,37 +107,35 @@ files, or a path you name, one refactor at a time with the tests run before and 
 TypeScript types and a breaking-change log to `.harness/api/`.
 
 Before a commit, `/precommit` (or `harness review` from a terminal or IDE) reviews the
-staged changes and writes `.harness/reviews/<fingerprint>.json`. The git pre-commit
-hook blocks a commit only on open critical or high security findings, unresolved conflict
-markers and secrets, plus its existing hygiene blocks. Every open critical or high finding
-the engine sees is copied to a review ledger inside `.git`, so editing, deleting or moving
-the stamp lifts nothing: a finding blocks while its file (or the same content under another
-name) is staged, until a later review of that file no longer lists it or you accept the risk
-in a terminal with `harness review --accept ID`. A missing or out-of-date review with nothing
-open only warns. In Claude Code, a separate hook runs the same checks, secrets and conflict
-markers included, before any Bash command that may write a commit: `git commit` in any form
-(`--no-verify` included), merges, cherry-picks, stash, `commit-tree`, `update-ref`, rebase,
-what a push sends, and anything it cannot read, such as `eval`, `sh -c "$x"` or a pipe into a
-shell. It holds the command only when a check would block. Any visible way to move git's hooks
-(`core.hooksPath`, config includes, `GIT_CONFIG_*`, `HOME` for git, `git push --no-verify`) is
-held outright, with variables set earlier in the same command filled in. Where the effective
-hooks path skips the engine's pre-commit, it judges commits and pushes itself and holds only a
-real finding. Behind it, the git
-`reference-transaction` hook checks every branch update for secrets, conflict markers and
-open ledger findings, `--no-verify` included, and `pre-push` checks again before commits leave
-the machine. Content from upstream gets no exemption: a fetch is free, and what it brought is
-checked when it lands on a branch, so a pull whose history holds a fixture that looks like a
-secret stops until you run it with `AI_GATE_BYPASS=1` in a terminal. A clone's own updates
-pass. Only `AI_GATE_BYPASS=1`, typed by you for one command, skips these hooks. A program that
-runs as you can still set a hooks override inside its own code or write inside `.git`, so CI
-remains the backstop.
-`harness review` runs only in a
-repository you trust, without the repository's Claude Code settings, MCP servers or agents.
+staged changes and writes `.harness/reviews/<fingerprint>.json`. A commit is blocked only for
+secrets, unresolved conflict markers, open critical or high review findings and the hygiene
+checks; a missing or out-of-date review with nothing open only warns. Open critical and high
+findings are copied to a review ledger in the git folder, so editing or deleting the stamp lifts
+nothing. You accept a risk in a terminal with `harness review --accept ID`.
+
+How the policy is applied:
+
+- In Claude Code, a hook reads every Bash, PowerShell and Monitor command. It holds one that
+  may write a commit the gate would block, one it cannot read, and the switches only you may
+  use: anything that moves or skips git's hooks, `AI_GATE_BYPASS`, `GIT_EXEC_PATH`,
+  `AI_RULES_HOME`, writes to your setup files, and a commit in the ai-dotfiles checkout you
+  installed from.
+- The git hooks `pre-commit`, `reference-transaction` (every branch update, `--no-verify`
+  commits included) and `pre-push` run whatever tool started git. When the gate or python3
+  cannot run, they block.
+- Upstream content gets no exemption: a pull whose history holds a fixture that looks like a
+  secret stops until you run it again with `AI_GATE_BYPASS=1`. That variable counts only in
+  your own terminal, outside Claude Code.
+
+The full policy, every switch that turns a check off, and the limits no local hook can close
+are in [docs/ENGINE.md](docs/ENGINE.md#commit-policy) and
+[INSTALL.md](INSTALL.md#limitations). `harness review` runs only in a repository you trust,
+without the repository's Claude Code settings, MCP servers or agents.
 
 `harness context QUERY|AREA|--full|--build|--eval` finds the `.harness/` sections a
 prompt or area needs, from a local index. Like the prompt hook, it works only in a repository
 you trust or a folder the engine saw empty first. The prompt hook runs it in shadow mode (log
-only) until you switch it on; see `docs/ENGINE.md`. `/context <area or query> | full`
+only) until you switch it on; see `docs/ENGINE.md`. `/harness-context <area or query> | full`
 runs it from a session.
 
 Every project is set up automatically: open a Claude Code session in it, `cd` into it,
@@ -154,7 +158,10 @@ folders, `~/.ai-rules/harness-exclude` (with the worktrees and submodules of a l
 repo) and `.harness-skip` are left alone. `harness
 status`, `harness status --all`, `harness init --all`, `harness doctor` and `harness remove`
 are for looking and overriding. Git hooks run a kept `<hook>.local` first, then do nothing
-in an excluded repository. Doctor and SessionStart warn when husky, lefthook, pre-commit or another
+in an excluded repository. A `harness-exclude` line keeps the engine out at once, but turns
+the commit gate off only after you confirm it in your own terminal: `harness exclude PATH`
+adds and confirms a line, and `harness confirm` confirms lines added another way and a
+changed `.harness/config.json`. Doctor and SessionStart warn when husky, lefthook, pre-commit or another
 hooks path replaces the repo's engine pre-commit without calling it; there the Claude Code hook
 judges commits and pushes itself and holds only a real finding. `git send-pack` and
 `git http-push` run no git hook: the Claude Code hook judges what they send, and in a terminal
@@ -218,7 +225,9 @@ To make the loader select a skill, add it to `config/skill-metadata.json` and
 |---|---|---|
 | Rules files | Every configured agent | Instruction; usually followed |
 | Claude Code write hooks | Files Claude Code writes with its Write, Edit and NotebookEdit tools (not through the Bash tool) | Blocks the write |
+| Claude Code command hooks | Bash, PowerShell and Monitor commands; MCP tools that run commands are held outright | Holds the command |
 | git `pre-commit` | Ordinary commits and `git am` patches, from any tool; see [installation limits](INSTALL.md#where-each-layer-lets-things-through) | Blocks the commit |
+| git `reference-transaction`, `pre-push` | Every branch and tag update made through git, and what a push sends | Blocks the update or the push |
 | git `commit-msg` | Commit messages | Removes attribution |
 
 Chat replies are covered by instructions alone. Tested against fresh sessions,
@@ -229,7 +238,7 @@ typographic characters are a warning.
 Prose style in Markdown is reported only when you run the scanner yourself
 (`bin/content-hygiene FILE`); the hooks do not block or show it.
 
-Run the scanner's own tests with `bin/content-hygiene --self-test`, the loader's with
+Run the scanner's own tests with `python3 -m unittest tests.test_hygiene_cases`, the loader's with
 `python3 bin/context-manager.py --self-test`, and the engine's with
 `python3 -m unittest discover -s tests`.
 
