@@ -1863,7 +1863,8 @@ KEYWORDS = {"if", "then", "else", "elif", "do", "while", "until", "!", "{", "}",
 WRAPPERS = {"command", "exec", "nohup", "builtin", "nice", "sudo", "doas", "timeout", "gtimeout", "stdbuf", "ionice",
             "chronic", "caffeinate", "unbuffer", "setsid", "flock", "nocorrect", "noglob", "function", "coproc", "arch",
             "time", "xcrun", "rlwrap", "torsocks", "proxychains", "proxychains4", "chrt", "taskset", "nsenter",
-            "firejail", "sandbox-exec", "with-contenv", "dotenv", "direnv", "taskpolicy", "renice"}
+            "firejail", "sandbox-exec", "with-contenv", "dotenv", "direnv", "taskpolicy", "renice",
+            "lldb", "gdb", "valgrind", "strace", "ltrace", "dtruss", "perf"}
 # Programs that run a command whose arguments they make up: what they run cannot be read here.
 RUNNERS = {"xargs", "parallel", "find", "watch", "entr", "fd", "script", "flatpak-spawn"}
 # Shells, and editors that run shell commands from their arguments or input (ed '!cmd', vi
@@ -2553,6 +2554,20 @@ class _Reader:
                     self.script(word, depth=1)
         self.actions.append({"kind": "opaque", "folder": self.folder if folder is _MISSING else folder, "env": {}})
 
+    def _pipe_may_run_git(self):
+        """True when what is piped into a shell names git or comes from files (a pattern included)
+        that mention git."""
+        import glob
+        text = self.pipe_text or ""
+        if "git" in text:
+            return True
+        for word in re.findall(r"[\w./~@*?\[\]+-]+", text)[:64]:
+            for one in glob.glob(os.path.join(self.folder or self.cwd, os.path.expanduser(word)))[:16]:
+                data = safefs.read_small(one, 1 << 20)
+                if data is not None and b"git" in data:
+                    return True
+        return False
+
     def _made_here(self, path, task_file=False):
         """True when the command names the missing script more than once: it is made, copied,
         moved or linked there and then run. A file an npm script names that is simply absent is not."""
@@ -2933,6 +2948,10 @@ class _Reader:
                     if op == "<" and "$" not in target and "`" not in target:
                         self.script(target, shell=True)
                 self.made_code(here)
+                if self._pipe_may_run_git():
+                    self.unread("", "", "a shell reads its commands from a pipe that may carry git, which the "
+                                "commit gate cannot read")
+                    return
                 self.opaque()             # reads its commands from stdin: a pipe, a here-string, a file
             return
         if name in EDITORS:

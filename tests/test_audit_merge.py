@@ -185,7 +185,7 @@ class FinalRound(Merge):
         (self.repo / "up.txt").write_text("git push --no-verify\n", encoding="utf-8")
         (self.repo / "Makefile").write_text("deploy:\n\tgit push --no-verify\n", encoding="utf-8")
         (self.repo / "notes.txt").write_text("deploy:\n\tgit push --no-verify\n", encoding="utf-8")
-        for command in ("sh up*.txt", "sh u[p].txt", "sh nothing*.sh", "taskpolicy -c utility make deploy",
+        for command in ("cat up*.txt | sh", "lldb -b -o run -- make deploy", "sh up*.txt", "sh u[p].txt", "sh nothing*.sh", "taskpolicy -c utility make deploy",
                         "cp notes.txt Makefile2 && make -f Makefile2", "rm Makefile; cp notes.txt Makefile && make",
                         "time -p nice make deploy", "echo deploy | xargs make"):
             with self.subTest(command=command):
@@ -196,4 +196,16 @@ class FinalRound(Merge):
 
     def test_a_scanner_that_is_not_content_hygiene_is_ignored(self):
         text = (ROOT / "agents" / "claude-code" / "hooks" / "pre-write-guard.sh").read_text(encoding="utf-8")
-        self.assertIn('case "${CONTENT_HYGIENE_BIN:-}" in */content-hygiene)', text)
+        self.assertIn('cmp -s "$CONTENT_HYGIENE_BIN" "$HYGIENE"', text)
+        # A planted stand-in with the right name is ignored when a scanner is installed.
+        self.link_shared()
+        fake = self.tmp / "fakebin" / "content-hygiene"
+        fake.parent.mkdir()
+        fake.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        fake.chmod(0o755)
+        payload = json.dumps({"tool_name": "Write", "tool_input": {"file_path": str(self.repo / "z.md"),
+                              "content": "a" + chr(0x200B) + "b\n"}})
+        r = subprocess.run([str(ROOT / "agents" / "claude-code" / "hooks" / "pre-write-guard.sh")], input=payload,
+                           capture_output=True, text=True, timeout=60, cwd=str(self.tmp),
+                           env=dict(os.environ, CONTENT_HYGIENE_BIN=str(fake)))
+        self.assertEqual(r.returncode, 2, r.stderr)

@@ -22,9 +22,12 @@ IFS="$_ifs"; PATH="${_p:-/usr/bin:/bin}"
 PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH"; export PATH
 
 HYGIENE="${AI_RULES_HOME:-$HOME/.ai-rules}/bin/content-hygiene"
-# Another scanner counts only if it is a content-hygiene: CONTENT_HYGIENE_BIN=/usr/bin/true must not
-# turn the write checks off.
-case "${CONTENT_HYGIENE_BIN:-}" in */content-hygiene) HYGIENE="$CONTENT_HYGIENE_BIN" ;; esac
+# Another scanner counts only where none is installed, or as a copy of the installed one:
+# CONTENT_HYGIENE_BIN pointing at a stand-in must not turn the write checks off.
+case "${CONTENT_HYGIENE_BIN:-}" in
+  */content-hygiene)
+    if [ ! -e "$HYGIENE" ] || cmp -s "$CONTENT_HYGIENE_BIN" "$HYGIENE"; then HYGIENE="$CONTENT_HYGIENE_BIN"; fi ;;
+esac
 _rec="${AI_RULES_HOME:-$HOME/.ai-rules}"/data/python
 # The installer may record the python3 to use (data/python, an owner file like claude-path);
 # without one, the first python3 on the system-first PATH.
