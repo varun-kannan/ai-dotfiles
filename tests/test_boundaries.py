@@ -2881,7 +2881,7 @@ class RoundTwelveGuard(Sandbox):
                 at, blocks = end + 1, blocks + 1
             self.assertGreater(blocks, 0, path.name)
         guard = hooks[0].read_text()
-        body = guard[guard.index('HYGIENE="$HYGIENE" python3 -I -c \'') + len('HYGIENE="$HYGIENE" python3 -I -c \''):]
+        body = guard[guard.index('HYGIENE="$HYGIENE" "$PY" -I -c \'') + len('HYGIENE="$HYGIENE" "$PY" -I -c \''):]
         code, _, tail = body.partition("'")
         self.assertTrue(tail.lstrip().startswith("rc=$?"), "the guard is one Python block, then the exit check")
         compile(code, "pre-write-guard", "exec")
