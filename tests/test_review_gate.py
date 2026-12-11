@@ -142,6 +142,12 @@ class Stamps(GateCase):
             broken.append(json.dumps(data))
         for text in broken:
             with self.subTest(text=text[:80]):
+                # U2-13: a malformed stamp's open critical or high findings now reach the ledger, so
+                # each case starts from an empty ledger, as the cases above do.
+                ledger = review.ledger_path(self.repo)
+                for path in (ledger, review.mirror_path(ledger), review._existed_path()):
+                    if path.exists():
+                        path.unlink()
                 self.write_stamp(text, fp)
                 state, problems = review.load_stamp(self.repo, fp)
                 self.assertEqual(state, "malformed")
@@ -481,6 +487,10 @@ class ReviewCLICase(GateCase):
         os.symlink(ROOT / "agents", self.shared / "agents")
 
     def harness(self, *args, path=None, **env):
+        # claude is looked up where the installer recorded it, not on PATH (G1-15): the record
+        # names the first PATH folder here, so the fake (or, with /usr/bin, none) is found.
+        (self.shared / "data").mkdir(exist_ok=True)
+        (self.shared / "data" / "claude-path").write_text((path or str(self.bin)).split(":")[0] + "\n")
         e = dict(os.environ, PATH=path or "%s:/usr/bin:/bin" % self.bin, FAKE_LOG=str(self.log),
                  FAKE_STAMP=json.dumps(stamp_for("FP")))
         e.update(env)

@@ -14,7 +14,7 @@ import time
 import unittest
 from unittest import mock
 
-from helpers import ME, ROOT, git, git_env, make
+from helpers import ME, ROOT, confirm, git, git_env, make
 
 from engine import review
 from test_qc_r1_gate import AWS, CONFLICT, GHT, Base, owner_terminal_run
@@ -306,13 +306,13 @@ class PrePush(RefBase):
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("AI_GATE_BYPASS=1", r.stderr)
 
-    def test_clean_pushes_go_through_and_are_remembered(self):
+    def test_clean_pushes_go_through_and_leave_nothing_in_the_git_folder(self):
+        # U2-7, U2-11: no pushed-scanned record any more (the remote's own answer decides), and no
+        # gate record in .git, where a git command could write it.
         self.sh("git commit -qm ok")
         r = self.sh("git push -q origin HEAD:refs/heads/main")
         self.assertEqual(r.returncode, 0, r.stderr)
-        common = git(self.repo, "rev-parse", "--git-common-dir").stdout.strip()
-        cache = (self.repo / common if not os.path.isabs(common) else common) / "ai-dotfiles-pushed-scanned"
-        self.assertIn(self.head(), cache.read_text(encoding="utf-8"))
+        self.assertEqual([p.name for p in (self.repo / ".git").iterdir() if p.name.startswith("ai-dotfiles-")], [])
 
 
 class ClaudeHookShapes(RefBase):
@@ -518,10 +518,13 @@ class Ledger(RefBase):
         (self.shared / "harness-exclude").write_text(str(self.repo) + "\n", encoding="utf-8")
         r = self.hook("git commit -qm x")
         self.assertEqual(r.returncode, 2, "a line added during the session does not turn the gate off")
-        self.assertIn("added during a live Claude Code session", r.stderr)
+        self.assertIn("has not been confirmed by the owner", r.stderr)
         end = {"hook_event_name": "SessionEnd", "cwd": str(self.repo), "session_id": "s1"}
         review.event_hook(io.StringIO(json.dumps(end)))
-        self.assertEqual(self.hook("git commit -qm x").returncode, 0, "the owner's line counts once the session ends")
+        # G1-11: the end of the session is not enough; the owner's harness confirm is.
+        self.assertEqual(self.hook("git commit -qm x").returncode, 2, "an unconfirmed line counts after the session too")
+        confirm(self.shared, exclude=[str(self.repo)])
+        self.assertEqual(self.hook("git commit -qm x").returncode, 0, "the owner's confirmed line counts")
 
     def test_a_config_downgrade_written_during_a_session_is_not_read(self):
         self.stage({"a.txt": CONFLICT})
@@ -542,11 +545,14 @@ class Ledger(RefBase):
                            input="yes\n", capture_output=True, text=True, env=env, timeout=120)
         self.assertEqual(r.returncode, 2, r.stdout)
 
-    def test_a_local_clone_of_an_excluded_repo_is_excluded_for_the_gate(self):
+    def test_a_local_clone_of_an_excluded_repo_is_not_excluded_for_the_gate(self):
+        # U2-10: remote.origin.url is the repository's own setting; it no longer turns the gate off.
         clone = self.tmp / "clone"
         subprocess.run(["git", "clone", "-q", str(self.repo), str(clone)], check=True, env=git_env())
         (self.shared / "harness-exclude").write_text(str(self.repo) + "\n", encoding="utf-8")
-        self.assertEqual(review.gate_exclusion(clone), "listed")
+        confirm(self.shared, exclude=[str(self.repo)])
+        self.assertEqual(review.gate_exclusion(self.repo), "listed")
+        self.assertEqual(review.gate_exclusion(clone), "none")
 
 
 class Installed(unittest.TestCase):

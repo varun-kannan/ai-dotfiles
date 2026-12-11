@@ -7,25 +7,28 @@
 # hook that does not read its input.
 [ "${1:-}" = prepared ] || [ -x "$0.local" ] || exit 0
 # reference-transaction - the commit gate for every branch and tag update made through git.
+# Needs git 2.28 or newer (the first with this hook); git 2.46 and newer also pass symbolic ref
+# updates, which are refused for branches and tags.
 #
 # git runs this before it moves any ref, whatever moves it: git commit (with --no-verify too),
 # merge, cherry-pick, rebase, reset, update-ref, a commit-tree result merged in, a pull, a tag.
 # In the "prepared" state a non-zero exit aborts the whole update. It judges the new content of
-# the commits a branch (refs/heads/*), tag or replace ref is moved to, against what the branches
-# and tags held before: new files get the secret and conflict marker scan and the review ledger
+# the commits a branch (refs/heads/*), tag or replace ref is moved to, against what the plain
+# branches held before: new files get the secret and conflict marker scan and the review ledger
 # check, new commit and tag messages the secret scan (bin/commit-gate --transaction); the hygiene
-# scan stays with pre-commit. Remote-tracking refs are never a reason to trust content: an
-# update of refs/remotes/* is not judged (a fetch stays free), and what it brought is judged when
-# it lands on a branch or tag, so a pull of upstream commits is judged like local work. A
-# clone's own updates in a repository with no branch or tag yet are the starting point and are
-# let through. HEAD alone (a detached HEAD, a rebase in progress), the stash, notes and
-# deletions are not judged: a branch they end up on is.
+# scan stays with pre-commit. Tags, symbolic branches and remote-tracking refs never vouch for
+# content: an update of refs/remotes/* is not judged, nor a tag a fetch writes (a fetch stays
+# free); what they brought is judged when it lands on a branch, so a pull of upstream commits is
+# judged like local work. A clone's own first branches are the starting point and are let
+# through. HEAD alone (a detached HEAD, a rebase in progress), the stash, notes and deletions are
+# not judged: a branch they end up on is.
 #
-# A commit that pre-commit has just passed is let through at once: pre-commit records the tree
-# it approved and the one commit it sat on, and a new commit with exactly that tree and that
-# parent, on the branch that held that parent, needs no second look. The record is used once. An
-# update that brings no new file content and no message that could hold a secret (a rebase
-# without conflicts, a fast-forward to a branch's commit) is let through without starting Python.
+# Two fast paths start no Python. A commit pre-commit has just passed: pre-commit records the
+# tree it approved and the one commit it sat on (under ~/.ai-rules, where git commands run in the
+# repository cannot write), and a new commit with exactly that tree and parent, on the branch that
+# held that parent, whose raw message holds nothing shaped like a secret, needs no second look.
+# The record is used once. And an update that brings no new file content and no message shaped
+# like a secret (a rebase without conflicts, a fast-forward to a branch's commit).
 #
 # The owner may skip this check, and pre-commit's policy checks, for one command:
 #   AI_GATE_BYPASS=1 git ...
@@ -38,48 +41,61 @@ for _d in $PATH; do case "$_d" in /*) _p="${_p:+$_p:}$_d" ;; esac; done
 IFS="$_ifs"; PATH="${_p:-/usr/bin:/bin}"; export PATH
 input="$(cat)"
 if [ -x "$0.local" ]; then printf '%s\n' "$input" | "$0.local" "$@" || exit $?; fi
+# From here on only fixed system folders, after the git-core folder git puts first: an inherited
+# PATH entry (a virtualenv, a folder of the repository) could put another grep or awk in front.
+case "$PATH" in */git-core:*) PATH="${PATH%%:*}:/usr/bin:/bin:/usr/sbin:/sbin" ;; *) PATH=/usr/bin:/bin:/usr/sbin:/sbin ;; esac
 [ "${1:-}" = prepared ] || exit 0
-# Most updates in a rebase move HEAD alone: end those without starting another program. Updates
-# of remote-tracking refs are not judged; the gate only records the tips a real fetch wrote, which
-# pre-push takes as what that remote holds.
-case "$input" in *" refs/heads/"*|*" refs/tags/"*|*" refs/replace/"*|*" refs/remotes/"*) ;; *) exit 0 ;; esac
+# Most updates in a rebase move HEAD alone, and a fetch mostly refs/remotes: end those without
+# starting another program.
+case "$input" in *" refs/heads/"*|*" refs/tags/"*|*" refs/replace/"*) ;; *) exit 0 ;; esac
+# The install writes its own folder and Python here. A hook copied by hand falls back to
+# ~/.ai-rules; no variable chooses them, so none can point the gate at an empty folder.
+SHARED='@AI_RULES_DIR@'
+case "$SHARED" in /*) ;; *) SHARED="$HOME/.ai-rules" ;; esac
+AI_RULES_HOME="$SHARED"; export AI_RULES_HOME
 
-# The updates that are judged: a new value (not a symbolic ref, not a deletion) for a branch, a
-# tag or a replace ref. One filter over the whole input, however many refs it names.
+# The updates that are judged: a new value (not a deletion) for a branch, a tag or a replace ref.
 want="$(printf '%s\n' "$input" | awk '$2 ~ /^[0-9a-f]+$/ && $2 ~ /[1-9a-f]/ &&
   ($3 ~ /^refs\/heads\// || $3 ~ /^refs\/tags\// || $3 ~ /^refs\/replace\//) { print }')"
-remote="$(printf '%s\n' "$input" | awk '$2 ~ /^[0-9a-f]+$/ && $2 ~ /[1-9a-f]/ && $3 ~ /^refs\/remotes\// { print }')"
-[ -n "$want$remote" ] || exit 0
+symbolic="$(printf '%s\n' "$input" | awk '$2 ~ /^ref:/ && ($3 ~ /^refs\/heads\// || $3 ~ /^refs\/tags\//) { print $3 }')"
+[ -n "$want$symbolic" ] || exit 0
 # A repository in ~/.ai-rules/harness-exclude is left alone: nothing judged, nothing recorded.
-EXCL="${AI_RULES_HOME:-$HOME/.ai-rules}/bin/gate-excluded"
+EXCL="$SHARED/bin/gate-excluded"
 [ -x "$EXCL" ] && "$EXCL" && exit 0
 
 if [ "${AI_GATE_BYPASS:-0}" = "1" ]; then
   echo "reference-transaction: AI_GATE_BYPASS=1, so the commit gate did not check this update" >&2
-  # The owner let these commits onto a branch (an upstream fixture taken at a pull): they go into
-  # the judged-commit cache, so pre-push and later updates do not stop them again.
-  common="$(git rev-parse --git-common-dir 2>/dev/null)" || common=""
-  case "$common" in /*) ;; "") ;; *) common="$PWD/$common" ;; esac
-  cache="$common/ai-dotfiles-scanned-commits"
-  if [ -n "$common" ] && [ -n "$want" ] && [ ! -L "$cache" ] && tmpc="$(mktemp "$common/.ai-dotfiles-judged.XXXXXX" 2>/dev/null)"; then
-    { cat "$cache" 2>/dev/null; printf '%s\n' "$want" | awk '{ print $2 }'; } \
-      | awk '/^[0-9a-f]+$/ && !seen[$0]++' | tail -n 2000 > "$tmpc" && mv -f "$tmpc" "$cache" 2>/dev/null || rm -f "$tmpc"
-  fi
   exit 0
 fi
-GATE="${AI_RULES_HOME:-$HOME/.ai-rules}/bin/commit-gate"
-[ -x "$GATE" ] || exit 0
-command -v python3 >/dev/null 2>&1 || exit 0
+# A symbolic branch or tag can point into refs/remotes, where commits are never judged, while git
+# lists it with the branches. None is made here.
+if [ -n "$symbolic" ]; then
+  echo "reference-transaction: a symbolic branch or tag ($(printf '%s' "$symbolic" | head -1)) was not made: the" \
+       "commit gate cannot judge what it points to. Use a plain branch (git branch NAME TARGET); the owner may" \
+       "run AI_GATE_BYPASS=1 git ... in a terminal." >&2
+  exit 1
+fi
 G="git -c core.fsmonitor=false"
+# A shape any secret bin/commit-gate finds in a message must take (its SECRETS, KEY_HEADER,
+# BASE64_PEM, PUTTY_KEY, DOCKER_AUTH, OPENAI and URL_CREDS), in any letter case. It may match more than a
+# secret (that only starts the full check), never less: tests/test_audit_git.py keeps it so.
+SIGNAL='akia|asia|abia|acca|gh[pousr]_|github_pat_|glpat-|xox[abposr]-|hooks\.slack\.com|[sr]k_live_|aiza|sk-ant-|npm_|pypi-|sg\.|hf_|sk[0-9a-f]{32}|access_?key|secret_key|accountkey=|private +key|ls0tls1crudjti|putty-user-key-file-|t3blbkfj|"auth"|://[^[:space:]/@]*:[^[:space:]/@]+@'
+# Python's (?i) also takes four letters outside ASCII for i, s and k (U+0130, U+0131, U+017F, the
+# Kelvin sign U+212A, here in UTF-8), and the scanner reads UTF-16 and UTF-32 too: those, and any
+# NUL byte (made \001 first), go to the full check.
+SIGNAL="$SIGNAL|$(printf '\001|\304[\260\261]|\305\277|\342\204\252')"
+signal() { LC_ALL=C tr '\000' '\001' | LC_ALL=C grep -aiqE "$SIGNAL"; }
 
-# The fast path: one branch update to a commit with the tree pre-commit approved, whose one
-# parent is the commit pre-commit approved it on and the commit the branch held. The record is
-# removed as it is read, so it serves one commit.
-gitdir="$(git rev-parse --absolute-git-dir 2>/dev/null)" || gitdir=""
+# The first fast path: the commit pre-commit approved (hooks/git/pre-commit approve()).
+gitdir="$(cd "$(git rev-parse --absolute-git-dir 2>/dev/null)" 2>/dev/null && pwd -P)" || gitdir=""
 approved=""
-if [ -n "$gitdir" ] && [ -f "$gitdir/ai-dotfiles-approved-tree" ] && [ ! -L "$gitdir/ai-dotfiles-approved-tree" ]; then
-  read -r approved approved_parent < "$gitdir/ai-dotfiles-approved-tree" 2>/dev/null
-  rm -f "$gitdir/ai-dotfiles-approved-tree"
+if [ -n "$gitdir" ]; then
+  id="$(stat -c '%d:%i' "$gitdir" 2>/dev/null || stat -f '%d:%i' "$gitdir" 2>/dev/null)"
+  record="$SHARED/data/git/approved-$(printf '%s %s' "$gitdir" "$id" | cksum | awk '{ print $1 "-" $2 }')"
+  if [ -f "$record" ] && [ ! -L "$record" ]; then
+    read -r approved approved_parent < "$record" 2>/dev/null
+    rm -f "$record"
+  fi
 fi
 if [ -n "$approved" ] && [ "$(printf '%s\n' "$want" | wc -l | tr -d ' ')" = 1 ]; then
   read -r old new ref <<EOF
@@ -90,45 +106,55 @@ EOF
       case "$old" in *[1-9a-f]*) ;; *) old="" ;; esac
       # One rev-parse: the tree, then each parent. It runs no program a repository could name.
       got="$(GIT_NO_REPLACE_OBJECTS=1 git rev-parse "$new^{tree}" "$new^@" 2>/dev/null | tr '\n' ' ')"
-      if [ "$old" = "${approved_parent:-}" ] && [ "$got" = "$approved ${approved_parent:+$approved_parent }" ]; then
+      if [ "$old" = "${approved_parent:-}" ] && [ "$got" = "$approved ${approved_parent:+$approved_parent }" ] &&
+         ! GIT_NO_REPLACE_OBJECTS=1 git cat-file commit "$new" 2>/dev/null | signal; then
         exit 0
       fi ;;
   esac
 fi
 
-# A repository with no branch and no tag yet: a clone's first updates, or a first commit.
-# bin/commit-gate tells them apart.
-heads="$($G for-each-ref --format='%(objectname) %(objecttype) %(*objectname) %(*objecttype)' refs/heads refs/tags 2>/dev/null)" \
-  || heads="unknown"
-
-# The second fast path: commits that bring no file content that a branch or tag does not
-# already hold (a rebase or cherry-pick without conflicts, a fast-forward, a branch moved to
-# another existing commit), and whose new messages hold nothing that looks like a secret, have
-# nothing to judge. A few git processes, no Python. Replace refs are left to the full check.
+# The second fast path: commits that bring no file content the plain branches do not already
+# hold (a rebase or cherry-pick without conflicts, a fast-forward, a branch moved to another
+# existing commit), and whose raw messages hold no secret shape, have nothing to judge. Replace
+# refs are left to the full check. The branch tip trees are left out by name: rev-list leaves out
+# an excluded commit's tree only when its walk reaches that commit, and a rebase onto another
+# branch never reaches the old tip.
 case "$want" in "") ;; *refs/replace/*) ;; *)
-  if [ -n "$heads" ] && [ "$heads" != unknown ]; then
+  heads="$($G for-each-ref --format='%(if)%(symref)%(then)S%(else)R%(end) %(objectname) %(objecttype) %(*objectname) %(*objecttype)' refs/heads 2>/dev/null)" \
+    || heads=""
+  # No branch yet: a clone's first updates, or a first commit. bin/commit-gate tells them apart.
+  if [ -n "$heads" ]; then
     news="$(printf '%s\n' "$want" | awk '{ print $2 }')"
-    # The tip trees are left out by name: rev-list leaves out an excluded commit's tree only when
-    # its walk reaches that commit, and a rebase onto another branch never reaches the old tip.
-    tips="$(printf '%s\n' "$heads" | awk '$2 == "commit" { print "^" $1 "^{tree}" } $4 == "commit" { print "^" $3 "^{tree}" }')"
-    if objs="$(printf '%s\n%s\n' "$news" "$tips" | GIT_NO_REPLACE_OBJECTS=1 $G \
-                 rev-list --objects --no-object-names --stdin --not --branches --tags 2>/dev/null)"; then
-      if [ -z "$objs" ]; then exit 0; fi
+    negs="$(printf '%s\n' "$heads" | awk '$1 == "R" { print "^" $2 } $1 == "R" && $3 == "commit" { print "^" $2 "^{tree}" }
+                                        $1 == "R" && $5 == "commit" { print "^" $4 "^{tree}" }')"
+    if objs="$(printf '%s\n%s\n' "$news" "$negs" | GIT_NO_REPLACE_OBJECTS=1 $G \
+                 rev-list --objects --no-object-names --stdin 2>/dev/null)"; then
+      [ -z "$objs" ] && exit 0
       if types="$(printf '%s\n' "$objs" | GIT_NO_REPLACE_OBJECTS=1 git cat-file --batch-check='%(objectname) %(objecttype)' 2>/dev/null)" \
           && [ -n "$types" ] && ! printf '%s\n' "$types" | awk '$2 != "commit" && $2 != "tree" { bad = 1 } END { exit !bad }'; then
-        # Only commits and trees are new. Their messages are read in one go; one that holds a
-        # shape a secret could take (bin/commit-gate SECRETS) gets the full check.
+        # Only commits and trees are new: their raw objects (headers and messages) are read in one go.
         commits="$(printf '%s\n' "$types" | awk '$2 == "commit" { print $1 }')"
-        if msgs="$(printf '%s\n' "$commits" | GIT_NO_REPLACE_OBJECTS=1 $G -c log.showSignature=false \
-                     rev-list --no-walk --stdin --format=%B 2>/dev/null)" \
-            && ! printf '%s\n' "$msgs" | LC_ALL=C grep -qE \
-              'AKIA|ASIA|ABIA|ACCA|gh[pousr]_|github_pat_|glpat-|xox[abposr]-|hooks\.slack\.com|[sr]k_live_|AIza|sk-ant-|npm_|pypi-|SG\.|hf_|SK[0-9a-fA-F]{32}|AccountKey=|SharedAccessKey=|PRIVATE|LS0tLS1CRUdJTi|PuTTY|T3BlbkFJ|[Aa][Cc][Cc][Ee][Ss][Ss]_?[Kk][Ee][Yy]|[Ss][Ee][Cc][Rr][Ee][Tt]_?[Kk][Ee][Yy]|"auth"|://[^[:space:]/@]*:[^[:space:]/@]+@'; then
+        if raw="$(printf '%s\n' "$commits" | GIT_NO_REPLACE_OBJECTS=1 git cat-file --batch 2>/dev/null)" \
+            && ! printf '%s' "$raw" | signal; then
           exit 0
         fi
       fi
     fi
-  fi
-  ;;
+  fi ;;
 esac
 
-printf '%s\n%s\n' "$want" "$remote" | GATE_GIT_PID="$PPID" python3 -I "$GATE" --transaction
+# What the fast paths did not let through needs the full check; a gate that cannot run blocks.
+blocked() {
+  echo "reference-transaction: $1, so this update was blocked (the commit gate could not check it). Run" \
+       "./install.sh again from your ai-dotfiles checkout; the owner may run AI_GATE_BYPASS=1 git ... in a terminal." >&2
+  exit 1
+}
+GATE="$SHARED/bin/commit-gate"
+[ -f "$GATE" ] || blocked "$GATE is missing"
+PY='@AI_RULES_PYTHON@'
+[ -x "$PY" ] || PY=""
+for _c in /usr/bin/python3 /usr/local/bin/python3 /opt/homebrew/bin/python3; do
+  [ -z "$PY" ] && [ -x "$_c" ] && PY="$_c"
+done
+[ -n "$PY" ] || blocked "python3 was not found"
+printf '%s\n' "$want" | GATE_GIT_PID="$PPID" "$PY" -I "$GATE" --transaction

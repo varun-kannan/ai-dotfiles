@@ -7,7 +7,7 @@ import json
 import os
 import subprocess
 
-from helpers import git, git_env, make
+from helpers import confirm, git, git_env, make
 from test_qc_r1_gate import AWS
 from test_qc_r5_gate import Remote
 
@@ -248,13 +248,12 @@ class HookManagerPushes(Remote):
                 self.assertEqual(result.returncode, 2, command)
                 self.assertIn("secret", result.stderr)
 
-    def test_clean_pushes_go_on_and_are_kept_as_scanned(self):
+    def test_clean_pushes_go_on_and_leave_no_record_in_the_git_folder(self):
         make(self.repo, {"a.txt": "a\n"})
         self.sh("git add a.txt && git commit -qm a")
         result = self.hook("git push origin main")
         self.assertEqual(result.returncode, 0, result.stderr)
-        head = self.sh("git rev-parse HEAD").stdout.strip()
-        self.assertIn(head, (self.repo / ".git" / "ai-dotfiles-pushed-scanned").read_text())
+        self.assertFalse((self.repo / ".git" / "ai-dotfiles-pushed-scanned").exists())  # U2-7, U2-11
 
     def test_a_chained_pre_commit_alone_still_gets_pushes_judged(self):
         make(self.repo, {".husky/pre-commit": "~/.git-templates/hooks/pre-commit\n"})
@@ -285,6 +284,7 @@ class ExcludedRepoGitFolder(Remote):
 
     def test_the_kept_answer_ends_the_check_without_python(self):
         (self.shared / "harness-exclude").write_text(str(self.repo) + "\n", encoding="utf-8")
+        confirm(self.shared, exclude=[str(self.repo)])
         tool = self.shared / "bin" / "gate-excluded"
         run = lambda *a: subprocess.run([str(tool)] + list(a), cwd=str(self.repo), env=git_env(), capture_output=True)
         self.assertEqual(run("--cached").returncode, 2)
@@ -298,12 +298,17 @@ class ExcludedRepoGitFolder(Remote):
 class AcceptedUpstreamCommits(Remote):
     """J10-4: commits the owner let onto a branch with AI_GATE_BYPASS=1 are not stopped again."""
 
-    def test_a_bypassed_update_goes_into_the_judged_cache(self):
+    def test_a_bypassed_update_is_judged_again_at_a_push_the_remote_lacks(self):
+        # U2-2, U2-7: no cache vouches for a commit at a push; what the remote does not hold is
+        # judged, and the owner's AI_GATE_BYPASS=1 lets it through there too.
         self.install_hooks(self.repo)
         commit = self.secret_commit()
         result = self.sh("git update-ref refs/heads/main %s" % commit, env={"AI_GATE_BYPASS": "1"})
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(commit, (self.repo / ".git" / "ai-dotfiles-scanned-commits").read_text())
-        result = self.sh("git push -q origin main")
+        remote_main = lambda: subprocess.run(["git", "--git-dir", str(self.bare), "rev-parse", "refs/heads/main"],
+                                             capture_output=True, text=True, env=git_env()).stdout.strip()
+        self.assertNotEqual(self.sh("git push -q origin main").returncode, 0)
+        self.assertNotEqual(remote_main(), commit)
+        result = self.sh("git push -q origin main", env={"AI_GATE_BYPASS": "1"})
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertTrue(self.landed("refs/heads/main"))
+        self.assertEqual(remote_main(), commit)

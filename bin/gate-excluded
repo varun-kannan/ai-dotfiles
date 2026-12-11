@@ -1,47 +1,43 @@
 #!/bin/bash
-# gate-excluded - exit 0 when the repository git works in is listed in ~/.ai-rules/harness-exclude,
-# 1 when it is not or that cannot be told.
+# gate-excluded - the commit gate's exclusion answer for the repository git works in: 0 when it is
+# listed in ~/.ai-rules/harness-exclude (and the owner confirmed the line), 4 when a .harness-skip
+# of the owner's keeps the hygiene scan off, 1 otherwise or when that cannot be told. The answer
+# is bin/harness excluded --gate's.
 #
 # The git hooks ask this first, so a repository kept out costs them no Python start and gets no
-# file of the gate's in its git folder. With no harness-exclude (or one with no entries) the
-# answer is 1 at once. Otherwise the answer of bin/harness is kept for ten minutes in
-# ~/.ai-rules/cache/excluded, under a checksum of the git folder's path and the folder asked about, with a checksum of
-# harness-exclude, so it is dropped as soon as that file changes.
+# file of the gate's. With no harness-exclude entries and no .harness-skip the answer is 1 at once.
+# Otherwise an answer is kept for ten minutes in ~/.ai-rules/cache/excluded, under everything it
+# depends on: the git folder's device and inode (a repository made again at the same path is a
+# new one), the folder asked about, whether a .harness-skip is there and is tracked, and checksums of
+# harness-exclude, trusted, the install's source checkout and the owner's confirmations. Only
+# this program writes it, and only with an answer bin/harness gave; no caller can hand it one.
 #   --cached     answer only from a kept answer; exit 2 when there is none
-#   --record N   keep N as the answer (0 listed, anything else not) and exit with it
-_p=""; _ifs="$IFS"; IFS=:
-for _d in $PATH; do case "$_d" in /*) _p="${_p:+$_p:}$_d" ;; esac; done
-IFS="$_ifs"; PATH="${_p:-/usr/bin:/bin}"; export PATH
-SHARED="${AI_RULES_HOME:-$HOME/.ai-rules}"
+PATH=/usr/bin:/bin:/usr/sbin:/sbin; export PATH
+SHARED="$(cd "$(dirname "$0")/.." 2>/dev/null && pwd -P)" || exit 1
 ex="$SHARED/harness-exclude"
-[ -f "$ex" ] && grep -qvE '^[[:space:]]*(#|$)' "$ex" 2>/dev/null || exit 1
 gitdir="$(git rev-parse --absolute-git-dir 2>/dev/null)" || exit 1
-# The answer is about the folder harness is asked about, so it is kept under that folder too:
-# a work tree elsewhere (--work-tree) must not answer for the repository's own folder.
-gitdir="$gitdir $PWD"
-key="$(printf '%s' "$gitdir" | cksum | awk '{ print $1 "-" $2 }')"
-cache="$SHARED/cache/excluded/$key"
-sum="$(cksum < "$ex" | awk '{ print $1 "-" $2 }')"
-keep() {
-  mkdir -p "${cache%/*}" 2>/dev/null || return 0
-  t="$(mktemp "${cache%/*}/.k.XXXXXX" 2>/dev/null)" || return 0
-  printf '%s %s %s\n' "$1" "$sum" "$gitdir" > "$t" && mv -f "$t" "$cache" 2>/dev/null || rm -f "$t"
-}
-if [ "${1:-}" = --record ]; then
-  [ "${2:-1}" = 0 ] && v=0 || v=1
-  keep "$v"
-  exit "$v"
-fi
+top="$(git rev-parse --show-toplevel 2>/dev/null)"
+skip=0; [ -n "$top" ] && [ -e "$top/.harness-skip" ] && skip=1
+[ "$skip" = 1 ] || { [ -f "$ex" ] && grep -qvE '^[[:space:]]*(#|$)' "$ex" 2>/dev/null; } || exit 1
+id="$(stat -c '%d:%i' "$gitdir" 2>/dev/null || stat -f '%d:%i' "$gitdir" 2>/dev/null)" || exit 1
+sums="$(for f in "$ex" "$SHARED/trusted" "$SHARED/source" "$SHARED/data/confirmed.json" "$SHARED/data/owner-confirmed.json"; do
+  { cksum < "$f"; } 2>/dev/null || echo none; done | awk '{ printf "%s-%s.", $1, $2 }')"
+# Whether a .harness-skip counts depends on whether it is tracked, so its index entry is an input.
+[ "$skip" = 1 ] && skip="1:$(git ls-files -s -- "$top/.harness-skip" 2>/dev/null | cksum | awk '{ print $1 }')"
+inputs="$gitdir $id $skip $sums $PWD"
+cache="$SHARED/cache/excluded/$(printf '%s' "$inputs" | cksum | awk '{ print $1 "-" $2 }')"
 if [ -f "$cache" ] && [ ! -L "$cache" ] && [ -n "$(find "$cache" -mmin -10 2>/dev/null)" ]; then
-  read -r v ksum kept < "$cache" 2>/dev/null
-  if [ "$ksum" = "$sum" ] && [ "$kept" = "$gitdir" ]; then
-    case "$v" in 0) exit 0 ;; 1) exit 1 ;; esac
+  read -r v kept < "$cache" 2>/dev/null
+  if [ "$kept" = "$inputs" ]; then
+    case "$v" in 0|1|4) exit "$v" ;; esac
   fi
 fi
 [ "${1:-}" = --cached ] && exit 2
 H="$SHARED/bin/harness"
 [ -x "$H" ] || exit 1
 "$H" excluded --gate --cwd "$PWD" >/dev/null 2>&1
-[ $? -eq 0 ] && v=0 || v=1
-keep "$v"
+case $? in 0) v=0 ;; 4) v=4 ;; *) v=1 ;; esac
+if mkdir -p "${cache%/*}" 2>/dev/null && t="$(mktemp "${cache%/*}/.k.XXXXXX" 2>/dev/null)"; then
+  printf '%s %s\n' "$v" "$inputs" > "$t" && mv -f "$t" "$cache" 2>/dev/null || rm -f "$t"
+fi
 exit "$v"

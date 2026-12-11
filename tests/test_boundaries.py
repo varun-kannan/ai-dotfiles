@@ -691,12 +691,12 @@ class PreCommit(Installed):
         # A scanner that starts and then fails may have been broken by the content itself, so
         # both modes block; only a scanner that cannot start at all lets the commit through.
         repo = self.repo("strict")
-        broken = make(self.tmp / "broken" / "bin")
-        (broken / "content-hygiene").write_text("#!/bin/sh\nexit 7\n")
-        os.chmod(broken / "content-hygiene", 0o755)
+        scanner = self.shared / "bin" / "content-hygiene"
+        scanner.write_text("#!/bin/sh\nexit 7\n")
+        os.chmod(scanner, 0o755)
         (repo / "a.py").write_text("a = 1\n")
         git(repo, "add", "-A")
-        env = {"AI_RULES_HOME": str(self.tmp / "broken")}
+        env = {}
         r = self.commit(repo, env=dict(env, AI_HYGIENE_STRICT="1"))
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("scanner failed", r.stderr)
@@ -1251,7 +1251,9 @@ class RoundTwoInstaller(Installed):
         repo = self.hooked("strictmissing")
         (repo / "a.py").write_text("a = 1\n")
         git(repo, "add", "-A")
-        gone = {"AI_RULES_HOME": str(self.tmp / "nowhere")}
+        # AI_RULES_HOME no longer chooses the hook's folder (G1-3): the installed scanner goes.
+        os.remove(self.shared / "bin" / "content-hygiene")
+        gone = {}
         r = self.commit(repo, env=dict(gone, AI_HYGIENE_STRICT="1"))
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("commit blocked", r.stderr)
@@ -1262,10 +1264,9 @@ class RoundTwoInstaller(Installed):
         repo = self.hooked("scannercrash")
         (repo / "a.py").write_text("a = 1\n")
         git(repo, "add", "-A")
-        fake = make(self.tmp / "crashhome" / "bin")
-        (fake / "content-hygiene").write_text("#!/bin/sh\nexit 1\n")
-        os.chmod(fake / "content-hygiene", 0o755)
-        r = self.commit(repo, env={"AI_RULES_HOME": str(self.tmp / "crashhome")})
+        # AI_RULES_HOME no longer chooses the hook's folder (G1-3): the installed scanner is broken.
+        (self.shared / "bin" / "content-hygiene").write_text("#!/bin/sh\nexit 1\n")
+        r = self.commit(repo)
         self.assertNotEqual(r.returncode, 0, "content that breaks the scanner must not pass")
         self.assertIn("failed part way", r.stderr)
 
@@ -1839,18 +1840,17 @@ class RoundFiveInstaller(Installed):
         repo = self.hooked_repo("nopython")
         (repo / "a.py").write_text("a = 1\n")
         git(repo, "add", "-A")
-        bin_dir = make(self.tmp / "no-python-bin")
-        for tool in ("git", "bash", "sh", "env", "mktemp", "rm", "cat", "xargs", "sed", "grep", "head", "dirname", "tr", "awk"):
-            for d in ("/usr/bin", "/bin"):
-                if os.path.exists(os.path.join(d, tool)):
-                    os.symlink(os.path.join(d, tool), bin_dir / tool)
-                    break
-        r = self.commit(repo, env={"PATH": str(bin_dir), "AI_HYGIENE_STRICT": "1"})
-        self.assertNotEqual(r.returncode, 0)
-        self.assertIn("python3 was not found", r.stderr)
-        r = self.commit(repo, env={"PATH": str(bin_dir)})
-        self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertIn("hygiene check skipped", r.stderr)
+        # The hook looks for python3 in fixed folders only (G1-3, G1-15), so PATH cannot hide it:
+        # the hook's copy is given none. A gate that cannot run blocks in both modes (U2-8).
+        hook = repo / ".git" / "hooks" / "pre-commit"
+        text = hook.read_text().replace("/usr/bin/python3 /usr/local/bin/python3 /opt/homebrew/bin/python3",
+                                        "/nonexistent/python3")
+        hook.write_text(text.replace("PY='@AI_RULES_PYTHON@'", "PY=/nonexistent/python3"))
+        for env in ({"AI_HYGIENE_STRICT": "1"}, {}):
+            r = self.commit(repo, env=env)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("python3 was not found", r.stderr)
+            self.assertIn("AI_GATE_BYPASS=1", r.stderr)
 
     def test_hook_registered_under_another_spelling_of_home_is_not_doubled(self):
         self.install()
@@ -2903,12 +2903,14 @@ class RoundTwelveGuard(Sandbox):
         hooks = [ROOT / "agents" / "claude-code" / "hooks" / n for n in ("pre-write-guard.sh", "post-write-audit.sh")]
         for path in hooks + [ROOT / "hooks" / "git" / "pre-commit"]:
             text = path.read_text()
+            # The git hook runs its inline Python with the interpreter it found ("$PY", G1-3).
+            opener = "\"$PY\" -I -c '" if path.name == "pre-commit" else "python3 -I -c '"
             at, blocks = 0, 0
             while True:
-                start = text.find("python3 -I -c '", at)
+                start = text.find(opener, at)
                 if start < 0:
                     break
-                body_at = start + len("python3 -I -c '")
+                body_at = start + len(opener)
                 end = text.index("'", body_at)
                 compile(text[body_at:end], path.name, "exec")
                 self.assertIn(text[end + 1:end + 2], ("\n", " ", ")", '"', ""), "%s: Python block cut short at %r"

@@ -1,5 +1,6 @@
 """The .harness/ layout: context index, area rules, fieldbook store and targets, session summary,
 memory reminders, subagent briefs, freshness in doctor and status, and the commit gate."""
+import hashlib
 import json
 import os
 import shutil
@@ -8,10 +9,10 @@ import sys
 import time
 from unittest import mock
 
-from helpers import FAKE_FIELDBOOK, ME, ROOT, Sandbox, commit_all, git, git_env, git_init, make, trusted_repo
+from helpers import FAKE_FIELDBOOK, ME, ROOT, Sandbox, commit_all, confirm, git, git_env, git_init, make, trusted_repo
 
 import engine
-from engine import context, doctor, generate, memory, review, tokens
+from engine import context, doctor, generate, memory, project, review, tokens
 
 LIFECYCLE = ROOT / "agents" / "claude-code" / "hooks" / "project-lifecycle.py"
 SESSION_HOOK = ROOT / "agents" / "claude-code" / "hooks" / "session-start.py"
@@ -567,6 +568,11 @@ class GateRepo(Sandbox):
         hook.write_bytes((ROOT / "hooks" / "git" / "pre-commit").read_bytes())
         os.chmod(hook, 0o755)
 
+    def confirm_config(self):
+        """What harness confirm records for this repository's .harness/config.json."""
+        raw = (self.repo / ".harness" / "config.json").read_bytes()
+        confirm(self.shared, config={str(project.canonical(str(self.repo))): hashlib.sha256(raw).hexdigest()})
+
     def commit(self):
         git(self.repo, "add", "-A")
         return subprocess.run(["git", "-C", str(self.repo), "-c", "user.name=x", "-c", "user.email=" + ME, "commit", "-m", "c"],
@@ -598,6 +604,8 @@ class CommitGate(GateRepo):
         make(self.repo, {".harness/config.json": json.dumps({"commit_gate": {"conflict": "warn", "secrets": "warn"}})})
         self.assertNotEqual(self.commit().returncode, 0, "a tracked config in a repo you have not trusted is ignored")
         generate.trust(self.repo)
+        self.assertNotEqual(self.commit().returncode, 0, "a config the owner has not confirmed is not read (G1-11)")
+        self.confirm_config()
         r = self.commit()
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("warn  a.txt:1:1  conflict", r.stderr)
@@ -689,9 +697,10 @@ class GateHardening(GateRepo):
         make(self.repo, {"app.py": "x = 2\n"})
         git(self.repo, "add", "app.py")
         self.stamp()
-        bad = make(self.tmp / "badbin", {"mktemp": "#!/bin/sh\nexit 1\n"})
-        os.chmod(bad / "mktemp", 0o755)
-        r = self.commit_staged({"PATH": "%s:%s" % (bad, os.environ["PATH"])})
+        # The hook runs fixed system tools only (G1-15), so a failing mktemp is put in its text.
+        hook = self.repo / ".git" / "hooks" / "pre-commit"
+        hook.write_text(hook.read_text().replace('tmp="$(mktemp -d 2>/dev/null)"', 'tmp="$(false)"', 1))
+        r = self.commit_staged()
         self.assertIn("no temporary folder", r.stderr)
         self.assertNotEqual(r.returncode, 0, r.stderr)
         self.assertIn("S1", r.stderr)
@@ -773,6 +782,7 @@ class GateHardening(GateRepo):
         make(self.repo, {".harness/config.json": json.dumps({"commit_gate": {"security_review": "warn"}})})
         self.assertEqual(self.gate("--review", "--root", str(self.repo)).returncode, 1)
         generate.trust(self.repo)
+        self.confirm_config()
         self.assertEqual(self.gate("--review", "--root", str(self.repo)).returncode, 0)
 
     def test_secrets_past_the_old_limits_are_found(self):

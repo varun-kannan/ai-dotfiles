@@ -511,6 +511,36 @@ def malformed_blocking(root, fp):
             and str(f.get("status", "open")).lower() == "open"]
 
 
+def _malformed_found(root, since):
+    """[(fingerprint, stamp-shaped data)] for the stamps changed since that fail validation yet list
+    open critical or high findings. What pre-commit holds on, the ledger keeps, so a commit made
+    past that hook (--no-verify) is held at the branch update too: a malformed stamp never lowers
+    the decision anywhere."""
+    out = []
+    for name, st in safefs.list_dir(root, _reviews(root), limit=5000):
+        fp = name[:-5]
+        if not name.endswith(".json") or not FINGERPRINT.match(fp) or not stat.S_ISREG(st.st_mode) \
+                or st.st_mtime < since or load_stamp(root, fp)[0] != "malformed":
+            continue
+        bad = malformed_blocking(root, fp)
+        if bad:
+            out.append((fp, _as_stamp(fp, bad)))
+    return out
+
+
+def _as_stamp(fp, findings):
+    """Stamp-shaped data for the open critical or high findings of a malformed stamp
+    (malformed_blocking), with each missing or odd field given a plain value."""
+    out = []
+    for n, f in enumerate(findings):
+        line = f.get("line")
+        out.append({"id": str(f.get("id") or "malformed-%d" % (n + 1)), "severity": str(f.get("severity")).lower(),
+                    "title": str(f.get("title") or "(no title)"), "file": f.get("file") if isinstance(f.get("file"), str) else "",
+                    "line": line if isinstance(line, int) and not isinstance(line, bool) and line >= 0 else 0,
+                    "status": "open"})
+    return {"fingerprint": fp, "security": {"status": "malformed", "findings": out}}
+
+
 def blocking(data, accepted=()):
     """The open critical or high findings of a valid stamp, less those the owner accepted in the
     ledger (accepted: ledger keys)."""
@@ -969,18 +999,48 @@ def _record(top, ledger, found, fp, staged, tracked):
             recorded.append(sfp)
             changed = True
     # A finding stays open until a later review that finished its security part covered its file
-    # and does not list a blocking finding on that file again.
+    # and does not list a blocking finding on that file again, and the flagged content is no
+    # longer what is staged. A stamp is a file anyone can write: one that says "nothing open"
+    # about the very content a review flagged clears nothing; the owner's --accept does.
+    still = None
     for rfp in recorded:
         r = reviews[rfp]
         if r.get("status") != "done":
             continue
+        if still is None:
+            still = _still_staged(top, entries.values(), staged)
         for entry in entries.values():
             if entry["status"] != "open" or entry["stamp"] == rfp or r["created"] < entry["created"]:
+                continue
+            if id(entry) in still:
                 continue
             name = entry["file"]
             if (name and name in r["paths"] and name not in r["open_files"]) or (not name and not r["open_files"]):
                 entry.update(status="cleared", closed=now, by=rfp[:12])
     return changed
+
+
+def _still_staged(top, entries, staged):
+    """ids of the open entries whose flagged blob, or its content with only white space changed,
+    is staged (every open entry when git could not list what is staged). Only these are kept from
+    a later review's clear; a file merely like the flagged one is not."""
+    open_entries = [e for e in entries if e["status"] == "open"]
+    if staged is None:
+        return {id(e) for e in open_entries}
+    blobs = {v[1] for v in staged.values() if not _zero(v[1])}
+    norms = None
+    out = set()
+    for e in open_entries:
+        if blobs.intersection(e["blobs"]):
+            out.add(id(e))
+        elif e.get("norm"):
+            if norms is None:
+                small = sorted(blobs)[:NORM_BLOBS]
+                got = _cat_blobs(top, small, NORM_LIMIT)
+                norms = {_norm_hash(got[b]) for b in small if got.get(b)}
+            if e["norm"] in norms:
+                out.add(id(e))
+    return out
 
 
 def _ledger_hits(top, ledger, staged, skip):
@@ -1124,7 +1184,7 @@ def _review_check(top, fp, staged, quiet):
     # Only stamps written since the last check are read again; the exact stamp always is.
     since = 0 if (problem or tampered) else ledger.get("scanned", 0) - 2
     listed = stamps(top, since=since, with_mtime=True) if folder == "ok" else []
-    found = [(f, d) for f, d, _ in listed]
+    found = [(f, d) for f, d, _ in listed] + (_malformed_found(top, since) if folder == "ok" else [])
     newest = max([m for _, _, m in listed] or [0])
     if fp is None:
         state, info = "unread", None
@@ -1132,11 +1192,14 @@ def _review_check(top, fp, staged, quiet):
         state, info = "unsafe", None
     else:
         state, info = load_stamp(top, fp)
-    tracked = _tracked_stamps(top) if (found or state == "ok") else set()
+    tracked = _tracked_stamps(top) if (found or state in ("ok", "malformed")) else set()
     if state == "ok" and tracked is not None and fp + ".json" in tracked:
         state, info = "tracked", None
     if state == "ok" and not any(f == fp for f, _ in found):
         found.insert(0, (fp, info))
+    bad = malformed_blocking(top, fp) if state == "malformed" else []
+    if bad and not any(f == fp for f, _ in found):
+        found.append((fp, _as_stamp(fp, bad)))
     changed = _record(top, ledger, found, fp, staged, tracked)
     if newest > ledger.get("scanned", 0):
         ledger["scanned"] = newest
@@ -1147,7 +1210,7 @@ def _review_check(top, fp, staged, quiet):
         lines.extend(_verdict_lines(info, accepted))
         shown = {_finding_key(fp, f) for f in blocking(info, accepted)}
     elif state == "malformed":
-        bad = malformed_blocking(top, fp)
+        shown = {_finding_key(fp, f) for f in blocking(_as_stamp(fp, bad))}
         if bad:
             names = "; ".join(_plain("%s %s %s" % (f.get("severity"), f.get("id", ""), f.get("title") or "(no title)"), 120) for f in bad[:5])
             lines.append((True, "the review stamp %s does not match the format (%s), and it lists %d open critical or "
@@ -1281,6 +1344,10 @@ def transaction_lines(top, blobs):
 # any session is live, a line added since the oldest live session started does not count for the
 # gate unless the owner confirmed it with a terminal command (harness trust); a config.json
 # changed since then is not read. Its time of change (ctime) cannot be set back by a program.
+# For the gate that is not enough on its own, since a session ends: a harness-exclude line and a
+# config.json count only once the owner confirmed them in a terminal (harness confirm, recorded in
+# ~/.ai-rules/data/confirmed.json), or when they were there before the first run of this version
+# (gate_confirmations, gate_exclude_lines, gate_config_ok).
 
 SESSION_LIVE = 24 * 3600
 
@@ -1393,14 +1460,82 @@ def confirmed_lines(name):
 
 
 def unconfirmed(name):
-    """The lines of ~/.ai-rules/<name> the gate does not honour yet (confirmed_lines)."""
+    """The lines of ~/.ai-rules/<name> the gate does not honour yet: for harness-exclude those the
+    owner has not confirmed (gate_confirmations), for trusted confirmed_lines."""
+    lines = [l for l in _owner_lines(name) if l.strip() and not l.lstrip().startswith("#")]
+    if name == "harness-exclude":
+        confirmed = gate_confirmations()[0]
+        return [l for l in lines if _digest(l.strip()) not in confirmed]
     kept = set(confirmed_lines(name))
-    return [l for l in _owner_lines(name) if l.strip() and not l.lstrip().startswith("#") and l not in kept]
+    return [l for l in lines if l not in kept]
+
+
+CONFIRMED = "confirmed.json"
+
+
+def _digest(text):
+    return hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()
+
+
+def gate_confirmations():
+    """~/.ai-rules/data/confirmed.json: what the owner confirmed in a terminal (harness confirm),
+    {"exclude": [sha256 of a harness-exclude line, stripped], "config": {"<repo top>": "<sha256 of
+    its .harness/config.json>"}, "since": time}. A change that reaches the gate's switches by any
+    other route, in a Claude Code session or after it, stays pending until the owner confirms it.
+    The first run after an upgrade takes what is there then (the lines no live session added) as
+    confirmed, once."""
+    path = SHARED / "data" / CONFIRMED
+    raw = safefs.read_small(path, 1 << 20)
+    try:
+        data = json.loads(raw.decode("utf-8")) if raw is not None else None
+    except (ValueError, UnicodeDecodeError):
+        data = {}
+    if data is None:
+        data = {"exclude": sorted({_digest(l.strip()) for l in confirmed_lines("harness-exclude")
+                                   if l.strip() and not l.lstrip().startswith("#")}),
+                "config": {}, "since": time.time()}
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            safefs.write_text(SHARED, path, json.dumps(data))
+        except (safefs.Unsafe, OSError):
+            pass
+    if not isinstance(data, dict):
+        data = {}
+    exclude = data.get("exclude") if isinstance(data.get("exclude"), list) else []
+    config = data.get("config") if isinstance(data.get("config"), dict) else {}
+    since = data.get("since") if _number(data.get("since")) else 0
+    return set(e for e in exclude if isinstance(e, str)), config, since
+
+
+def _installed_source():
+    """The ai-dotfiles checkout this install came from (~/.ai-rules/source), or None."""
+    raw = safefs.read_small(SHARED / "source", 4096)
+    text = raw.decode("utf-8", "replace").strip() if raw else ""
+    return str(project.canonical(text)) if text.startswith("/") else None
+
+
+def gate_exclude_lines():
+    """The lines of harness-exclude the gate honours: those the owner confirmed. The installer's
+    own line for its source checkout keeps only the engine out (engine-skip), never the gate."""
+    confirmed, _, _ = gate_confirmations()
+    source = _installed_source()
+    out = []
+    for line in _owner_lines("harness-exclude"):
+        bare = line.strip()
+        if not bare or bare.startswith("#"):
+            continue
+        if _digest(bare) not in confirmed:
+            continue
+        if source is not None and not any(c in bare for c in "*?[") \
+                and str(project.canonical(os.path.expanduser(bare))) == source:
+            continue
+        out.append(line)
+    return out
 
 
 def _gate_excludes():
     out = []
-    for line in confirmed_lines("harness-exclude"):
+    for line in gate_exclude_lines():
         line = line.strip()
         if line and not line.startswith("#"):
             out.append(str(project.canonical(os.path.expanduser(line))) if not any(c in line for c in "*?[")
@@ -1421,9 +1556,22 @@ def gate_trusted(root):
 
 
 def gate_config_ok(top):
-    """True when the gate may read .harness/config.json in top: it did not change during a live
-    Claude Code session."""
-    return not changed_in_session(Path(top) / ".harness" / "config.json")
+    """True when the gate may read .harness/config.json in top: the owner confirmed this content
+    (harness confirm), or it is unchanged since before the first run of this version and did not
+    change during a live Claude Code session."""
+    path = Path(top) / ".harness" / "config.json"
+    raw = safefs.read_small(path, 1 << 20)
+    if raw is None:
+        return True
+    _, config, since = gate_confirmations()
+    key = str(project.canonical(str(top)))
+    if key in config:
+        return config[key] == hashlib.sha256(raw).hexdigest()
+    try:
+        older = os.lstat(str(path)).st_ctime < since
+    except OSError:
+        return False
+    return older and not changed_in_session(path)
 
 
 def skip_file_counts(root):
@@ -1435,27 +1583,14 @@ def skip_file_counts(root):
     return gate_trusted(Path(root)) or not generate._tracked_any(Path(root), ".harness-skip")
 
 
-def _clone_source(top):
-    """The folder on this machine a repository was cloned from (remote.origin.url as a path), or None."""
-    r = _git(top, "config", "--get", "remote.origin.url")
-    url = r.stdout.strip() if r is not None and r.returncode == 0 else ""
-    if url.startswith("file://"):
-        url = url[len("file://"):]
-    if not url or "://" in url or (":" in url.split("/", 1)[0] and not url.startswith("/")):
-        return None
-    path = url if os.path.isabs(url) else os.path.join(str(top), url)
-    return Path(path) if os.path.isdir(path) else None
-
-
 def gate_exclusion(top):
-    """"listed" (the repo, the project it belongs to, or the repository on this machine it was
-    cloned from, is in ~/.ai-rules/harness-exclude), "skip" (a .harness-skip that counts) or
-    "none". A line added during a live Claude Code session does not count (confirmed_lines)."""
+    """"listed" (the repo or the project it belongs to is in ~/.ai-rules/harness-exclude, on a line
+    the owner confirmed: gate_exclude_lines), "skip" (a .harness-skip that counts) or "none".
+    Nothing the repository holds, such as the URL of a remote, makes it listed."""
     patterns = _gate_excludes()
     root, _ = project.locate(top)
     folders = [Path(top)] + ([root] if root is not None and root != Path(top) else [])
-    source = _clone_source(top) if patterns else None
-    if any(project.is_excluded(f, patterns, skip_file=False) for f in folders + ([source] if source else [])):
+    if any(project.is_excluded(f, patterns, skip_file=False) for f in folders):
         return "listed"
     return "skip" if any(skip_file_counts(f) for f in folders) else "none"
 
@@ -3445,16 +3580,16 @@ def _held(top, messages):
 
 
 def _pending_note(top):
-    """A line for a repository that a harness-exclude line added during a live Claude Code
-    session would leave out: such a line does not count for the gate until the owner confirms."""
+    """A line for a repository that an unconfirmed harness-exclude line would leave out: such a
+    line does not count for the gate until the owner confirms it (gate_confirmations)."""
     try:
         pending = [l.strip() for l in unconfirmed("harness-exclude")]
         if not pending:
             return ""
         patterns = [str(project.canonical(os.path.expanduser(l))) for l in pending if not any(c in l for c in "*?[")]
         if project.is_excluded(Path(top), patterns, skip_file=False):
-            return ("\nA harness-exclude line for this repository was added during a live Claude Code session, so the "
-                    "gate does not honour it yet: it counts once every session that was open then has ended.")
+            return ("\nA harness-exclude line for this repository has not been confirmed by the owner, so the gate does "
+                    "not honour it yet: it counts once the owner runs harness confirm in a terminal.")
     except Exception:
         pass
     return ""
@@ -3836,7 +3971,7 @@ def _judge_targets(top, words):
 def _judge_gap_push(top, action):
     """(held lines, gaps) for a push from a repository whose hooks path skips the gate, where no
     reference-transaction hook judged the commits already on its branches: everything it sends
-    that the push remote's tracking refs and the gate's caches do not hold is judged, as the
+    that the push remote's tracking refs and the judged commits do not hold is judged, as the
     pre-push hook judges a push. None when a word names no commit git knows."""
     gate = _commit_gate()
     if gate is None or not hasattr(gate, "judge_commits") or not hasattr(gate, "_existing"):
@@ -3868,27 +4003,17 @@ def _judge_gap_push(top, action):
         r = _git(top, "for-each-ref", "--format=%(objectname)", "refs/remotes/%s/" % remote)
         tracking = r.stdout.split() if r is not None and r.returncode == 0 else []
     try:
-        cache = gate._scanned_path(str(top))
-        done = gate._read_scanned(cache)
-        known = done + gate._read_scanned(gate._judged_path(str(top))) + gate._read_scanned(gate._baseline_path(str(top)))
-        todo = [s for s in shas if s not in known]
-        if not todo:
-            return [], []
+        # Judged commits only stop the walk; a tip is never skipped because a cache names it.
+        known = gate._read_scanned(gate._judged_path(str(top)))
         negatives = gate._existing(str(top), tracking + known, "commit")
-        walked = []
-        found = gate.judge_commits(str(top), todo, _levels(top, gate), deadline=time.monotonic() + _budget(CONTENT_BUDGET),
-                                   negatives=negatives, tree_commits=negatives, walked=walked)
+        found = gate.judge_commits(str(top), shas, _levels(top, gate), deadline=time.monotonic() + _budget(CONTENT_BUDGET),
+                                   negatives=negatives, tree_commits=negatives)
     except OutOfTime:
         raise
     except Exception as exc:
         return [], ["the commits it sends could not be read (%s)" % _plain(exc or "the deadline passed")]
     lines = ["%s  %s%s  %s" % (rule, _plain(path), ":%d:%d" % (line, col) if line else "", _plain(message, 400))
              for level, path, line, col, rule, message in found if level == "HARD"]
-    if not lines:
-        try:
-            gate._write_scanned(str(top), cache, done, [s for s in todo if s in set(walked)])
-        except Exception:
-            pass
     return lines, []
 
 
@@ -4394,9 +4519,20 @@ def agent_definitions():
     return out
 
 
+CLAUDE_DIRS = ("~/.local/bin", "~/.claude/local", "~/.npm-global/bin", "~/.bun/bin", "/opt/homebrew/bin",
+               "/usr/local/bin", "/usr/bin", "/bin")
+
+
 def _claude():
-    safe = os.pathsep.join(p for p in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(p))
-    return shutil.which("claude", path=safe or "/usr/bin:/bin")
+    """The claude program from the folder the installer recorded (~/.ai-rules/data/claude-path),
+    or with no record from a fixed list of install folders, never from an inherited PATH entry: an active virtualenv
+    or a folder in the repository could put another program first."""
+    raw = safefs.read_small(SHARED / "data" / "claude-path", 4096)
+    recorded = raw.decode("utf-8", "replace").strip() if raw else ""
+    # The installer's record, when there is one, is the answer: a fixed folder holding some other
+    # claude is not a fallback for it.
+    dirs = [recorded] if recorded.startswith("/") else [os.path.expanduser(d) for d in CLAUDE_DIRS]
+    return shutil.which("claude", path=os.pathsep.join(dirs))
 
 
 def _status_lines(top, fp):
