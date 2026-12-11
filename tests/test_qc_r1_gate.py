@@ -189,11 +189,18 @@ class BypassTable(Base):
                 self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
                 self.assertIn("S7", r.stderr)
 
+    # Since round 7 a git subcommand or program word the hook cannot read, a subcommand git does
+    # not know yet (help.autocorrect) and code a decoder makes hold whatever the gate says
+    # (test_qc_r7_gate).
+    ALWAYS_HELD = {'f() { git "$@"; }; f commit -n -m x',
+                   "git config alias.zz commit && git zz -n -m x", "$(printf 'g%s' it) commit -n -m x",
+                   "echo Z2l0IGNvbW1pdCAtbiAtbSB4 | base64 -d | sh"}
+
     def test_every_shape_runs_when_nothing_blocks(self):
         for command, cwd in self.shapes():
             with self.subTest(command=command):
                 r = self.hook(command, cwd)
-                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.returncode, 2 if command in self.ALWAYS_HELD else 0, r.stderr)
 
     def test_normal_work_is_never_held_even_with_a_finding_open(self):
         self.open_high(fid="S7")
@@ -267,6 +274,10 @@ class SkippedHookContent(Base):
         self.assertFalse(mark.exists())
 
     def test_an_error_of_its_own_holds_only_what_skips_the_git_hook(self):
+        for name in ("reference-transaction", "pre-push"):   # all gate hooks: no missing-hooks note
+            hook = self.repo / ".git" / "hooks" / name
+            hook.write_bytes((ROOT / "hooks" / "git" / name).read_bytes())
+            os.chmod(hook, 0o755)
         original = review.gate_check
         review.gate_check = lambda *a, **k: 1 / 0
         try:

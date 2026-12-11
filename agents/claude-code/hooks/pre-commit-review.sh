@@ -56,18 +56,20 @@ case "$text" in
   *) quick=1 ;;
 esac
 shopt -u nocasematch
-# A program run by its path (./deploy, /tmp/x) may be a script that uploads commits: it gets the full look.
-if [[ "$text" =~ (\"command\"[[:space:]]*:[[:space:]]*\"|[\;\&\|\(][[:space:]]*)(\./|\.\./|/) ]]; then quick=0; fi
+# A program run by its path (./deploy, bin/up, /tmp/x), also behind nohup, command and the like,
+# may be a script that uploads commits: it gets the full look.
+wrap='((nohup|command|exec|builtin|caffeinate|stdbuf|nice|time|timeout|sudo|doas|ionice)[[:space:]]+([^[:space:]]+[[:space:]]+)*)?'
+if [[ "$text" =~ (\"command\"[[:space:]]*:[[:space:]]*\"|[\;\&\|\(][[:space:]]*)$wrap[^[:space:]\"\;\&\|]*/ ]]; then quick=0; fi
 if [ "$quick" = 1 ]; then
   # A task runner runs steps from a file in the folder; one whose file names git, or a file it
-  # includes or runs, gets the full look.
+  # includes or runs (by any path: bin/up), gets the full look.
   case "$text" in
     *make*|*npm*|*npx*|*pnpm*|*yarn*|*just*|*rake*|*cargo*|*tox*|*nox*|*invoke*|*poe*|*mise*|*task*)
       cwd=""
       if [[ "$input" =~ \"cwd\"[[:space:]]*:[[:space:]]*\"([^\"]*)\" ]]; then cwd="${BASH_REMATCH[1]}"; fi
       for f in Makefile makefile GNUmakefile package.json justfile Justfile .justfile Rakefile Cargo.toml tox.ini \
                noxfile.py tasks.py pyproject.toml .mise.toml Taskfile.yml Taskfile.yaml; do
-        if [ -n "$cwd" ] && [ -f "$cwd/$f" ] && grep -qiE 'git|hook|include|import|[.](sh|bash|zsh|py|js|mjs|cjs|ts|rb|pl|mk)\b' "$cwd/$f" 2>/dev/null; then quick=0; break; fi
+        if [ -n "$cwd" ] && [ -f "$cwd/$f" ] && grep -qiE 'git|hook|include|import|make|[.](sh|bash|zsh|py|js|mjs|cjs|ts|rb|pl|mk)\b|[[:alnum:]_.-]/[[:alnum:]_.-]|[$|`]' "$cwd/$f" 2>/dev/null; then quick=0; break; fi
       done
       [ -n "$cwd" ] || quick=0
       # A runner pointed at another folder or file (make -C dir, npm --prefix) reads a file not checked here.

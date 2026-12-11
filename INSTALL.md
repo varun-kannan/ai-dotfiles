@@ -448,7 +448,11 @@ on three kinds:
 
 A command is held back only when the gate would block it; otherwise it runs, with any notes
 (a missing or stale review suggests /precommit). Skipping the git hook (`--no-verify`, `-n`,
-`AI_HYGIENE_SKIP=1`) changes nothing here, and a secret is never printed. A command that names
+`AI_HYGIENE_SKIP=1`) changes nothing here, and a secret is never printed. Held whatever the
+gate says: a git subcommand or program word the hook cannot read (`git $(...)`, `git "$@"`,
+`"${a[@]}"`), a subcommand git does not know (`help.autocorrect` may run another in its place),
+code another program makes for a shell (`base64 -d | sh`, `echo "$x" | sh`), and `--no-verify`
+on any git command but `commit` and `am`. A command that names
 `core.hooksPath`, a config include (`include.path`, `includeIf.*.path`), a config-file
 environment variable (`GIT_CONFIG`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_COUNT`
 with `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`, `GIT_CONFIG_PARAMETERS`), `--template` (other than
@@ -463,8 +467,11 @@ git config) or builds environment variable names from a substitution (`export $(
 redirection, a separator or a new line) rides along. Before a command that may commit or move a
 branch, the hook reads the effective `core.hooksPath` (repository, global and included config);
 when one is set and its pre-commit is not the engine's and does not call
-`~/.git-templates/hooks/pre-commit` (husky or another manager that calls it is fine), the
-command is held until the owner restores it, and SessionStart says so in one line. One that
+`~/.git-templates/hooks/pre-commit` (husky or another manager that calls it is fine), the hook
+judges commits and pushes itself and holds only what the gate would block, and SessionStart
+says so in one line. It does the same when the repository's own hooks folder lacks this
+release's `pre-commit`, `reference-transaction` or `pre-push` (deleted, emptied, edited or not
+executable); `install.sh --existing-repos <repo>` restores them. One that
 sets another setting that names a program (with `-c`, `--config-env` or `git config`), or names
 `AI_GATE_BYPASS`, is held while the gate would block or cannot judge the command in advance.
 For `update-ref`, `reset`, `merge`, `cherry-pick`,

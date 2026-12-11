@@ -828,6 +828,7 @@ class Hardening(GateCase):
         r = self.run_hook("git ci -m x")
         self.assertEqual(r.returncode, 2, r.stdout)
         self.assertIn("S3", r.stderr)
+        git(self.repo, "config", "alias.st", "status")      # an unknown subcommand holds since round 7
         self.assertEqual(self.run_hook("git st").returncode, 0)
 
     def test_a_committed_harness_skip_does_not_turn_the_gate_off(self):

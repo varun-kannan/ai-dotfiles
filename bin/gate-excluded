@@ -5,7 +5,7 @@
 # The git hooks ask this first, so a repository kept out costs them no Python start and gets no
 # file of the gate's in its git folder. With no harness-exclude (or one with no entries) the
 # answer is 1 at once. Otherwise the answer of bin/harness is kept for ten minutes in
-# ~/.ai-rules/cache/excluded, under a checksum of the git folder's path, with a checksum of
+# ~/.ai-rules/cache/excluded, under a checksum of the git folder's path and the folder asked about, with a checksum of
 # harness-exclude, so it is dropped as soon as that file changes.
 #   --cached     answer only from a kept answer; exit 2 when there is none
 #   --record N   keep N as the answer (0 listed, anything else not) and exit with it
@@ -16,6 +16,9 @@ SHARED="${AI_RULES_HOME:-$HOME/.ai-rules}"
 ex="$SHARED/harness-exclude"
 [ -f "$ex" ] && grep -qvE '^[[:space:]]*(#|$)' "$ex" 2>/dev/null || exit 1
 gitdir="$(git rev-parse --absolute-git-dir 2>/dev/null)" || exit 1
+# The answer is about the folder harness is asked about, so it is kept under that folder too:
+# a work tree elsewhere (--work-tree) must not answer for the repository's own folder.
+gitdir="$gitdir $PWD"
 key="$(printf '%s' "$gitdir" | cksum | awk '{ print $1 "-" $2 }')"
 cache="$SHARED/cache/excluded/$key"
 sum="$(cksum < "$ex" | awk '{ print $1 "-" $2 }')"
