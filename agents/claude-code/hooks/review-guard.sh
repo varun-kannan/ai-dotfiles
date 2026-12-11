@@ -30,7 +30,12 @@ PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH"; export PATH
 SHARED="${AI_RULES_HOME:-$HOME/.ai-rules}"
 # A missing engine or python3 holds the call rather than letting it through unchecked: a
 # session that points AI_RULES_HOME at an empty folder, or deletes the engine, gains nothing.
-if [ ! -f "$SHARED/engine/review.py" ] || ! command -v python3 >/dev/null 2>&1; then
+_rec="$SHARED"/data/python
+# The installer may record the python3 to use (data/python, an owner file like claude-path);
+# without one, the first python3 on the system-first PATH.
+PY=""; [ -f "${_rec:-}" ] && PY="$(head -n 1 "$_rec")"
+[ -x "$PY" ] || PY="$(command -v python3 2>/dev/null)"
+if [ ! -f "$SHARED/engine/review.py" ] || [ ! -x "$PY" ]; then
   echo "The commit gate's engine or python3 is missing, so this call was held. Run ./install.sh again from your ai-dotfiles checkout." >&2
   exit 2
 fi
@@ -41,7 +46,7 @@ case "$input" in
     case "$input" in *.harness/reviews/*|*'"PreToolUse"'*|*'"ConfigChange"'*) ;; *) exit 0 ;; esac ;;
 esac
 cd / 2>/dev/null || exit 0
-python3 -I -c '
+"$PY" -I -c '
 import json, os, sys, time, traceback
 sys.path.insert(0, sys.argv[1])
 try:

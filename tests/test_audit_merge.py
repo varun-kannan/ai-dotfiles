@@ -112,11 +112,11 @@ class FinalRound(Merge):
                 self.assertTrue(review.SETTINGS_ENV.match(key))
         self.assertFalse(review.SETTINGS_ENV.match("NODE_ENV"))
 
-    def test_without_an_engine_the_git_hooks_take_no_bypass(self):
+    def test_without_an_engine_the_git_hooks_take_the_bypass_only_from_a_terminal(self):
         for name in ("pre-commit", "pre-push", "reference-transaction", "commit-msg"):
             text = (ROOT / "hooks" / "git" / name).read_text(encoding="utf-8")
             with self.subTest(hook=name):
-                self.assertIn('[ -f "$SHARED/engine/review.py" ]; } || return 1', text)
+                self.assertIn('[ -f "$SHARED/engine/review.py" ]; } || { [ -t 2 ]; return $?; }', text)
 
     def test_a_script_made_in_the_same_command_is_held(self):
         # J2 H4: the script did not exist when the command was read.

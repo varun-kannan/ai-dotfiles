@@ -63,7 +63,13 @@ class QuickPath(Case):
         real = shutil.which("python3")
         (fake / "python3").write_text("#!/bin/sh\ntouch %s\nexec %s \"$@\"\n" % (mark, real), encoding="utf-8")
         (fake / "python3").chmod(0o755)
-        r = self.run_hook(command, path=str(fake))
+        record = self.shared / "data" / "python"
+        record.parent.mkdir(parents=True, exist_ok=True)
+        record.write_text(str(fake / "python3") + "\n", encoding="utf-8")
+        try:
+            r = self.run_hook(command, path=str(fake))
+        finally:
+            record.unlink()
         return mark.exists(), r
 
     def test_every_shell_and_editor_reaches_the_reader_and_is_held(self):

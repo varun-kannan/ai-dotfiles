@@ -434,7 +434,7 @@ class ClaudeHook(GateCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn('"event": "error"', log.read_text(encoding="utf-8"))
 
-    def test_fails_open_when_the_engine_is_broken_or_missing(self):
+    def test_a_broken_engine_fails_open_and_a_missing_one_holds(self):
         broken = self.tmp / "broken-shared"
         (broken / "engine").mkdir(parents=True)
         (broken / "engine" / "__init__.py").write_text("", encoding="utf-8")
@@ -442,8 +442,9 @@ class ClaudeHook(GateCase):
         r = self.run_hook("git commit -m x", env={"AI_RULES_HOME": str(broken)})
         self.assertEqual((r.returncode, r.stderr), (0, ""))
         self.assertIn("import-error", (broken / "logs" / "pre-commit-review.log").read_text(encoding="utf-8"))
+        # A missing engine holds (A2-3): pointing AI_RULES_HOME at an empty folder gains nothing.
         r = self.run_hook("git commit -m x", env={"AI_RULES_HOME": str(self.tmp / "empty")})
-        self.assertEqual(r.returncode, 0)
+        self.assertEqual(r.returncode, 2)
 
 
 FAKE_CLAUDE = textwrap.dedent("""\

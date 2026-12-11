@@ -22,7 +22,12 @@ IFS="$_ifs"; PATH="${_p:-/usr/bin:/bin}"
 PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH"; export PATH
 
 HYGIENE="${CONTENT_HYGIENE_BIN:-${AI_RULES_HOME:-$HOME/.ai-rules}/bin/content-hygiene}"
-if [ ! -x "$HYGIENE" ] || ! command -v python3 >/dev/null 2>&1; then
+_rec="${AI_RULES_HOME:-$HOME/.ai-rules}"/data/python
+# The installer may record the python3 to use (data/python, an owner file like claude-path);
+# without one, the first python3 on the system-first PATH.
+PY=""; [ -f "${_rec:-}" ] && PY="$(head -n 1 "$_rec")"
+[ -x "$PY" ] || PY="$(command -v python3 2>/dev/null)"
+if [ ! -x "$HYGIENE" ] || [ ! -x "$PY" ]; then
   echo "The content scanner or python3 is missing, so this write was held. Run ./install.sh again from your ai-dotfiles checkout." >&2
   exit 2
 fi
@@ -37,7 +42,7 @@ GUARD_CWD="$PWD"
 cd / 2>/dev/null || exit 0
 # The guard's own code is not trusted to be right: if it crashes (exit other than 0 or 2), the
 # write is blocked rather than let through, since Claude Code reads any other exit as "go on".
-GUARD_SECONDS="$SECONDS" GUARD_CWD="$GUARD_CWD" HYGIENE="$HYGIENE" python3 -I -c '
+GUARD_SECONDS="$SECONDS" GUARD_CWD="$GUARD_CWD" HYGIENE="$HYGIENE" "$PY" -I -c '
 import array, bisect, difflib, errno, json, os, pickle, re, select, signal, subprocess, sys, threading, time
 
 # The hook has 15 seconds. A guard that has not decided by 12 blocks the write as not checked,

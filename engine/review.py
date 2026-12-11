@@ -2552,6 +2552,13 @@ class _Reader:
                     self.script(word, depth=1)
         self.actions.append({"kind": "opaque", "folder": self.folder if folder is _MISSING else folder, "env": {}})
 
+    def _made_here(self, path):
+        """True when the command names the missing script more than once: it is made, copied,
+        moved or linked there and then run. A file an npm script names that is simply absent is not."""
+        text = getattr(self, "command_text", "") or ""
+        name = os.path.basename(path.rstrip("/"))
+        return bool(name) and len(re.findall(r"(?<![\w.-])%s(?![\w.-])" % re.escape(name), text)) >= 2
+
     def _made_from_git_text(self):
         """True when the command, or a file it names, mentions git: a script it makes from them
         may run git. A helper written and run in one go without git passes."""
@@ -2586,7 +2593,8 @@ class _Reader:
             self.unread(path, "", "%s is too large or cannot be read, so the commit gate cannot tell what it runs"
                         % _plain(path, 80))
             return
-        if data is None and depth == 0 and not os.path.exists(full) and self._made_from_git_text():
+        if data is None and depth == 0 and not os.path.exists(full) and self._made_here(path) \
+                and self._made_from_git_text():
             # Made, copied or moved by an earlier part of the same command from text that names
             # git: what it runs cannot be read now, so it is held like any unread script.
             self.unread("", "", "%s does not exist yet when the command is checked, so the commit gate "
@@ -4347,7 +4355,7 @@ def redirs_text(redirs):
         return ""
 
 
-SETTINGS_ENV = re.compile(r"^(?:GIT_.*|AI_.*|CONTENT_HYGIENE_BIN|CHECK_DEPS_BIN|PATH|PYTHON.*|BASH_ENV|ENV|ZDOTDIR|HOME)$")
+SETTINGS_ENV = re.compile(r"^(?:GIT_(?!AUTHOR_|COMMITTER_).*|AI_.*|CONTENT_HYGIENE_BIN|CHECK_DEPS_BIN|PATH|PYTHON.*|BASH_ENV|ENV|ZDOTDIR|HOME)$")
 GIT_DIR_FILES = (LEDGER, "ai-dotfiles-approved-tree", "ai-dotfiles-pushed-scanned", "ai-dotfiles-scanned-commits",
                  "ai-dotfiles-clone-baseline")
 
