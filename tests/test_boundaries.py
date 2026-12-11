@@ -2865,8 +2865,9 @@ class RoundTwelveGuard(Sandbox):
         hooks = [ROOT / "agents" / "claude-code" / "hooks" / n for n in ("pre-write-guard.sh", "post-write-audit.sh")]
         for path in hooks + [ROOT / "hooks" / "git" / "pre-commit"]:
             text = path.read_text()
-            # The git hook runs its inline Python with the interpreter it found ("$PY", G1-3).
-            opener = "\"$PY\" -I -c '" if path.name == "pre-commit" else "python3 -I -c '"
+            # The git hook and the write guard run their inline Python with the interpreter they
+            # found ("$PY", G1-3 and the planted-python3 fix).
+            opener = "\"$PY\" -I -c '" if path.name in ("pre-commit", "pre-write-guard.sh") else "python3 -I -c '"
             at, blocks = 0, 0
             while True:
                 start = text.find(opener, at)
