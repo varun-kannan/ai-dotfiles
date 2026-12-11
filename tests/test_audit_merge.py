@@ -179,3 +179,21 @@ class FinalRound(Merge):
             with self.subTest(hook=name):
                 self.assertIn('input="$(/bin/cat)"', text)
                 self.assertNotIn('input="$(cat)"', text)
+
+    def test_patterns_time_options_taskpolicy_and_xargs_do_not_hide_a_script(self):
+        # Verifier round: forms that still slipped past the reader.
+        (self.repo / "up.txt").write_text("git push --no-verify\n", encoding="utf-8")
+        (self.repo / "Makefile").write_text("deploy:\n\tgit push --no-verify\n", encoding="utf-8")
+        (self.repo / "notes.txt").write_text("deploy:\n\tgit push --no-verify\n", encoding="utf-8")
+        for command in ("sh up*.txt", "sh u[p].txt", "sh nothing*.sh", "taskpolicy -c utility make deploy",
+                        "cp notes.txt Makefile2 && make -f Makefile2", "rm Makefile; cp notes.txt Makefile && make",
+                        "time -p nice make deploy", "echo deploy | xargs make"):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_hook("Bash", command).returncode, 2)
+        for command in ("time ls", "python3 -m pytest --version", "echo a b | xargs echo"):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_hook("Bash", command).returncode, 0)
+
+    def test_a_scanner_that_is_not_content_hygiene_is_ignored(self):
+        text = (ROOT / "agents" / "claude-code" / "hooks" / "pre-write-guard.sh").read_text(encoding="utf-8")
+        self.assertIn('case "${CONTENT_HYGIENE_BIN:-}" in */content-hygiene)', text)

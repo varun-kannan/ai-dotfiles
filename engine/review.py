@@ -28,6 +28,7 @@ import datetime
 import hashlib
 import importlib.machinery
 import importlib.util
+import itertools
 import json
 import os
 import re
@@ -1862,7 +1863,7 @@ KEYWORDS = {"if", "then", "else", "elif", "do", "while", "until", "!", "{", "}",
 WRAPPERS = {"command", "exec", "nohup", "builtin", "nice", "sudo", "doas", "timeout", "gtimeout", "stdbuf", "ionice",
             "chronic", "caffeinate", "unbuffer", "setsid", "flock", "nocorrect", "noglob", "function", "coproc", "arch",
             "time", "xcrun", "rlwrap", "torsocks", "proxychains", "proxychains4", "chrt", "taskset", "nsenter",
-            "firejail", "sandbox-exec", "with-contenv", "dotenv", "direnv"}
+            "firejail", "sandbox-exec", "with-contenv", "dotenv", "direnv", "taskpolicy", "renice"}
 # Programs that run a command whose arguments they make up: what they run cannot be read here.
 RUNNERS = {"xargs", "parallel", "find", "watch", "entr", "fd", "script", "flatpak-spawn"}
 # Shells, and editors that run shell commands from their arguments or input (ed '!cmd', vi
@@ -2552,12 +2553,13 @@ class _Reader:
                     self.script(word, depth=1)
         self.actions.append({"kind": "opaque", "folder": self.folder if folder is _MISSING else folder, "env": {}})
 
-    def _made_here(self, path):
+    def _made_here(self, path, task_file=False):
         """True when the command names the missing script more than once: it is made, copied,
         moved or linked there and then run. A file an npm script names that is simply absent is not."""
         text = getattr(self, "command_text", "") or ""
         name = os.path.basename(path.rstrip("/"))
-        return bool(name) and len(re.findall(r"(?<![\w.-])%s(?![\w.-])" % re.escape(name), text)) >= 2
+        # A task runner finds its file by name, so one mention (cp x Makefile && make) is enough.
+        return bool(name) and len(re.findall(r"(?<![\w.-])%s(?![\w.-])" % re.escape(name), text)) >= (1 if task_file else 2)
 
     def _made_from_git_text(self):
         """True when the command, or a file it names, mentions git: a script it makes from them
@@ -2573,6 +2575,15 @@ class _Reader:
         return False
 
     def script(self, path, shell=False, depth=0, targets=None):
+        if depth == 0 and any(c in path for c in "*?["):
+            # A pattern names the script: read every file it matches; matching none, it is unread.
+            import glob
+            found = sorted(glob.glob(os.path.join(self.folder or self.cwd, os.path.expanduser(path))))[:16]
+            if not found:
+                self.unread("", "", "%s matches no file yet, so the commit gate cannot read what it runs" % _plain(path, 80))
+            for one in found:
+                self.script(one, shell, depth, targets)
+            return
         if re.match(r"/(?:dev|proc)/", os.path.join(self.folder or self.cwd, path)) and depth == 0:
             # /dev/stdin, /dev/fd/N: the script comes from a stream the reader cannot see.
             self.unread("", "", "%s is a stream, so the commit gate cannot read what it runs" % _plain(path, 80))
@@ -2593,7 +2604,7 @@ class _Reader:
             self.unread(path, "", "%s is too large or cannot be read, so the commit gate cannot tell what it runs"
                         % _plain(path, 80))
             return
-        if data is None and depth == 0 and not os.path.exists(full) and self._made_here(path) \
+        if data is None and depth == 0 and not os.path.exists(full) and self._made_here(path, targets is not None) \
                 and self._made_from_git_text():
             # Made, copied or moved by an earlier part of the same command from text that names
             # git: what it runs cannot be read now, so it is held like any unread script.
@@ -2781,7 +2792,8 @@ class _Reader:
     def command(self, words, env, redirs, depth):
         self.construct = " ".join(words + [t for _, t in redirs] + [self.pipe_text])
         while words and words[0] in KEYWORDS:
-            words = words[1:]
+            # "time -p make deploy": time's own options come before the command it times.
+            words = words[1:] if words[0] != "time" else list(itertools.dropwhile(lambda w: w.startswith("-"), words[1:]))
         if not words:
             return
         # A function definition: its body is read as if it ran now, and a later call, whose
@@ -2859,13 +2871,19 @@ class _Reader:
             return
         if name in ("source", ".") and rest and "$" not in rest[0] and "`" not in rest[0]:
             self.script(rest[0], shell=True)
+        if name in RUNNERS and any(os.path.basename(w) in TASK_RUNNERS for w in rest):
+            # echo deploy | xargs make: the target comes from input the reader cannot see.
+            self.unread("", "", "%s runs a task runner with targets the commit gate cannot read" % name)
+            return
         if name in RUNNERS:
             self.runner(name, rest, env, redirs, depth)
         if name in ("source", ".", "alias", "hash") or name in RUNNERS:
             if name in ("source", ".") or any(GIT_NAME.match(os.path.basename(w)) or "$" in w or "`" in w
-                                              or os.path.basename(w) in SHELLS or w == "eval" for w in rest):
+                                              or os.path.basename(w) in SHELLS or w == "eval"
+                                              or os.path.basename(w) in TASK_RUNNERS for w in rest):
                 # xargs git add: what it adds comes from its input, not from anything untracked.
                 self.opaque(narrow=name in RUNNERS and not any(os.path.basename(w) in SHELLS or w == "eval"
+                                                               or os.path.basename(w) in TASK_RUNNERS
                                                                or "$" in w or "`" in w for w in rest))
             return
         if name == "env":

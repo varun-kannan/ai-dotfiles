@@ -21,7 +21,10 @@ IFS="$_ifs"; PATH="${_p:-/usr/bin:/bin}"
 # which python3 judges the call.
 PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH"; export PATH
 
-HYGIENE="${CONTENT_HYGIENE_BIN:-${AI_RULES_HOME:-$HOME/.ai-rules}/bin/content-hygiene}"
+HYGIENE="${AI_RULES_HOME:-$HOME/.ai-rules}/bin/content-hygiene"
+# Another scanner counts only if it is a content-hygiene: CONTENT_HYGIENE_BIN=/usr/bin/true must not
+# turn the write checks off.
+case "${CONTENT_HYGIENE_BIN:-}" in */content-hygiene) HYGIENE="$CONTENT_HYGIENE_BIN" ;; esac
 _rec="${AI_RULES_HOME:-$HOME/.ai-rules}"/data/python
 # The installer may record the python3 to use (data/python, an owner file like claude-path);
 # without one, the first python3 on the system-first PATH.
