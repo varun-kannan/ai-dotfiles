@@ -9,10 +9,12 @@ machine.
 ./install.sh --existing-repos ~/Documents
 ```
 
-Idempotent. Edit anything here and re-run. Claude Code, Codex, Cursor and Hermes are
-configured only when their folder exists. Gemini CLI, OpenCode and the ChatGPT
-reference copy (`~/.chatgpt/`, with the skills) are written either way, so the rules
-are in place before the tool is. The Claude app gets no file, only the paste step. If
+Idempotent. Edit anything here and re-run. Claude Code, Codex, Cursor, Hermes, Gemini CLI
+and OpenCode are configured only when their folder exists. The ChatGPT and Claude apps get
+no file, only the paste step. The installer runs programs only from fixed system folders
+(`/usr/bin`, `/bin`, `/usr/sbin`, `/sbin`, `/usr/local/bin`, `/opt/homebrew/bin`), so a
+program in this checkout, a virtualenv or a direnv folder is not picked up; it uses your
+own PATH only to record where `git` and `claude` are. If
 an agent or a step cannot be completed (a rules file, the git template hooks, `git
 config`, a repo under `--existing-repos`), the rest is still installed and the
 installer exits 1 naming what failed. The exception is the shared release: when it cannot be
@@ -79,7 +81,9 @@ into it, so everything switches at once. The newest three releases are kept.
 | `bin/commit-gate` | The pre-commit checks beyond hygiene: secrets, merge conflict markers, open high or critical findings in a security review stamp |
 | `bin/harness`, `bin/context-manager.py`, `engine/` | The project engine (see `docs/ENGINE.md`) |
 | `RULES.md`, `rules/` | The rules, their detail files and the domain rules |
-| `harness-exclude`, `trusted`, `trusted-owners` | Yours to edit. `harness-exclude` is created once; `trusted` lists repos where the engine may write tracked files; `trusted-owners` opts fresh clones from listed host/account pairs into trust |
+| `harness-exclude`, `trusted`, `trusted-owners` | Yours to edit. `harness-exclude` is created once; `trusted` lists repos where the engine may write tracked files; `trusted-owners` opts fresh clones from listed host/account pairs into trust. A `harness-exclude` line turns the commit gate off only once you confirm it in your terminal (`harness exclude PATH` or `harness confirm`) |
+| `engine-skip` | Folders the engine does not set up but the commit gate still guards. The installer puts its own checkout here |
+| `data/` | The engine's state and the gate's records: the owner's confirmations (`confirmed.json`), the gate's per-repository records (`git/`), the review ledger copies (`ledgers/`), where `claude` and `git` are (`claude-path`, `programs.json`) and session records. A Claude Code session cannot write here |
 
 **Claude Code** (`~/.claude/`)
 
@@ -90,16 +94,18 @@ into it, so everything switches at once. The newest three releases are kept.
 | `hooks/post-write-audit.sh` | PostToolUse: reports unresolved imports |
 | `hooks/session-start.py`, `hooks/prompt-route.py` | Project setup, the session-start summary, model and task notes |
 | `hooks/project-lifecycle.py` | PostToolUse, Stop, PreCompact and SubagentStart: asks once for progress, decisions and pitfalls to be recorded after a turn that changed files, and gives each subagent a short project brief; never blocks |
-| `hooks/pre-commit-review.sh` | PreToolUse on Bash: holds back a command that may write a commit while the commit gate would block it (open critical or high findings, secrets, conflict markers), and the owner-only commands; a missing review only gives a note |
+| `hooks/pre-commit-review.sh` | PreToolUse on Bash, PowerShell and Monitor: holds back a command that may write a commit while the commit gate would block it (open critical or high findings, secrets, conflict markers), and the owner-only commands; a missing review only gives a note |
+| `hooks/review-guard.sh` | PreToolUse on Write, Edit and NotebookEdit and on MCP tools, PostToolUse, SessionStart, Stop, SessionEnd and ConfigChange: holds writes to the owner's files and command-running MCP tools, blocks a project settings reload that sets `disableAllHooks` or a guarded `env` key, and records review stamps in the ledger |
 | `skills/`, `agents/`, `commands/` | All skills, the ten subagents, the 15 slash commands |
-| `settings.json` | The hooks above and `Read(~/.claude/skills/**)`; merged, your other keys and hooks kept, with numbers and non-ASCII text written as they were. A symlinked file is written through its link and the file's mode is kept (a new one is created private). A file the installer cannot safely rewrite is left untouched, the hooks are then not registered, and the installer says so and exits 1: one that is not valid JSON (comments and trailing commas are not JSON), is read-only, sits in a folder the installer cannot write (the new copy is made beside it), repeats a key within one object (only the last would survive a rewrite), or whose `hooks` or `permissions` have an unexpected shape |
+| `settings.json` | The hooks above, with `"onFailure": "block"` on every PreToolUse and ConfigChange entry (a hook that crashes or times out then holds the call; the key needs Claude Code v2.1.295 or later), and `Read(~/.claude/skills/**)`; merged, your other keys and hooks kept, with numbers and non-ASCII text written as they were. A symlinked file is written through its link and the file's mode is kept (a new one is created private). A file the installer cannot safely rewrite is left untouched, the hooks are then not registered, and the installer says so and exits 1: one that is not valid JSON (comments and trailing commas are not JSON), is read-only, sits in a folder the installer cannot write (the new copy is made beside it), repeats a key within one object (only the last would survive a rewrite), or whose `hooks` or `permissions` have an unexpected shape |
 
 **Codex** (`~/.codex/`) gets `AGENTS.md` and all skills. **Gemini CLI** (`~/.gemini/`)
 gets `GEMINI.md` and all skills. **OpenCode** (`~/.config/opencode/`) gets `AGENTS.md`;
-it reads skills from `~/.claude/skills/`, so no second copy. Gemini and OpenCode install
-even when the tool is not, so the rules are in place on first run.
+it reads skills from `~/.claude/skills/`, so no second copy. In Codex's `AGENTS.md` and
+Gemini's `GEMINI.md` the rules go between `<!-- BEGIN ai-dotfiles:rules -->` and
+`<!-- END ai-dotfiles:rules -->`, and your own text in the file stays as it is.
 
-A rules file you edited by hand is copied to `<file>.bak-<time>` before it is
+Any other rules file you edited by hand is copied to `<file>.bak-<time>` before it is
 regenerated. A file the installer wrote itself, and has a record of writing, is
 replaced without a backup. The first run of this installer over files from an older
 version has no such record, so it backs each of them up once. A symlinked rules file
@@ -109,8 +115,10 @@ keeps its link.
 
 | File | Role |
 |---|---|
-| `commit-msg` | Strips AI attribution trailers |
+| `commit-msg` | Strips AI attribution trailers; scans the message for secrets |
 | `pre-commit` | Blocks hygiene violations, secrets, merge conflict markers and open high or critical review findings in the staged content |
+| `reference-transaction` | Checks every branch and tag update for secrets, conflict markers and open ledger findings, `--no-verify` commits included |
+| `pre-push` | Checks the commits a push sends that the remote does not hold |
 | `pre-applypatch`, `applypatch-msg` | During `git am`, hand each patch to our type-marked `pre-commit` and its message to our type-marked `commit-msg`; they do nothing when the hook beside them has the wrong type, is not ours, or is a symlink |
 | `post-checkout`, `post-merge` | Keep a project's setup current; never fail the git command |
 
@@ -120,7 +128,8 @@ without scanning, rewriting, or starting the engine when the repository is cover
 `.harness-skip`. `pre-commit` is stricter about `.harness-skip`: it
 counts only when it is yours (untracked, or in a repository you trust), and even then it turns
 off only the hygiene scan and the review notes; secrets, conflict markers and findings already
-in the review ledger still block. Only `harness-exclude` turns every check off. A `.harness-skip`
+in the review ledger still block. Only a confirmed `harness-exclude` line turns every check off;
+a line nobody confirmed keeps the engine out but not the gate. A `.harness-skip`
 committed in someone else's repository turns nothing off. If the exclusion check cannot run
 or read its file, the hook keeps its earlier behavior.
 
@@ -145,9 +154,11 @@ A skill folder is replaced whole on install, so do not keep notes inside one. A 
 the repo no longer has is removed; a skill of your own under another name is kept. The
 ten subagents and 15 slash commands are overwritten by name.
 
-`AI_RULES_HOME` moves the shared folder away from `~/.ai-rules`. The hooks look it up
-when they run, so it has to be set in the environment of your shell and your tools as
-well, not only for the install; otherwise they look in `~/.ai-rules` and do nothing.
+`AI_RULES_HOME` moves the shared folder away from `~/.ai-rules`. The installer writes that
+folder and its python3 into each git hook, so the git hooks ignore the variable when they
+run. The Claude Code hooks and the engine read it at run time, so it has to be set in the
+environment of your shell and your tools as well; otherwise they look in `~/.ai-rules`. The
+Claude Code command hook holds a command that sets it.
 
 **zsh** (`~/.zshrc`, or `$ZDOTDIR/.zshrc` when `ZDOTDIR` is exported): one marked block
 that sources `~/.ai-rules/shell/harness.zsh`. If you set `ZDOTDIR` in `~/.zshenv`
@@ -167,8 +178,8 @@ project-level `AGENTS.md`. See `README.md` for adding an agent.
 ## Verify
 
 ```bash
-~/.ai-rules/bin/content-hygiene --self-test      # last line: N/N passed
 ~/.ai-rules/bin/content-hygiene FILE...         # exit 0 clean, 1 blocked, 3 a file missing or unreadable
+python3 -m unittest tests.test_hygiene_cases     # the scanner's case table, from this checkout
 ```
 
 Claude Code: `/memory` lists `~/.claude/CLAUDE.md`, `/skills` lists
@@ -213,7 +224,6 @@ prints the fingerprint and the verdict without running anything.
 
 ChatGPT and Claude chat take rules through account settings, not a file, so
 `agents/chatgpt-app/` and `agents/claude-app/` print the step on every install.
-The ChatGPT entry also keeps a reference copy in `~/.chatgpt/`, which the app does not read.
 The setting is per account: once saved, it applies to the desktop app, web and
 mobile. Copy the text with:
 
@@ -356,8 +366,9 @@ decoded.
 **`pre-write-guard.sh`** covers Claude Code's file tools only: a file written through the
 Bash tool (`sed -i`, a redirect, a heredoc) is not seen by it, and only the git hooks
 catch that. It runs the scanner on `Write`, `Edit`, `NotebookEdit` and
-multi-edit content before it reaches disk (the first 2 MB), and blocks on a hard
-finding. It gives the scanner the full path, so a workflow file is judged as code. An
+multi-edit content before it reaches disk, and blocks on a hard
+finding. New text larger than 2 MB (2,000,000 bytes) is held as "not-checked" rather than
+scanned in part. It gives the scanner the full path, so a workflow file is judged as code. An
 edit is judged where it lands: the file on disk is scanned before and after the edit is
 applied, and a finding counts when it is on a line the edit changed or was not in the
 file before. So text inside a docstring stays text, new code that closes a string is
@@ -394,7 +405,8 @@ each added or changed file as a whole, not only the changed lines; a file that w
 only moved is not judged again, unless the move changes how it is judged (a new
   extension, a name that makes it a manifest such as `requirements.txt`, or a move into
   `.github/workflows/`). It also prints the hidden-text warnings (bidirectional
-controls, lookalikes, hidden instructions) without blocking. `AI_HYGIENE_SKIP=1 git commit`
+controls, lookalikes, hidden instructions) without blocking. A staged text file larger than
+2 MB blocks as "not-checked", since the scanner reads only its first 2 MB. `AI_HYGIENE_SKIP=1 git commit`
 skips this hygiene scan only. `--no-verify` skips this hook, and with it the hygiene scan,
 but not the commit policy: the `reference-transaction` hook below checks the commit as the
 branch moves.
@@ -422,131 +434,94 @@ With no stamp at all it prints "security review not run" once and lets the commi
 `.harness/config.json` can turn the conflict and review checks into warnings
 (`{"commit_gate": {"conflict": "warn", "security_review": "warn"}}`); the review one counts
 only in a repository you trust, and neither counts when anything under `.harness/` is
-tracked in a repository you have not trusted. The policy is in `docs/ENGINE.md`; run
+tracked in a repository you have not trusted. A new or changed `.harness/config.json` counts
+only after you run `harness confirm` in that repository from your own terminal. The policy is in
+`docs/ENGINE.md`; run
 `~/.ai-rules/bin/commit-gate --self-test` to check the patterns.
 
-**`pre-commit-review.sh`** reads every command run through Claude Code's Bash tool and acts
-on three kinds:
+The rest of this section summarises the commit gate's hooks. The full policy, with every case
+each hook reads and holds, is in [docs/ENGINE.md](docs/ENGINE.md#commit-policy).
 
-- `git commit` in any form it can read: -m, -am, env assignments, `git -C dir`, `--git-dir`,
-  `GIT_DIR`, `GIT_INDEX_FILE`, `git -c k=v`, after `cd`, `pushd` or `&&` (variables the command
-  sets are filled in), inside `bash -c` or `eval` with literal text, and through an alias of
-  commit (`git -c alias.ci=commit ci`, `--config-env`, an alias in the repository's git config,
-  alias chains, aliases with options, and shell aliases, which are read in turn). It works out
-  what the commit would record (a `git add` earlier in the same command, `-a` and paths
-  included) and runs the commit gate on it: the stamp for exactly that, the review ledger,
-  secrets and conflict markers.
-- other git commands that write commits or move branches without the pre-commit hook: merge,
-  cherry-pick, revert, rebase (and `--continue`), pull, am, apply, stash, `commit-tree`,
-  `update-ref`, `reset` to another commit, `worktree add`, `branch -f`, `checkout -B` and
-  similar. It runs the gate on the index and the working tree of every repository the command
-  may reach.
-- anything that may run git where it cannot be read: `eval` or `sh -c` with a variable, a pipe,
-  here-string or file into a shell, a variable or command substitution as the program, xargs
-  and similar runners, shell functions, inline interpreter code that starts programs, and shell
-  scripts that name git. These get the same check as the second kind.
+**`pre-commit-review.sh`** reads every command Claude Code runs through its Bash, PowerShell
+and Monitor tools. A command in plain words whose programs only read or print (`ls`, `cat`,
+`grep` and the like), and a plain `git status`, `log`, `diff`, `add`, `checkout`, `switch` or
+`fetch`, are let through by the shell script without starting Python. Everything else goes to
+the engine, which:
 
-A command is held back only when the gate would block it; otherwise it runs, with any notes
-(a missing or stale review suggests /precommit). Skipping the git hook (`--no-verify`, `-n`,
-`AI_HYGIENE_SKIP=1`) changes nothing here, and a secret is never printed. Held whatever the
-gate says: a git subcommand or program word the hook cannot read (`git $(...)`, `git "$@"`,
-`"${a[@]}"`), a subcommand git does not know (`help.autocorrect` may run another in its place),
-code another program makes for a shell (`base64 -d | sh`, `echo "$x" | sh`), and `--no-verify`
-on any git command but `commit` and `am`. A command that names
-`core.hooksPath`, a config include (`include.path`, `includeIf.*.path`), a config-file
-environment variable (`GIT_CONFIG`, `GIT_CONFIG_GLOBAL`, `GIT_CONFIG_SYSTEM`, `GIT_CONFIG_COUNT`
-with `GIT_CONFIG_KEY_n`/`GIT_CONFIG_VALUE_n`, `GIT_CONFIG_PARAMETERS`), `--template` (other than
-a commit message template), `init.templateDir`, or `git push --no-verify` (or a shorter form git
-accepts) is held whatever else it does, through `git -c`, `--config-env`, `env` or `export` too,
-in any letter case and with shell quotes removed. A command that runs git, or a program the
-hook cannot read, is also held when it sets `HOME` or `XDG_CONFIG_HOME` (they pick the global
-git config) or builds environment variable names from a substitution (`export $(...)`,
-`export ${v}X=1`, `env "${v}=1"`, `set -a`); a literal name with an expanded value
-(`PYTHONPATH=$PWD`) runs. Read-only commands stay free: `git config --get core.hooksPath`,
-`grep hooksPath`, `echo ... hooksPath`, unless something else (a substitution, a pipe, a
-redirection, a separator or a new line) rides along. Before a command that may commit or move a
-branch, the hook reads the effective `core.hooksPath` (repository, global and included config);
-when one is set and its pre-commit is not the engine's and does not call
-`~/.git-templates/hooks/pre-commit` (husky or another manager that calls it is fine), the hook
-judges commits and pushes itself and holds only what the gate would block, and SessionStart
-says so in one line. It does the same when the repository's own hooks folder lacks this
-release's `pre-commit`, `reference-transaction` or `pre-push` (deleted, emptied, edited or not
-executable); `install.sh --existing-repos <repo>` restores them. One that
-sets another setting that names a program (with `-c`, `--config-env` or `git config`), or names
-`AI_GATE_BYPASS`, is held while the gate would block or cannot judge the command in advance.
-For `update-ref`, `reset`, `merge`, `cherry-pick`,
-`rebase`, `checkout -B`, `branch -f` and `push` it judges the commits the branch is moved to (for
-a push, the source of each refspec), not the index. A command it cannot read is judged on tracked, staged and named files only. `git stash`
-is not held.
-Wrappers (`time`, `xcrun`, `nice`, `timeout`, `stdbuf`, `rlwrap`), a glob or `hash -p` name as the
-program, a link to git under another name, `make`, `npm` and other task runners whose file names
-git, and text that names a commit or `--no-verify` in an argument of a program it does not model
-(`awk` `system()`, `vim -c '!...'`) get the full gate. A command that writes files or changes the
-index (a redirection, `sed -i`, `cp`, `mv`, `stash pop`, `restore --staged`, `apply --cached`,
-`checkout <rev> -- path`, `read-tree`) and then commits without the pre-commit hook is held with
-"run the edit first, then commit". A `cd` to a folder it cannot work out (a variable, `CDPATH`, a
-folder that is not there) before such a commit is held: the current repository is never used in
-its place. One run has at most 20 seconds; past that, a command that may skip the git hook is
-held. Commands with no git, shell, interpreter, task runner or owner-only word in them are let
-through by a check in the shell script itself, without starting Python. It also holds back what
-only the owner decides: `harness review --accept` and `--repair-ledger`, the review ledger and
-the gate's files in `.git`, any write (a redirection, `cp`, `mv`, `truncate`, `find -delete` or
-`-exec`, an interpreter; globs, `~`, variables and links resolved) that names or reaches
-`~/.ai-rules`, Claude Code's `settings*.json` and hooks, `~/.git-templates`, the global or XDG
-git config, or a git folder's `config` and `hooks`, `harness` run through a variable or a glob,
-programs that fake a terminal (`script`, `expect`, `unbuffer`) or open a real one (`open` of a
-`.command`, `.tool` or `.sh` file or a terminal app, `osascript` naming a terminal), `harness
-trust`, `harness-exclude` and `harness.off`. Everything else
-(`git status`, `log`, `diff`, `add`, `echo git commit`, a commit message that mentions one)
-costs no more than reading the command: no git process starts. Excluded repos get no check; a
-`.harness-skip` of yours or `harness.off` keeps only the blocks. An error of its own lets a
-plain `git commit` run, since the git hook still sees it, and holds back a command that may
-commit without it; errors are logged to `~/.ai-rules/logs/pre-commit-review.log`.
+- runs the commit gate (the review stamp, the review ledger, secrets and conflict markers) on
+  what the command may commit: `git commit` in any form it can read, other git commands that
+  write commits or move branches without the pre-commit hook (merge, cherry-pick, rebase,
+  `update-ref`, `reset`, `commit-tree` and similar), and anything that may run git where it
+  cannot be read (`eval`, `sh -c "$x"`, a pipe into a shell, scripts, task-runner recipes, an
+  editor's `!` commands). It holds the command only when the gate would block it, or cannot
+  judge it in advance; otherwise the command runs, with a note when the review has not run.
+  `git stash` is not held: `refs/stash` is not pushed by default.
+- holds what only the owner decides, whatever the gate says: anything that moves or skips
+  git's hooks (`core.hooksPath`, config includes, `GIT_CONFIG_*`, `--template`,
+  `init.templateDir`, `git push --no-verify`), a git setting that names a program (a pager,
+  editor, external diff, filter, credential helper and the like, unless the value is `true`,
+  `false`, `cat`, `less` or similar), `git config --edit`, `AI_GATE_BYPASS`, setting
+  `AI_RULES_HOME` or `GIT_EXEC_PATH`, `harness review --accept`, `harness trust`,
+  `harness-exclude`, `harness.off`, a write to an owner file (listed under `review-guard.sh`
+  below), programs that fake or open a terminal, and a commit in the ai-dotfiles checkout the
+  install came from.
+- judges commits and pushes itself where git's effective hooks path skips the engine's
+  `pre-commit`, `reference-transaction` or `pre-push` (a hook manager that does not call them,
+  or hooks deleted or changed), and holds only a real finding. `install.sh --existing-repos
+  <repo>` puts missing hooks back.
 
-**`review-guard.sh`** is the Claude Code hook for the gate's own files. Before a Write, Edit or
-NotebookEdit it holds back a change to anything under `~/.ai-rules`, Claude Code's
-`settings*.json` and hooks, `~/.git-templates`, the global and XDG git config, and a git
-folder's `config`, `hooks` and the gate's files there (the review ledger, the approved tree, the
-scan records), with links resolved, hard links recognized and letter case ignored. Text that
-sets `hooksPath` or opens an `[include]` or `[includeIf]` section in git config syntax is held in
-any file; a `.gitmodules` or TOML `path = ...` is not.
-After a Write or Edit under `.harness/reviews` it records the stamp in the
-ledger at once. At SessionStart it records what `harness-exclude` and `trusted` hold, and it
-reads the stamps again at Stop; SessionEnd forgets the session. While a session is live, a line
-added to either file since it started does not count for the commit gate (a `harness trust`
-typed by you in a terminal does), and a `.harness/config.json` changed since then is not read.
-These are guardrails: a program run as you can still write the files.
+A release script or task recipe that runs a plain `git push` is left to the `pre-push` hook
+when that hook is installed. A repository on a confirmed `harness-exclude` line gets no check,
+except for changes to the owner's own setup. An error of the hook's own, or a run past 20
+seconds, holds the command; the settings entry also blocks when the hook crashes (Claude Code
+v2.1.295 or later). Without
+python3 or the engine, the command runs and the git hooks still check commits. Errors are logged
+to `~/.ai-rules/logs/pre-commit-review.log`.
 
-**`reference-transaction`** runs whenever git is about to move a ref, whatever moves it: a
-commit with or without `--no-verify`, merge, cherry-pick, rebase, reset, `update-ref`, a pull.
-For updates of branches, tags and replace refs, it judges the content of the new commits that
-no branch or tag held before the update: secrets, conflict markers (as short as the path's
-`conflict-marker-size` attribute allows) and open findings in the review ledger in new files,
-and secrets in new commit and tag messages. Commits it passed are kept in
-`.git/ai-dotfiles-scanned-commits`. Remote-tracking refs give no exemption: a fetch is never
-judged, and what it brought is judged when it lands on a branch, so a pull of upstream commits
-is judged like local work. When upstream history holds a test fixture that looks like a secret,
-the update stops; the owner goes on with `AI_GATE_BYPASS=1 git ...` in a terminal, or `harness
-review --accept ID` for a review finding. A commit the pre-commit hook has just passed goes
-through at once, and so does an update that brings no new file content and no message that
-could hold a secret (a rebase without conflicts, a fast-forward to a branch's commit), without
-starting Python. HEAD alone, the stash and notes are not judged. A clone's own updates are its
-starting point and pass; the hooks find the new repository from `GIT_DIR`, so a clone from
-outside any repository, a bare clone, `submodule add` and `worktree add` work. If the check
-cannot run, or does not finish in time, the update is blocked with "files were not checked". The
-deadline is 60 seconds plus 4 ms for each new object, up to 15 minutes, so a first pull of a long
-history finishes. After a held update the message names the way back: `git rebase --abort`,
-`git merge --abort`, or `git reset --merge` when git had already changed the files.
-`AI_GATE_BYPASS=1 git ...` skips it for one command, with a warning.
+**`review-guard.sh`** guards the gate's own files and the settings that turn hooks off. Before a
+Write, Edit or NotebookEdit it holds a change to a file only the owner changes, compared by file
+identity: everything under `~/.ai-rules`, Claude Code's settings, hooks, agents and commands,
+`~/.claude.json`, the shell startup files, `~/.git-templates`, the global git config, a git
+folder's config and hooks, any `.harness/config.json`, and the code of the ai-dotfiles checkout
+you installed from. Develop ai-dotfiles in a worktree under `.worktrees/`, which stays editable;
+Claude Code is also held from committing in the installed checkout. It holds git config text
+that loads another config or runs a program, a project settings change that turns hooks off,
+and MCP tools that run commands. A ConfigChange hook blocks a project
+settings reload that turns hooks off. After a Write or Edit under `.harness/reviews` it records
+the stamp in the ledger at once. An error while judging holds the call; without python3 or the
+engine it lets every call through. The full list is in
+[docs/ENGINE.md](docs/ENGINE.md#commit-policy) (the Files item). These are guardrails: a program
+run as you can still write the files.
 
-**`pre-push`** scans the commits a push sends that the pushed remote does not hold yet. It
-leaves out what the other layers already judged (commits `reference-transaction` passed, the
-clone's starting point), what the remote reports for the refs pushed to, and remote-tracking
-tips that a `git fetch` of that same remote wrote; `reference-transaction` records those in
-`.git/ai-dotfiles-fetched-refs`, so a tip moved with `update-ref` or a fetch from a path, URL or
-`.` is not trusted. Commit ids it has actually read are kept in
-`.git/ai-dotfiles-pushed-scanned`, so the next push reads only new commits.
-`AI_GATE_BYPASS=1 git push` skips it, with a warning.
+**`reference-transaction`** runs whenever git is about to move a ref: a commit with or without
+`--no-verify`, merge, cherry-pick, rebase, reset, `update-ref`, a pull. For branches, tags and
+replace refs it judges the content of the new commits that no plain branch held before:
+secrets, conflict markers and open review-ledger findings in new files, and secrets in new
+commit and tag messages. A fetch is not judged, a tag that a fetch or clone writes is not
+judged, and what they brought is judged when it lands on a branch, so a pull of upstream
+commits is judged like local work. A symbolic branch or tag is refused. A clone's own first
+branches pass. HEAD alone, the stash and notes are not judged. The commits it passed are kept
+under `~/.ai-rules/data/git`, where git commands run in the repository cannot write. If the
+check cannot run or does not finish in time, the update is blocked with "files were not
+checked"; the deadline is 60 seconds plus 4 ms for each new object, up to 15 minutes. A held
+update's message names the way back (`git rebase --abort`, `git merge --abort` or
+`git reset --merge`).
+
+**`pre-push`** scans every commit a push sends that the remote does not hold. What the remote
+holds is only what it reports: its values for the refs pushed to and, when a pushed ref is new
+there or more than 200 commits would be judged, the list `git ls-remote` gets from the push URL.
+Local branches, remote-tracking refs and the gate's own records count for nothing. It has 120
+seconds, raised by 4 ms for each new object up to 15 minutes. A push of upstream fixture
+commits to a remote that lacks them (a new fork or mirror) is blocked; the owner pushes with
+`AI_GATE_BYPASS=1 git push` in a terminal.
+
+`AI_GATE_BYPASS=1 git ...` skips the gate's checks in these hooks for one command, with a
+warning. It counts only when no `CLAUDE*` variable is set and the command runs in the
+foreground of a real terminal; when python3 or the engine is missing, only the `CLAUDE*` check
+applies. When `pre-commit`, `pre-push`, `reference-transaction` (for an update its shell fast
+paths do not settle) or `commit-msg` (for a message that may hold a secret) cannot find python3
+or the gate, they block and say so. Below git 2.28 git never runs `reference-transaction`;
+`pre-commit` and `harness doctor` warn.
 
 **`commit-msg`** removes, in any letter case: a `Co-authored-by`, `Co-developed-by`,
 `Assisted-by`, `Generated-by`, `Signed-off-by` or `Reviewed-by` trailer that carries an
@@ -560,14 +535,17 @@ is taken to be a person and kept, and so is a sentence that mentions a tool.
 
 ### Where each layer lets things through
 
-These are guardrails. Each one fails open when the tool it needs is missing, rather than stop your work; once it runs, a failure part way through blocks.
+These are guardrails. The Claude Code hooks fail open when the scanner, python3 or the engine is missing, rather than stop your work. The commit gate's git hooks block instead (see above). Once a hook runs, a failure part way through blocks.
 
 | Layer | Lets a write or commit through when |
 |---|---|
-| Scanner | the file has a binary extension (`.png`, `.pdf`, `.zip` and the like); the content is past the first 2 MB; more than a tenth of a file with no text extension is NUL or undecodable bytes; the hidden text uses a lookalike or trick it does not know, or is spread out under its thresholds: fewer than 16 variation selectors or Hangul fillers in a file, each in a place where one can belong, fewer than 8 private-use characters (in code, where icon-font glyphs are common, the file-wide count is a warning and only a run of them blocks), one presentation selector per emoji, or joiners and direction marks at a density real Persian, Arabic or Hebrew text could have. It checks characters and a few fixed phrases (read in the first 2,000 characters of each line) and does not judge what visible text says |
+| Scanner | the file has a binary extension (`.png`, `.pdf`, `.zip` and the like); the content is past the first 2 MB (the write guard and the pre-commit hygiene scan hold a text that large instead); more than a tenth of a file with no text extension is NUL or undecodable bytes; the hidden text uses a lookalike or trick it does not know, or is spread out under its thresholds: fewer than 16 variation selectors or Hangul fillers in a file, each in a place where one can belong, fewer than 8 private-use characters (in code, where icon-font glyphs are common, the file-wide count is a warning and only a run of them blocks), one presentation selector per emoji, or joiners and direction marks at a density real Persian, Arabic or Hebrew text could have. It checks characters and a few fixed phrases (read in the first 2,000 characters of each line) and does not judge what visible text says |
 | Write guard | the scanner or `python3` is missing; the hook input is not readable JSON or the content is not text. A scanner or a guard that fails part way is a block ("not-checked"), not a pass. An edit is scanned twice, side by side (the file before and after the edit). A file of 100000 characters or more is scanned whole without the 200-finding cap when the scanner takes `--no-cap`; otherwise, only when the new file is over the cap, once more from the first changed line. Each scan has the time left of the guard's 12 seconds. Placing the edit in the file (or building a new file from a multi-edit) runs in a child process the guard can stop, until 5 seconds before the 12 run out; an edit that cannot be placed in time, or a child that cannot be started, is a block ("not-checked"). An edit that does not match the file, or a multi-edit that Claude Code refuses, is judged on its new text alone. The guard as a whole stops 12 seconds after its bash started, inside the hook's 15-second limit; a scan or a guard that has not finished in time is a block ("not-checked"), not a pass. It shows blocks only, never warnings |
-| pre-commit | `python3` is missing or the staged files cannot be copied for scanning (it says so; `AI_HYGIENE_STRICT=1` blocks instead); content of a merge, cherry-pick, revert or rebase that is already in HEAD or in the commit being brought in (only new content in the result is checked for secrets, conflict markers and review findings, and the hygiene scan does not run; a patch applied with `git am` is scanned in full; a MERGE_HEAD, CHERRY_PICK_HEAD or REVERT_HEAD that names no commit makes it an ordinary commit); changes staged at an interactive-rebase "edit" stop are committed by `git rebase --continue` (only `git commit` or `git commit --amend` at the stop is scanned). A staged file whose name cannot be created on this disk (a name that is not valid UTF-8 on APFS, say) blocks the commit as "not-checked", since it cannot be copied out to scan; `AI_HYGIENE_SKIP=1` lets it through. A file the scanner has not finished within 60 seconds of its batch (files are scanned 200 at a time) blocks the commit as "not-checked" (bypass with `AI_HYGIENE_SKIP=1` if you know the file); the scan never runs open-ended; the scanner is missing, not executable or cannot start (it says so on stderr every time; `AI_HYGIENE_STRICT=1` blocks instead). A file that makes the scanner fail part way is reported as "not-checked" and blocks, so no content can switch the check off; `--no-verify` is used (`AI_HYGIENE_SKIP=1` skips only the hygiene scan). Warnings never block |
+| pre-commit | the staged files cannot be copied for scanning (it says so; `AI_HYGIENE_STRICT=1` blocks instead); content of a merge, cherry-pick, revert or rebase that is already in HEAD or in the commit being brought in (only new content in the result is checked for secrets, conflict markers and review findings, and the hygiene scan does not run; a patch applied with `git am` is scanned in full; a MERGE_HEAD, CHERRY_PICK_HEAD or REVERT_HEAD that names no commit makes it an ordinary commit); changes staged at an interactive-rebase "edit" stop are committed by `git rebase --continue` (only `git commit` or `git commit --amend` at the stop is scanned). A staged file whose name cannot be created on this disk (a name that is not valid UTF-8 on APFS, say) blocks the commit as "not-checked", since it cannot be copied out to scan; `AI_HYGIENE_SKIP=1` lets it through. A file the scanner has not finished within 60 seconds of its batch (files are scanned 200 at a time) blocks the commit as "not-checked" (bypass with `AI_HYGIENE_SKIP=1` if you know the file); the scan never runs open-ended; the scanner is missing, not executable or cannot start (it says so on stderr every time; `AI_HYGIENE_STRICT=1` blocks instead). A file that makes the scanner fail part way is reported as "not-checked" and blocks, so no content can switch the check off; `--no-verify` is used (`AI_HYGIENE_SKIP=1` skips only the hygiene scan). Warnings never block |
 | commit-msg | the attribution is worded in a way the patterns above do not cover; the commit is a merge, cherry-pick, revert or rebase, where git keeps the message as it was (unless a merge or cherry-pick conflict is finished with `git commit` or `git cherry-pick --continue`, which runs it) |
+| reference-transaction | the update moves HEAD alone, the stash or notes, or a remote-tracking ref; git is older than 2.28; a program writes refs or objects without the git binary (see Limitations) |
+| pre-push | `git push --no-verify` typed in a terminal (the Claude Code hook holds it); `git send-pack` or `git http-push` typed in a terminal, which run no hook; a push made without the git binary (see Limitations) |
+| Claude Code command hook | python3 or the engine is missing; the command is typed in a terminal rather than run by Claude Code; a program it runs sets a hooks path or writes inside `.git` from its own code |
 
 **`post-write-audit.sh`** and the pre-commit dependency pass never block, and stop
 after about 9 seconds whatever they are doing (in pre-commit, per batch of 200 files). Manifests
@@ -595,12 +573,29 @@ sibling folders are checked. A path containing `..` gets no exemption.
 - **`--no-verify` skips the hygiene scan, not the policy.** The `reference-transaction` hook
   still checks secrets, conflict markers and review findings as the branch moves, and
   `pre-push` checks again before commits leave the machine. Only `AI_GATE_BYPASS=1`, typed by
-  the owner for one command, skips them, with a warning.
+  the owner for one command in their own terminal outside Claude Code, skips them, with a
+  warning.
 - **A program can still turn local hooks off.** An agent that runs arbitrary code as you can
   set a hooks path or an environment variable inside a program, or write files inside `.git`
   directly. No local hook can stop that; a hooks path left behind is caught before the next
   command that may commit, and pre-push and CI are the backstop. The Claude Code hooks are guardrails against mistakes and the obvious
   shapes, not a sandbox.
+- **Writes and pushes without the git binary.** A program run as you (an agent's own code) can
+  write refs and objects, or push, through a git library such as libgit2 or dulwich, or over
+  raw HTTP with the stored token. No git hook runs for that and no local hook can see it. Only a
+  server-side check closes this: GitHub push protection, or a secret scan in CI.
+- **Commands you type in your own terminal.** The Claude Code hooks never see them, and
+  `AI_GATE_BYPASS=1` from your terminal skips the gate on purpose. `git send-pack` and
+  `git http-push` typed there run no git hook, so only CI catches what they upload. In a
+  repository whose hook manager (husky and the like) does not call the engine's hooks, commits
+  typed in a terminal are checked by no local hook; `harness doctor` names the manager and
+  where to add the call.
+- **Not confirmed in a live run.** `"onFailure": "block"` needs Claude Code v2.1.295 or later;
+  that it holds a call when a hook crashes or times out, and that the PreToolUse hooks run for
+  tool calls made inside subagents, have not been checked against a live Claude Code session.
+- **Other accepted limits.** git older than 2.28 (no `reference-transaction`; `pre-commit` and
+  `harness doctor` warn), behaviour on Linux, clock changes, races between a check and the write
+  that follows it, and a full disk.
 - **Server-side commits skip it.** Cloud agents never touch a local hook.
 - **PR bodies are not covered.** Commit messages only. CI backstop:
 
@@ -616,22 +611,27 @@ sibling folders are checked. A path containing `..` gets no exemption.
 - **History is not rewritten.** Existing commits keep their trailers.
 - **New repos only, unless you bulk-apply.** `init.templateDir` covers repos you
   init or clone from now on; `--existing-repos DIR` adds them to repos up to four
-  levels below DIR, skipping any that set `core.hooksPath` (husky and similar) or
-  whose hooks folder is a symlink.
+  levels below DIR, worktrees included, skipping any that set `core.hooksPath` (husky and
+  similar) or whose hooks folder is a symlink. A skipped hook-manager repository keeps only its
+  manager's hooks: Claude Code's command hook judges commits and pushes there, and terminal
+  commits are not checked (above).
 - **An upgrade does not touch repos you already hooked.** Re-running `./install.sh`
   replaces only the template, so a repo hooked by an earlier release keeps that
   release's hooks, and with them that release's pre-commit checks. The installer says
   so when the hooks changed; `harness doctor` in such a repo prints a WARN line with the
   command, and `harness status --all DIR` shows `hooks=stale`. Update them with
   `./install.sh --existing-repos DIR`. Nothing updates them for you.
-- The review gate does not follow `--pathspec-from-file`, a commit started from a script file,
-  or an alias that runs commit through another alias. Each git call it makes has a 10 second
-  limit; past that it lets the commit run unless open critical or high findings are on record.
+- The Claude Code command hook gives each git call 10 seconds and a whole run 20. A run past
+  20 seconds holds the command. A git call that does not answer while checking a plain
+  `git commit` gives a note, since the git hooks still check it, and holds a command that may
+  commit without them.
 - `harness review` runs `claude -p`, which skips Claude Code's workspace trust dialog, so it
   refuses a repository that is not on your trust list. It loads only your user settings
   (`--setting-sources user`), no MCP servers (`--strict-mcp-config`), and the review agents from
   `~/.ai-rules/agents/definitions` (`--agents`); the repository's `CLAUDE.md` is still read as
-  instructions.
+  instructions. It runs the `claude` found in the folder the installer recorded
+  (`~/.ai-rules/data/claude-path`), or with no record from a fixed list of install folders;
+  never one from your PATH.
 
 ---
 
@@ -657,7 +657,8 @@ artifacts, which are a different thing.
 
 ## Uninstall
 
-There is no uninstall script. Undo the install in this order:
+There is no uninstall script. Undo the install in this order, from your own terminal: a
+Claude Code session is held back from changing these files.
 
 1. In each project the engine set up, run `~/.ai-rules/bin/harness remove`. It deletes
    the engine's blocks in `AGENTS.md` or `.harness/AGENTS.md`, its import block in
@@ -669,31 +670,39 @@ There is no uninstall script. Undo the install in this order:
    `.harness/config.json` and the fieldbook store, and writes `.harness-skip`, which you
    can delete once the engine is gone.
 2. Git: in each repo, delete the hooks in `.git/hooks/` whose second line is
-   `# ai-dotfiles hook: <name>`, and rename any `<hook>.local` back to `<hook>`. Then
+   `# ai-dotfiles hook: <name>` (eight of them), and rename any `<hook>.local` back to
+   `<hook>`. Do this before step 6: a gate hook left behind blocks commits once `~/.ai-rules`
+   is gone. Delete the review ledger `ai-dotfiles-review-ledger.json` in each git folder, and
+   any other `ai-dotfiles-*` file an older release left there. Then
    `git config --global --unset init.templateDir` if it points at `~/.git-templates`,
    and delete `~/.git-templates`.
 3. zsh: delete the lines from `# BEGIN ai-dotfiles:harness` to `# END ai-dotfiles:harness`
    in `~/.zshrc` (or `$ZDOTDIR/.zshrc`).
 4. Claude Code: in `~/.claude/settings.json`, delete the hook entries whose command runs
    a script in `~/.claude/hooks/` named in the table above, and the
-   `Read(~/.claude/skills/**)` permission. Delete those six scripts, the ten subagents
-   in `~/.claude/agents/`, the 15 commands in `~/.claude/commands/` and the skills this
-   repo ships (the folder names under `skills/`) from `~/.claude/skills/`.
+   `Read(~/.claude/skills/**)` permission. `review-guard.sh` has seven entries (PreToolUse
+   twice, PostToolUse, SessionStart, Stop, SessionEnd and ConfigChange). Delete those seven
+   scripts, the ten subagents in `~/.claude/agents/`, the 15 commands in
+   `~/.claude/commands/` and the skills this repo ships (the folder names under `skills/`)
+   from `~/.claude/skills/`.
    `~/.claude/CLAUDE.md` is generated; a `CLAUDE.md.bak-<time>` beside it is the copy
    of yours it replaced.
-5. Other tools: `~/.codex/AGENTS.md` and `~/.codex/skills/`, `~/.gemini/GEMINI.md` and
-   `~/.gemini/skills/`, `~/.config/opencode/AGENTS.md`, `~/.chatgpt/` and the shipped
-   skills in `~/.hermes/skills/`. Each rules file has a `.bak-<time>` copy when it
-   replaced one you had edited.
-6. Delete `~/.ai-rules` last (or `$AI_RULES_HOME`). Copy out `harness-exclude`,
-   `trusted` and `trusted-owners` first if you want to keep them.
+5. Other tools: in `~/.codex/AGENTS.md` and `~/.gemini/GEMINI.md`, the block from
+   `<!-- BEGIN ai-dotfiles:rules -->` to `<!-- END ai-dotfiles:rules -->`; `~/.codex/skills/`,
+   `~/.gemini/skills/`, `~/.config/opencode/AGENTS.md`, the shipped skills in
+   `~/.hermes/skills/`, and `~/.chatgpt/` if an older release wrote it. The OpenCode rules file
+   has a `.bak-<time>` copy when it replaced one you had edited.
+6. Delete `~/.ai-rules` last (or `$AI_RULES_HOME`). That also removes the gate's records
+   under `data/` (confirmations, judged commits, ledger copies, session records). Copy out
+   `harness-exclude`, `engine-skip`, `trusted` and `trusted-owners` first if you want to keep
+   them.
 
 ## Harness layer: agents, commands, config, bootstrap
 
 What `install.sh` now installs beyond rules and skills:
 
 - Subagents (`agents/definitions/*.md`): copied to `~/.claude/agents/` by the claude-code setup. Ten agents: planner, architect, code-reviewer, tester, security-reviewer, performance-optimizer, documentation-guide, qc-analyst, clean-code, api-documenter.
-- Slash commands (`commands/*.md`): copied to `~/.claude/commands/`. 15 commands: `/plan`, `/architecture`, `/review`, `/test`, `/security`, `/optimize`, `/docs`, `/scope`, `/design`, `/explain-architecture`, `/qc`, `/clean`, `/api-docs`, `/precommit`, `/context`.
+- Slash commands (`commands/*.md`): copied to `~/.claude/commands/`. 15 commands: `/harness-plan`, `/architecture`, `/harness-review`, `/test`, `/security`, `/optimize`, `/docs`, `/scope`, `/harness-design`, `/explain-architecture`, `/qc`, `/clean`, `/api-docs`, `/precommit`, `/harness-context`. Earlier releases named four of them `/plan`, `/review`, `/design` and `/context`, which clash with Claude Code's own; the installer removes an unchanged old copy, and `harness doctor` warns about one you kept.
 - Shared copies under `~/.ai-rules/`: `rules/` (domain rules), `skills/`, `agents/definitions/`, `config/` (budgets, relevance, skill metadata), and `bin/` (only `check-deps`, `commit-gate`, `content-hygiene`, `context-manager.py`, `gate-excluded` and `harness`; any other file in the repo's `bin/` is not installed).
 - Vendors: Cursor (paste step for user rules; project rules are `.cursor/rules/*.mdc` per repo), Hermes (skills to `~/.hermes/skills/`), Devin (reads `AGENTS.md` per repo; no local install).
 
@@ -701,12 +710,16 @@ Vendor coverage is limited to what each tool supports. Slash commands and subage
 
 ### Per project: automatic
 
-`install.sh` also installs the project engine, the SessionStart and memory hooks, a `cd` trigger block in `~/.zshrc`, and `post-checkout` and `post-merge` git template hooks. Projects are then set up and kept current without any command. A git repo is set up without touching any tracked file until you run `harness trust` in it. Exclusions go in `~/.ai-rules/harness-exclude`, trusted repos in `~/.ai-rules/trusted`. Everything the engine does, and how to switch it off: `docs/ENGINE.md`.
+`install.sh` also installs the project engine, the SessionStart and memory hooks, a `cd` trigger block in `~/.zshrc`, and `post-checkout` and `post-merge` git template hooks. Projects are then set up and kept current without any command. A git repo is set up without touching any tracked file until you run `harness trust` in it. Exclusions go in `~/.ai-rules/harness-exclude`, trusted repos in `~/.ai-rules/trusted`. The engine honours an exclusion line at once; the commit gate honours it only after you confirm it in your own terminal with `harness confirm` (or add it with `harness exclude PATH`, which confirms it). `harness doctor` lists lines that wait. Everything the engine does, and how to switch it off: `docs/ENGINE.md`.
+
+Nothing installs itself. When the checkout you installed from has new commits of its own, a Claude Code session start says so once an hour at most; review them and run `./install.sh` there yourself.
 
 ```bash
 ~/.ai-rules/bin/harness status
 ~/.ai-rules/bin/harness doctor
 ~/.ai-rules/bin/harness trust
+~/.ai-rules/bin/harness exclude PATH    # owner terminal only
+~/.ai-rules/bin/harness confirm         # owner terminal only
 ```
 
 The prompt hook's model note and task note go through the decision engine. Turn both off with `touch ~/.ai-rules/router.off`; `touch ~/.ai-rules/harness.off` turns the whole engine off. How the base and project layers combine: `docs/CASCADE.md`.

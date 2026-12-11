@@ -24,7 +24,7 @@ The block sits between `<!-- BEGIN ai-dotfiles:harness -->` and `<!-- END ai-dot
 - Asked: the base rules, the generated block, the project index and the area rules. Tools follow them as instructions.
 - Added by the session hooks (Claude Code only): a summary of what changed since the last session, a request to record progress after a turn that changed files, and a brief for each subagent.
 - Added by the prompt hook (Claude Code only), when the decision engine judges it useful: a short note naming rules, skills, subagents or memory this prompt's words point to and that were not named earlier in the session.
-- Enforced: the write hooks, which act on files Claude Code writes with its Write, Edit and NotebookEdit tools (not through the Bash tool), and the git hooks, which act on commits whatever the tool. The review gate is part of this: in Claude Code and in the git pre-commit hook, a commit is blocked on open critical or high security findings in the stamp, or in the newest stamp on files still staged when the staged changes moved since the review, on unresolved conflict markers and secrets, plus its existing hygiene blocks. A missing or stale review with nothing open only warns.
+- Enforced: the write hooks, which act on files Claude Code writes with its Write, Edit and NotebookEdit tools (not through the Bash tool), and the git hooks, which act on commits whatever the tool. The review gate is part of this: a commit is blocked on secrets, unresolved conflict markers and open critical or high review findings, plus the hygiene blocks, and a missing or stale review with nothing open only warns. The full policy is in `docs/ENGINE.md` (Commit policy).
 
 ## Calibration
 
