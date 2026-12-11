@@ -1722,9 +1722,15 @@ WRAPPERS = {"command", "exec", "nohup", "builtin", "nice", "sudo", "doas", "time
             "firejail", "sandbox-exec", "with-contenv", "dotenv", "direnv"}
 # Programs that run a command whose arguments they make up: what they run cannot be read here.
 RUNNERS = {"xargs", "parallel", "find", "watch", "entr", "fd", "script", "flatpak-spawn"}
-SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "mksh", "fish", "busybox", "ash", "csh", "tcsh"}
-INTERPRETER = re.compile(r"^(?:python[0-9.]*|pypy[0-9.]*|node|nodejs|deno|bun|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|"
-                         r"osascript|tclsh|lua[0-9.]*|Rscript|awk|gawk|expect|wish|swift|groovy|jshell|pwsh)$")
+# Shells, and editors that run shell commands from their arguments or input (ed '!cmd', vi
+# +'!cmd').
+SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "mksh", "oksh", "pdksh", "ash", "csh", "tcsh", "fish", "yash", "posh",
+          "xonsh", "elvish", "nu", "rc", "es", "busybox"}
+EDITORS = {"ed", "ex", "vi", "vim", "nvim", "view", "rvim", "rview", "vimdiff", "gvim", "evim"}
+_SHELL_WORDS = "|".join(sorted(SHELLS | EDITORS, key=len, reverse=True))
+_INTERPRETER_WORDS = (r"python[0-9.]*|pypy[0-9.]*|node|nodejs|deno|bun|perl[0-9.]*|ruby[0-9.]*|php[0-9.]*|osascript|"
+                      r"tclsh|lua[0-9.]*|Rscript|awk|gawk|expect|wish|swift|groovy|jshell|pwsh")
+INTERPRETER = re.compile(r"^(?:" + _INTERPRETER_WORDS + r")$")
 # Programs that run steps from a file in the folder (a Makefile, package.json scripts...): what they
 # run is read from that file, and one that names git is unreadable here.
 TASK_RUNNERS = {"make": ("Makefile", "makefile", "GNUmakefile"), "gmake": ("Makefile", "makefile", "GNUmakefile"),
@@ -1747,13 +1753,17 @@ PROGRAM_KEY = re.compile(r"(?i)^(?:core\.fsmonitor|core\.hookspath|core\.editor|
                          r"diff\..+\.(?:command|textconv)|filter\..+|merge\..+\.driver|credential\..*helper|"
                          r"gpg\..*program|alias\..+|include\..+|includeif\..+|uploadpack\..+|receive\..+|"
                          r"remote\..+\.(?:uploadpack|receivepack|vcs)|protocol\..+|ssh\.variant|init\.templatedir)$")
-# Text that names a commit made without the git hook, for a command where no commit could be read.
-SKIP_TEXT = re.compile(r"(?s)commit.*(?:--no-verify|\s-[A-Za-z]*n\b|hookspath|AI_HYGIENE_SKIP|AI_GATE_BYPASS)|"
-                       r"(?:--no-verify|hookspath|AI_HYGIENE_SKIP|AI_GATE_BYPASS).*commit", re.I)
+# Word classes the text checks below are built from. Hook skips: settings and variables that
+# move or add to git's hooks and config. Uploads: commands that send commits with no pre-push hook.
+_HOOK_WORDS = r"hookspath|core\.hooks|include\.path|includeif|GIT_CONFIG"
+_UPLOAD_WORDS = r"send-pack|http-push|receive-pack|(?<![\w-])remote-(?:ext|fd)\b|git-remote-"
+# Program settings: config keys whose value git runs later on its own (_program_setting).
+_PROGRAM_WORDS = (r"core\.(?:pager|editor|fsmonitor|sshcommand|askpass|gitproxy)\b|sequence\.editor|diff\.external|"
+                  r"\.textconv\b|filter\.[\w.-]+\.(?:clean|smudge|process)\b|merge\.[\w.-]+\.driver\b")
 # Text that runs git to write a commit or skip its hook, in an argument of a program this hook
 # does not model (awk system(), vim -c "!...", a tool's own option): the command gets the full gate.
 RAW_GIT = re.compile(r"(?is)\bgit\b.*\b(?:commit|merge|cherry-pick|rebase|am|update-ref|commit-tree|pull|reset|stash|"
-                     r"revert|push|send-pack|http-push|receive-pack)\b|--no-verify|hookspath|AI_HYGIENE_SKIP")
+                     r"revert|push)\b|" + _UPLOAD_WORDS + r"|--no-verify|hookspath|AI_HYGIENE_SKIP")
 # Programs that only print or match their arguments: text in them is data.
 TEXT_SAFE = {"echo", "printf", "grep", "egrep", "fgrep", "rg", "ag", "ack", "cat", "less", "more", "head", "tail",
              "wc", "sort", "uniq", "man", "which", "type", "test", "[", "true", "false", "ls", "jq", "cut", "tr",
@@ -1794,17 +1804,15 @@ PUSHERS = {"push", "send-pack", "http-push"}
 # Words that upload commits or skip or move git's hooks. Inside something the hook cannot read
 # (an inner shell with variables, xargs, inline code, a pipe into a shell) any of them holds the
 # command: what they do there cannot be judged. Elsewhere they are read as usual.
-DANGER_TEXT = re.compile(r"(?i)\bpush\b|send-pack|http-push|receive-pack|(?<![\w-])remote-(?:ext|fd)\b|git-remote-|"
-                         r"hookspath|core\.hooks|include\.path|includeif|GIT_CONFIG|--no-ver|"
-                         r"(?:^|[\s/'\"=:])\.git(?:/|\s|$)")
+DANGER_TEXT = re.compile(r"(?i)\bpush\b|" + _UPLOAD_WORDS + "|" + _HOOK_WORDS + "|" + _PROGRAM_WORDS + r"|--no-ver|(?:^|[\s/'\"=:])\.git(?:/|\s|$)")
 # A push that is a subcommand of a program that is not git (an image or chart upload): no commits.
 OTHER_PUSH = re.compile(r"(?i)\b(?:docker|podman|buildah|helm|skopeo|crane)\s+(?:-[^\s;&|]*\s+)*push\b")
-# The same in a file a command runs (a script, a Makefile recipe, a package.json script): a bare
-# "push" is common there (array.push, docker push), so only one that follows git counts, and
-# not in Makefile or justfile recipes, which are read as commands (FILE_SKIP).
-FILE_SKIP = re.compile(r"(?i)send-pack|http-push|receive-pack|(?<![\w-])remote-(?:ext|fd)\b|git-remote-|"
-                       r"hookspath|core\.hooks|include\.path|includeif|GIT_CONFIG|--no-verify|\.git/+(?:hooks|config)\b")
-FILE_DANGER = re.compile(FILE_SKIP.pattern + r"|\bgit\b[^\n;|&]{0,200}\bpush\b")
+# The same in a file a command runs (a script, a Makefile recipe, a package.json script), where
+# they hold the command. A push there is left to the pre-push hook when it is present (FILE_PUSH;
+# Makefile and justfile recipes are read as commands instead): a bare "push" is common in such
+# files (array.push, docker push), so only one that follows git counts.
+FILE_SKIP = re.compile(r"(?i)" + _UPLOAD_WORDS + "|" + _HOOK_WORDS + "|" + _PROGRAM_WORDS + r"|--no-ve[\w-]*|\.git/+(?:hooks|config)\b")
+FILE_PUSH = re.compile(r"(?i)\bgit\b[^\n;|&]{0,200}\bpush\b")
 # filter-branch options whose value is a command string, read as a command (see _Reader.payloads).
 FILTER_OPTIONS = {"--env-filter", "--tree-filter", "--index-filter", "--parent-filter", "--msg-filter",
                   "--commit-filter", "--tag-name-filter", "--setup"}
@@ -1813,6 +1821,12 @@ COMMAND_KEY = re.compile(r"(?i)^(?:core\.(?:editor|pager|sshcommand|askpass|fsmo
                          r"pager\..+|diff\.external|diff\..+\.(?:command|textconv)|filter\..+\.(?:clean|smudge|process)|"
                          r"merge\..+\.driver|credential\..*helper|gpg\.(?:.+\.)?program|(?:diff|merge)tool\..+\.cmd|"
                          r"remote\..+\.(?:receivepack|uploadpack))$")
+# Options whose value is a program git runs (clone -u, fetch --upload-pack, push --receive-pack,
+# grep -O, which runs it on the files it finds).
+PROGRAM_OPTIONS = {"clone": ("-u", "--upload-pack"), "fetch": ("--upload-pack",), "pull": ("--upload-pack",),
+                   "ls-remote": ("--upload-pack", "--exec"), "push": ("--receive-pack", "--exec"),
+                   "send-pack": ("--receive-pack", "--exec"), "archive": ("--exec",),
+                   "grep": ("-O", "--open-files-in-pager")}
 COMMAND_ENV = ("GIT_EDITOR", "GIT_SEQUENCE_EDITOR", "GIT_PAGER", "GIT_SSH_COMMAND", "GIT_EXTERNAL_DIFF", "GIT_ASKPASS",
                "EDITOR", "VISUAL")
 # Words in a script that name another file it runs or includes, read in turn.
@@ -1830,21 +1844,30 @@ ASSIGNMENT = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 VARIABLE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
 # What only the owner decides, in a terminal: accepting a finding, the ledger itself, and the
 # switches that turn the gate down for a repository.
-OWNER_ONLY = re.compile(r"(?is)\breview\b.*--(?:accept|repair)|review-ledger|repair-ledger|harness-exclude|harness\.off"
-                        r"|\.ai-rules/trusted|\bharness\s+(?:un)?trust\b|ai-dotfiles-(?:approved|pushed)|AI_GATE_BYPASS"
-                        r"|\bopenpty\b|\bforkpty\b|\bimport\s+pty\b|\bpty\.spawn\b|\bnode-pty\b")
+# OWNER_GLOBAL acts beyond one repository (the gate's own switches and records, where the gate
+# lives, a fake terminal) and holds even in an excluded repository; OWNER_LOCAL is about the
+# repository the command works in. gate-excluded may only be asked, with no argument but --cached.
+OWNER_GLOBAL = (r"harness-exclude|harness\.off|\.ai-rules/trusted|\bharness\s+(?:un)?trust\b|AI_GATE_BYPASS"
+                r"|\bAI_RULES_HOME[ \t]*=|\b(?:export|declare|typeset|readonly|local|unset|env)\b[^;&|\n]*\bAI_RULES_HOME\b"
+                r"|\bopenpty\b|\bforkpty\b|\bimport\s+pty\b|\bpty\.spawn\b|\bnode-pty\b")
+OWNER_LOCAL = r"\breview\b.*--(?:accept|repair)|review-ledger|repair-ledger|ai-dotfiles-(?:approved|pushed)"
+OWNER_ONLY = re.compile(r"(?is)" + OWNER_GLOBAL + "|" + OWNER_LOCAL)
+# Asked with an argument other than --cached; read on the command as written, where the end of
+# a simple command shows.
+GATE_EXCLUDED_ARGS = re.compile(r"(?i)gate-excluded['\"]?(?![ \t]*(?:['\"]?--cached['\"]?[ \t]*)?(?:$|[;&|)\n]))")
+OWNER_ONLY_GLOBAL = re.compile(r"(?is)" + OWNER_GLOBAL)
 # A write of any kind: a redirection into a file, or a program or flag that changes files (find
 # with -delete or -exec, xargs, an interpreter).
 WRITE_WORD = re.compile(r"(?:^|[\s;&|(])(?:rm|rmdir|mv|cp|ln|tee|touch|truncate|dd|install|chmod|chown|chflags|xattr|"
-                        r"unlink|shred|sed|gsed|perl|ruby|python[0-9.]*|pypy[0-9.]*|node|nodejs|deno|bun|php|lua|"
-                        r"tclsh|Rscript|swift|pwsh|expect|awk|gawk|vi|vim|nvim|nano|emacs|ed|ex|patch|sponge|xargs|"
-                        r"rsync|tar|unzip|curl|wget|open|osascript|sh|bash|zsh|dash|ksh|fish)\b|>|"
+                        r"unlink|shred|sed|gsed|nano|emacs|patch|sponge|xargs|rsync|tar|unzip|curl|wget|open|"
+                        + _INTERPRETER_WORDS + "|" + _SHELL_WORDS + r")\b|>|"
                         r"\bfind\b[^;&|]*\s-(?:delete|exec|execdir|ok|okdir|fprint\w*)\b")
 # Text that names what only the owner changes: the shared folder, the gate's records in a git
 # folder, Claude Code's settings and hooks, the git hook templates, the global git config, and a
 # git folder's config and hooks.
-OWNER_TEXT = re.compile(r"(?i)ai-rules|ai-dotfiles-|\.claude/(?:settings|hooks)|git-templates|\.gitconfig|"
-                        r"\.config/git\b|\.git/+(?:config|hooks|info)\b|\bcd\s+\S*\.git(?:/|\s|$|;|&)")
+OWNER_HOME = r"ai-rules|\.claude/(?:settings|hooks)|git-templates|\.gitconfig|\.config/git\b"
+OWNER_TEXT = re.compile(r"(?i)" + OWNER_HOME + r"|ai-dotfiles-|\.git/+(?:config|hooks|info)\b|\bcd\s+\S*\.git(?:/|\s|$|;|&)")
+OWNER_TEXT_GLOBAL = re.compile(r"(?i)" + OWNER_HOME)
 # A word built from a variable or a substitution whose literal tail is a git hook, a hooks folder,
 # a git folder's config or a gate record, a ".gi" piece next to one, or a git folder path asked
 # of git: in a write, it may well point into a git folder. (A hook removed some other way is
@@ -1870,8 +1893,8 @@ CONFIG_HOME = re.compile(r"(?:^|[\s;&|(])(?:HOME|XDG_CONFIG_HOME)=")
 DYNAMIC_ENV = re.compile(r"(?:^|[\s;&|(])(?:export|declare|typeset|readonly|local|env)(?=\s)[^;&|\n]*?"
                          r"(?:\s[\"']*(?:\$|`)|\$\(|`)|(?:^|[\s;&|(])set\s+(?:-[A-Za-z]*a\b|-o\s+allexport\b)")
 # Words that start git or a program that may run it, for the two checks above.
-MAY_RUN_GIT = re.compile(r"(?:^|[\s;&|(`])(?:git|python[0-9.]*|pypy[0-9.]*|node|nodejs|deno|bun|perl|ruby|php|sh|"
-                         r"bash|zsh|dash|ksh|fish|eval|source|exec|make|npm|npx|pnpm|yarn|xargs|\.)(?=\s|$)")
+MAY_RUN_GIT = re.compile(r"(?:^|[\s;&|(`])(?:git|" + _INTERPRETER_WORDS + "|"
+                         + _SHELL_WORDS + r"|eval|source|exec|make|npm|npx|pnpm|yarn|xargs|\.)(?=\s|$)")
 # git accepts any unambiguous prefix of a long option: --no-verif, --no-ver.
 PUSH_SKIP = re.compile(r"(?is)\bgit\b[^;&|\n]*\bpush\b[^;&|\n]*--no-ve|"
                        r"\bgit\b[^;&|\n]*--no-ve[^;&|\n]*\bpush\b")
@@ -1938,13 +1961,6 @@ def _split_operators(tokens):
         else:
             out.append(tok)
     return out
-
-
-def _simple_commands(command):
-    """The command split into simple commands (lists of words), with redirections dropped.
-    None when it does not parse as shell words."""
-    parsed = _parse(command)
-    return None if parsed is None else [w for w, _ in parsed if w]
 
 
 def _commit_options(args):
@@ -2286,6 +2302,8 @@ class _Reader:
         self.construct = ""               # the words of the command being read, and of any piped into it
         self.pipe_text = ""
         self.pipe_programs = []           # the programs piped into the command being read
+        self.in_file = False              # reading a command from a file (a recipe, a package.json script)
+        self.reach = []                   # where each git command runs: folder, git_dir, work_tree, env
         self.texts = []                   # every command string read: the command, inner shells, aliases
 
     def expand(self, word):
@@ -2414,11 +2432,16 @@ class _Reader:
         commands = []
         if targets is not None:
             text, commands = self.recipes(full, text, targets)
-        # A push in a recipe is run below as a command and judged like a typed one.
-        found = (FILE_SKIP if targets is not None else FILE_DANGER).search(text)
+        found = FILE_SKIP.search(text)
         if found:
             self.unread(found.group(0), _plain(path, 160))
             return
+        # A push in a recipe is run below as a command and judged like a typed one; one in a
+        # script is left to the pre-push hook (run_checks holds it when that hook is missing).
+        if targets is None and FILE_PUSH.search(text):
+            self.actions.append({"kind": "push", "sub": "push", "scripted": True, "folder": self.folder or self.cwd,
+                                 "env": {}, "why": "%s runs git push in a way the commit gate does not read in "
+                                 "advance" % _plain(path, 160)})
         if depth < 3:
             refs = FILE_REF.findall(text) + [w for line in INCLUDE_LINE.findall(text) for w in line.split()] + \
                 re.findall(r"(?:\bcat\s+|<\s*)([\w./~@+-]+)", text)
@@ -2429,7 +2452,7 @@ class _Reader:
                         self.script(candidate, depth=depth + 1)
                         break
         for line in commands:             # each recipe line is read as a command run in the file's folder
-            self.nested(os.path.dirname(full), self.run, line, depth + 1)
+            self.nested(os.path.dirname(full), self.run, line, depth + 1, in_file=True)
         if depth or not shell and not (path.endswith(".sh") or not data.startswith(b"#!")
                                        or re.match(rb"#![^\n]*\b(?:ba|z|da|k|mk|a)?sh\b", data)):
             return
@@ -2451,6 +2474,14 @@ class _Reader:
             for word in re.sub(r"\$[({][^)}]*[)}]", "*", line).split()[:16]:
                 word = word.strip("'\"")
                 if word.strip("*/"):
+                    if sum(map(word.count, "*?[")) > 2:
+                        # Each wildcard may multiply the folders walked: past two, reading them
+                        # could outlast the hook, so what the file includes cannot be read.
+                        self.unread(word, "", "%s includes files by a pattern too wide to read in time (%s)"
+                                    % (_plain(full, 80), _plain(word, 60)))
+                        continue
+                    if _DEADLINE and time.monotonic() > _DEADLINE[0]:
+                        raise OutOfTime()
                     for name in sorted(glob.glob(os.path.join(os.path.dirname(full), word)))[:16]:
                         extra = safefs.read_small(name, 1 << 18)
                         if extra is not None and b"\0" not in extra[:8192]:
@@ -2563,7 +2594,7 @@ class _Reader:
         for key in selected:
             value = scripts.get(key)
             if isinstance(value, str):
-                self.nested(os.path.dirname(path), self.run, value, depth + 1)
+                self.nested(os.path.dirname(path), self.run, value, depth + 1, in_file=True)
         if b"git" in data:
             self.opaque(text="")          # the scripts were read above; this file is not a command line
 
@@ -2694,6 +2725,17 @@ class _Reader:
                 self.made_code(here)
                 self.opaque()             # reads its commands from stdin: a pipe, a here-string, a file
             return
+        if name in EDITORS:
+            # An editor runs the shell commands after a "!" in its arguments, its input or a file
+            # it reads commands from; anything else it may run cannot be read.
+            for text in rest + [self.pipe_text] + [t for op, t in redirs if op == "<<<"]:
+                for code in re.findall(r"!([^\n!]+)", text):
+                    self.run(code.strip(), depth + 1)
+            for op, target in redirs:
+                if op == "<" and "$" not in target and "`" not in target:
+                    self.script(target, shell=True)
+            self.opaque()
+            return
         bun_task = name == "bun" and rest[:1] != ["-e"] and not any(
             os.path.isfile(os.path.join(self.folder or self.cwd, a)) for a in rest[:2] if not a.startswith("-"))
         if INTERPRETER.match(name) and not bun_task:
@@ -2760,7 +2802,12 @@ class _Reader:
             return
         words = [self.expand(a) for a in args]
         if any(w is None for w in words):
-            self.override("git %s with an argument built by a variable or a substitution it cannot read" % sub)
+            if self.in_file:
+                # A release script's `git push origin "$tag"`: left to the pre-push hook as a push in a script is.
+                self.actions.append(dict(target, kind="push", sub=sub, scripted=True, why="it names what to send "
+                                         "with a variable or a substitution set outside the command"))
+            else:
+                self.override("git %s with an argument built by a variable or a substitution it cannot read" % sub)
             return
         if any(re.search(r"\s", w) and "$" in a for w, a in zip(words, args)):
             self.actions.append(dict(target, kind="push", sub=sub, why="an argument holds spaces after its variables "
@@ -2988,19 +3035,38 @@ class _Reader:
             self.opaque(folder)           # an alias chain that does not end
             return
         target = {"folder": folder, "git_dir": git_dir, "work_tree": work_tree, "env": env, "skips": skips}
+        self.reach.append(target)
         words = [(self.expand(a) or a).split("=", 1)[0] for a in subargs]
         if sub not in ("commit", "am") and any(len(w) >= 6 and "--no-verify".startswith(w) for w in words):
             # Any subcommand but a commit or am, whose content is judged here in full and which
             # still pass the reference-transaction hook: what it skips cannot be judged in advance.
             self.override("git %s --no-verify" % _plain(sub, 40))
             return
-        commands =[s for k, s in configs if COMMAND_KEY.match(k)] + [env[k] for k in COMMAND_ENV if k in env]
+        commands = [s for k, s in configs if COMMAND_KEY.match(k)] + [env[k] for k in COMMAND_ENV if k in env]
+        options = PROGRAM_OPTIONS.get(sub, ())
+        shorts = "".join(o[1] for o in options if len(o) == 2)
+        for j, arg in enumerate(subargs):
+            following = subargs[j + 1] if j + 1 < len(subargs) else ""
+            opt, eq, value = arg.partition("=")
+            if opt.startswith("--"):
+                if len(opt) > 2 and any(o.startswith(opt) for o in options):
+                    commands.append(value if eq else following)
+            elif shorts:
+                # A short option may close a cluster and hold its value: -lOsh, -ush.
+                short = re.match(r"-[A-Za-z0-9]*?[%s](.*)" % shorts, arg)
+                if short:
+                    commands.append(short.group(1) or following)
         for text in commands:
             if text is None:
                 self.opaque(folder, narrow=True)
             elif text.strip():
                 self.nested(folder, self.run, text.strip().lstrip("!"), depth + 1)
         self.payloads(sub, subargs, folder, depth)
+        setting = _program_setting(sub, [self.expand(a) or a for a in subargs])
+        if setting:
+            self.nested(folder, self.unread, setting, "", "git %s sets %s, a program git runs later on its own, where "
+                        "the commit gate cannot read it; which programs git runs is the owner's to set, in a terminal"
+                        % (sub, _plain(setting, 80)))
         if program:
             # A setting that names a program git runs (an fsmonitor, a filter, an editor, hooks
             # elsewhere), on any git command: it runs what this hook cannot see.
@@ -3083,10 +3149,14 @@ def _changes_index(sub, args):
     return sub in ("read-tree", "update-index", "mv", "checkout-index")
 
 
-def analyze(command, cwd, aliases=None):
-    """(actions, moved) for a shell command: see _Reader. moved: it changes folder on the way."""
+def analyze(command, cwd, aliases=None, reach=None):
+    """(actions, moved) for a shell command: see _Reader. moved: it changes folder on the way.
+    reach, a list: filled with where each git command runs, and a None for a part the hook cannot
+    read (which may run git anywhere)."""
     reader = _Reader(cwd, aliases)
     reader.run(_without_data(command))
+    if reach is not None:
+        reach.extend(reader.reach + ([{"folder": None}] if reader.unreadable else []))
     named = [w for w in reader.words if w and not w.startswith("-") and "\0" not in w]
     # An unreadable command is judged on the tracked, staged and named files: an untracked notes
     # file it never names does not hold it. Text that takes untracked files (add -A, stash -u)
@@ -3123,6 +3193,51 @@ def repo_aliases(folder):
     return out
 
 
+# Setting values that run nothing: a boolean, or a pager that only prints.
+HARMLESS_VALUE = re.compile(r"(?i)^(?:true|false|yes|no|on|off|[01]|)$|^(?:cat|less|more)(?:\s+-[A-Za-z]+)*$")
+CONFIG_READS = {"--get", "--get-all", "--get-regexp", "--list", "-l", "--show-origin", "--show-scope", "--get-urlmatch",
+                "--unset", "--unset-all", "--remove-section", "get", "list", "unset", "remove-section"}
+# The last part of every COMMAND_KEY, for a section renamed into one.
+PROGRAM_LEAVES = ("editor", "pager", "sshcommand", "askpass", "fsmonitor", "gitproxy", "external", "command",
+                  "textconv", "clean", "smudge", "process", "driver", "helper", "program", "cmd", "receivepack",
+                  "uploadpack")
+CONFIG_VALUED = {"-f", "--file", "--blob", "--type", "--default", "--comment", "--value"}
+
+
+def _program_setting(sub, args):
+    """The key a git config (or git clone -c) sets to a program git runs later (core.pager,
+    diff.external, a filter driver, core.fsmonitor...), else None. Such a setting is held: the
+    program would run on a later git command that reads nothing, which the shell quick path lets
+    through, so it is treated as the alias it is. git config --edit opens the whole file in an
+    editor and counts too."""
+    pairs = []
+    if sub == "config":
+        if any(a in ("-e", "--edit", "edit") for a in args):
+            return "the config file (--edit)"
+        if any(a in CONFIG_READS for a in args):
+            return None
+        plain = [a for j, a in enumerate(args) if not a.startswith("-") and not (j and args[j - 1] in CONFIG_VALUED)]
+        if any(a in ("--rename-section", "rename-section") for a in args):
+            # The keys move with the section: y.clean renamed to filter.z is filter.z.clean.
+            new = plain[-1] if plain else ""
+            return new if any(COMMAND_KEY.match(new + "." + leaf) for leaf in PROGRAM_LEAVES) \
+                or re.match(r"(?i)^submodule\.", new) else None
+        plain = plain[1:] if plain[:1] == ["set"] else plain
+        if plain:
+            pairs.append((plain[0], plain[1] if len(plain) > 1 else ""))
+    elif sub == "clone":
+        for j, a in enumerate(args):
+            if a in ("-c", "--config") and j + 1 < len(args):
+                pairs.append(args[j + 1].partition("=")[::2])
+            elif a.startswith("--config="):
+                pairs.append(a[len("--config="):].partition("=")[::2])
+    for key, value in pairs:
+        if (COMMAND_KEY.match(key) or re.match(r"(?i)^(?:protocol\.(?:.+\.)?allow|submodule\..+\.update)$", key)) \
+                and not HARMLESS_VALUE.match(value.strip()):
+            return key
+    return None
+
+
 def _owner_paths():
     """Real paths of what only the owner changes in the home folder (_home_owner_paths), folders
     and files together."""
@@ -3148,15 +3263,17 @@ def _glob_targets(word, folder):
         return []
 
 
-def _owner_target(word, cwd, owner):
+def _owner_target(word, cwd, owner, local=True):
     """True when a word of a command reaches a file only the owner changes, or a folder holding
-    one (moving or deleting the folder takes the file with it)."""
+    one (moving or deleting the folder takes the file with it). local=False: a git folder's own
+    files do not count."""
     for target in _glob_targets(word, cwd):
         try:
             real = os.path.realpath(target)
         except (OSError, ValueError):
             return True
-        if owner_file(real) or any(o.startswith(real.rstrip("/") + "/") for o in owner):
+        if owner_file(real) and (local or _git_dir_part(real) is None) \
+                or any(o.startswith(real.rstrip("/") + "/") for o in owner):
             return True
     return False
 
@@ -3222,24 +3339,44 @@ def _without_data(command, echo=False):
     return ECHO_TO_FILE.sub(r"\1 \2", command) if echo else command
 
 
-def owner_only(command, cwd=None):
+def owner_only(command, cwd=None, local=True):
     """The hold-back message for a command that takes a decision only the owner makes, else None:
     accepting findings, the ledger, harness trust, harness-exclude, harness.off, AI_GATE_BYPASS,
-    any setting that moves git's hooks (core.hooksPath, --template, init.templateDir), a write of
-    any kind (a redirection, cp, mv, find -delete or -exec, an interpreter...) that names or
-    reaches the owner's setup (_home_owner_paths) or a git folder's config, hooks and gate
-    records, a program that fakes a terminal (script, expect...) or opens a real one (open of a
-    .command file or a terminal app, osascript naming a terminal), or harness run through a
-    variable or a glob."""
+    AI_RULES_HOME, gate-excluded with arguments, any setting that moves git's hooks
+    (core.hooksPath, --template, init.templateDir), a write of any kind (a redirection, cp, mv,
+    find -delete or -exec, an interpreter...) that names or reaches the owner's setup
+    (_home_owner_paths) or a git folder's config, hooks and gate records, also through a link the
+    same command makes, a program that fakes a terminal (script, expect...) or opens a real one
+    (open of a .command file or a terminal app, osascript naming a terminal), or harness run
+    through a variable or a glob. local=False (every repository the command works in is excluded):
+    only what reaches beyond that repository counts (OWNER_GLOBAL, the owner's setup, a hooks
+    setting for --global or --system, a write that reaches the home owner paths)."""
     if READ_HOOK_SETTING.match(command):
         return None
     command = ECHO_WORD.sub(r"\1", _without_data(command, echo=True))
     parsed = _parse(command) or []
+    # A link the command makes (ln -s .git g; ... > g/hooks/pre-push) is read as its source in
+    # the words after it, so the write is judged where it lands.
+    links = {}
+    for ws, _ in parsed:
+        plain = [w for w in ws if not w.startswith("-")]
+        if plain[:1] == ["ln"] and len(plain) >= 3:
+            links[plain[-1].rstrip("/")] = plain[-2].rstrip("/")
+    if links:
+        swap = lambda w: next((src + w[len(link):] for link, src in links.items()
+                               if w == link or w.startswith(link + "/")), w)
+        parsed = [([swap(w) for w in ws], [(op, swap(t)) for op, t in redirs]) for ws, redirs in parsed]
+        command = " ".join(shlex.quote(w) for ws, redirs in parsed for w in ws + [t for _, t in redirs]) + "\n" + command
     words = " ".join(w for ws, _ in parsed for w in ws)
     strip = lambda text: re.sub(r"\bcommit\b[^;&|\n]*?\s--template(?:=|\s+)\S+", "", text)
-    hooks = _hook_setting(command, parsed, strip)
-    hit = (OWNER_ONLY.search(command) or OWNER_ONLY.search(words) or hooks or PUSH_SKIP.search(command)
-           or PUSH_SKIP.search(words))
+    owner_re, text_re = (OWNER_ONLY, OWNER_TEXT) if local else (OWNER_ONLY_GLOBAL, OWNER_TEXT_GLOBAL)
+    hit = owner_re.search(command) or owner_re.search(words) or GATE_EXCLUDED_ARGS.search(command)
+    if not hit:
+        hit = _hook_setting(command, parsed, strip)
+        if hit and not local and not re.search(r"--(?:global|system)\b|(?<![\w-])(?:export|declare|typeset|env)\b", command):
+            hit = None                    # a setting for this one excluded repository or command
+    if not hit and local:
+        hit = PUSH_SKIP.search(command) or PUSH_SKIP.search(words)
     if not hit:
         programs = []
         for ws, redirs in parsed:
@@ -3251,11 +3388,13 @@ def owner_only(command, cwd=None):
                 programs.append((os.path.basename(ws[i]), ws[i], ws[i + 1:]))
         for name, word, args in programs:
             if name in PTY_PROGRAMS or _opens_terminal(name, args, command):
-                hit = True
-            elif (name == "harness" or "harness" in word) and any(re.search(r"[$`*?\[]", a) for a in args):
-                hit = True
-            elif re.search(r"[$`*?\[]", word) and "harness" in command:
-                hit = True                # h=harness; $h trust
+                hit = word
+            elif "harness" in word and any(re.search(r"[$`*?\[]", a) for a in args):
+                hit = word
+            elif re.search(r"[$`*?\[]", word) and re.search(r"harness|gate-ex|ai-rules", command):
+                hit = word                # h=harness; $h trust, or ~/.ai-rules/bin/gate-exclu* --record
+            if hit:
+                break
     if not hit and WRITE_WORD.search(command):
         # Variables the command itself sets (d=.git; rm $d/hooks/pre-push) are filled in first.
         assigned = {}
@@ -3265,9 +3404,8 @@ def owner_only(command, cwd=None):
                     name, _, value = w.partition("=")
                     assigned[name] = value
         filled = VARIABLE.sub(lambda m: assigned.get(m.group(1) or m.group(2), m.group(0)), command)
-        if OWNER_TEXT.search(command) or OWNER_TEXT.search(filled) or GIT_FOLDER_TAIL.search(command):
-            hit = True
-        else:
+        hit = text_re.search(command) or text_re.search(filled) or (local and GIT_FOLDER_TAIL.search(command))
+        if not hit:
             owner = _owner_paths()
             checked = 0
             for ws, redirs in parsed:
@@ -3282,20 +3420,22 @@ def owner_only(command, cwd=None):
                         except (OSError, ValueError):
                             continue
                     checked += 1
-                    if checked > 200 or _owner_target(word, cwd, owner):
-                        hit = True
+                    if checked > 200 or _owner_target(word, cwd, owner, local):
+                        hit = word
                         break
                 if hit:
                     break
     if not hit:
         return None
-    return ("Held back: this command accepts review findings, changes the review ledger, moves or skips git's hooks "
-            "(core.hooksPath, a config include, GIT_CONFIG_*, --template, init.templateDir, git push --no-verify), writes to the owner's setup (~/.ai-rules, Claude Code's "
-            "settings and hooks, ~/.git-templates, the global git config) or to a git folder's config, hooks or gate "
-            "records, fakes or opens a terminal, or changes which repositories the commit gate trusts or leaves out "
-            "(harness review --accept, harness trust, harness-exclude, harness.off, AI_GATE_BYPASS). Those are the "
-            "owner's decisions: ask them to run it themselves in a terminal. To lift a block yourself, fix the finding "
-            "and review again with /precommit.")
+    what = hit.group(0) if hasattr(hit, "group") else hit
+    return ("Held back: \"%s\" in this command is the owner's decision. The commit gate holds commands that accept "
+            "review findings, change the review ledger, move or skip git's hooks (core.hooksPath, a config include, "
+            "GIT_CONFIG_*, AI_RULES_HOME, --template, init.templateDir, git push --no-verify), write to the owner's "
+            "setup (~/.ai-rules, Claude Code's settings and hooks, ~/.git-templates, the global git config) or to a "
+            "git folder's config, hooks or gate records, fake or open a terminal, or change which repositories the "
+            "commit gate trusts or leaves out (harness review --accept, harness trust, harness-exclude, harness.off, "
+            "gate-excluded, AI_GATE_BYPASS). Ask the owner to run it themselves in a terminal. To lift a block "
+            "yourself, fix the finding and review again with /precommit." % _plain(what.strip(), 80))
 
 
 # --- the Claude Code hook: checking what a command commits -----------------------------------
@@ -3470,7 +3610,8 @@ def _resolve(action, cwd):
     git_dir = git_dir if git_dir is not None else env.get("GIT_DIR")
     if git_dir == "" or any(k in env and env[k] is None for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE")):
         unknown = True
-    if work:
+    if work and (git_dir or toplevel(folder) is None):
+        # With no git folder named, git finds it from where it runs, and the commit lands there.
         folder = os.path.join(folder, os.path.expanduser(work))
     elif git_dir:
         path = os.path.join(folder, os.path.expanduser(git_dir))
@@ -3529,13 +3670,11 @@ def run_checks(actions, cwd, moved=False):
             continue
         if top is not None and top not in hooks_gap:
             hooks_gap[top], note = _unexpected_hooks_path(top)
-            if hooks_gap[top] and gate_mode(top) == "off":
-                hooks_gap[top] = "off"    # an excluded repository is left alone
-            elif hooks_gap[top] and _first_hooks_path_note(top):
+            if hooks_gap[top] and gate_mode(top) != "off" and _first_hooks_path_note(top):
                 notes.append("Review gate note for %s: %s, so git checks nothing here and this hook judges each commit "
                              "and push itself, holding only what the gate would block. %s" % (top, note[0], note[1]))
-        if top is not None and hooks_gap.get(top) == "off":
-            continue
+        if _excluded(action, cwd, top):
+            continue                      # an excluded repository is left alone
         gap = hooks_gap.get(top) if top is not None else None
         if gap and (gap is True or ("pre-commit" if kind == "commit" else "reference-transaction") in gap):
             # The git hook that would check this does not run here: the command is judged as one
@@ -3575,6 +3714,9 @@ def run_checks(actions, cwd, moved=False):
                         "the owner can run it in a terminal (with AI_GATE_BYPASS=1 if a git hook objects)."
                         % (top, action["why"]))
             continue
+        if kind == "push" and action.get("scripted") and top is not None and gap is not True \
+                and "pre-push" not in (gap or ()):
+            continue                      # the pre-push hook judges what a script pushes
         if kind == "push":
             held.append("Held back in %s: git %s uploads commits, and the commit gate cannot tell in advance which: "
                         "%s. Name what to send in plain words (git push origin <branch>), with no variable or "
@@ -3816,12 +3958,13 @@ def hook(stdin, default_cwd=None):
 
     The command is read for anything that may write a commit: git commit, an alias of it, other
     git commands that write commits or move branches without the pre-commit hook (merge,
-    cherry-pick, stash, commit-tree, update-ref, rebase, worktree add...), and anything that
-    may run git where the hook cannot read it (eval, sh -c "$x", a pipe into a shell, a
-    variable as the program, xargs, inline code). For those the whole gate runs on every
-    repository the command may reach, and the command is held back only when the gate would
-    block. Nothing else costs more than reading the command. Errors of its own let a command
-    the git hook will still see run, and hold back one that may skip it."""
+    cherry-pick, commit-tree, update-ref, rebase, worktree add...), and anything that may run
+    git where the hook cannot read it (eval, sh -c "$x", a pipe into a shell, a variable as the
+    program, xargs, inline code). For those the whole gate runs on every repository the command
+    may reach, and the command is held back only when the gate would block. Nothing else costs
+    more than reading the command. A command whose every git command works in excluded
+    repositories is let through, unless it touches the owner's setup. Errors of its own, and
+    running out of time, hold the command back (the hook entry also blocks on failure)."""
     try:
         payload = json.load(stdin)
         if not isinstance(payload, dict) or payload.get("tool_name") not in (None, "Bash"):
@@ -3831,64 +3974,119 @@ def hook(stdin, default_cwd=None):
             return 0
         cwd = payload.get("cwd")
         cwd = cwd if isinstance(cwd, str) and cwd.startswith("/") else default_cwd or os.getcwd()
-        refused = owner_only(command, cwd)
-        if refused:
-            sys.stderr.write(refused + "\n")
-            return 2
-        try:
-            actions, moved = analyze(command, cwd, repo_aliases)
-        except Exception:
-            log({"event": "error", "error": traceback.format_exc()})
-            actions, moved = ([{"kind": "opaque", "folder": cwd, "env": {}}] if "git" in command else []), False
-        overrides = [a["why"] for a in actions if a["kind"] == "override"]
-        if overrides:
-            sys.stderr.write("Held back: %s. With the variables filled in, this may skip or move git's hooks "
-                             "(--no-verify, core.hooksPath, a config include, AI_GATE_BYPASS), and words the hook "
-                             "cannot read count as such a skip on git push and on -c. Write the git command in plain "
-                             "words; skipping the hooks is the owner's decision, in a terminal.\n"
-                             % _plain("; ".join(dict.fromkeys(overrides)), 400))
-            return 2
-        may_run_git = bool(actions) or bool(MAY_RUN_GIT.search(command))
-        if may_run_git and DYNAMIC_ENV.search(command):
-            sys.stderr.write("Held back: this command sets environment variables whose names or values come from a "
-                             "substitution (export $(...), export ${v}..., env \"$v=1\", X=$(...)) and then runs git or a "
-                             "program the hook cannot read. Set variables with plain names and values, or ask the owner "
-                             "to run it in a terminal.\n")
-            return 2
-        if may_run_git and CONFIG_HOME.search(command):
-            sys.stderr.write("Held back: this command sets HOME or XDG_CONFIG_HOME for git or a program that may run "
-                             "git, which picks another global git config and so another hooks path. Run it without "
-                             "that setting, or ask the owner to run it in a terminal.\n")
-            return 2
-        marker = _allow_note(command)
-        if not actions:
-            if marker:
-                print(json.dumps({"systemMessage": marker}))
-            return 0
-        try:
-            with _HookClock(HOOK_DEADLINE):
-                held, notes = run_checks(actions, cwd, moved)
-        except OutOfTime:
-            log({"event": "deadline", "command": command[:200]})
-            may_skip = any(a["kind"] != "commit" or a["options"].get("no_verify") or a.get("skips") for a in actions)
-            if may_skip:
-                sys.stderr.write("Held back: the commit gate ran out of time (%d s) checking this command, which may "
-                                 "commit without the git pre-commit hook. Run the git commands directly, one at a time; "
-                                 "the git hooks check them.\n" % HOOK_DEADLINE)
+        session = payload.get("session_id") if isinstance(payload.get("session_id"), str) else ""
+        with _HookClock(HOOK_DEADLINE):
+            reach = []
+            actions, moved = analyze(command, cwd, repo_aliases, reach)
+            excluded = bool(reach) and all(_excluded(a, cwd) for a in reach + actions)
+            refused = owner_only(command, cwd, local=not excluded) or _source_commit(actions, cwd)
+            if refused:
+                sys.stderr.write(refused + "\n")
                 return 2
-            print(json.dumps({"systemMessage": "The commit gate ran out of time checking this command; the git hooks "
-                                               "still check the commit."}))
-            return 0
+            if excluded:
+                return 0
+            overrides = [a["why"] for a in actions if a["kind"] == "override"]
+            if overrides:
+                sys.stderr.write("Held back: %s. With the variables filled in, this may skip or move git's hooks "
+                                 "(--no-verify, core.hooksPath, a config include, AI_GATE_BYPASS), and words the hook "
+                                 "cannot read count as such a skip on git push and on -c. Write the git command in plain "
+                                 "words; skipping the hooks is the owner's decision, in a terminal.\n"
+                                 % _plain("; ".join(dict.fromkeys(overrides)), 400))
+                return 2
+            may_run_git = bool(actions) or bool(MAY_RUN_GIT.search(command))
+            if may_run_git and DYNAMIC_ENV.search(command):
+                sys.stderr.write("Held back: this command sets environment variables whose names or values come from a "
+                                 "substitution (export $(...), export ${v}..., env \"$v=1\", X=$(...)) and then runs git or "
+                                 "a program the hook cannot read. Set variables with plain names and values, or ask the "
+                                 "owner to run it in a terminal.\n")
+                return 2
+            if may_run_git and CONFIG_HOME.search(command):
+                sys.stderr.write("Held back: this command sets HOME or XDG_CONFIG_HOME for git or a program that may run "
+                                 "git, which picks another global git config and so another hooks path. Run it without "
+                                 "that setting, or ask the owner to run it in a terminal.\n")
+                return 2
+            marker = _allow_note(command)
+            held, notes = run_checks(actions, cwd, moved) if actions else ([], [])
         if held:
             sys.stderr.write("\n\n".join(held) + "\n")
             return 2
-        notes += [marker] if marker else []
+        notes = _once_per_session(notes + ([marker] if marker else []), session)
         if notes:
             print(json.dumps({"systemMessage": "\n\n".join(notes)}))
         return 0
+    except OutOfTime:
+        log({"event": "deadline", "command": command[:200]})
+        sys.stderr.write("Held back: the commit gate ran out of time (%d s) reading or checking this command. Run the "
+                         "git commands directly, one at a time; the git hooks check them.\n" % HOOK_DEADLINE)
+        return 2
     except Exception:
         log({"event": "error", "error": traceback.format_exc()})
-        return 0
+        sys.stderr.write("Held back: the commit gate failed while reading this command (logged in %s). Run the git "
+                         "commands directly, one at a time, or ask the owner to run it in a terminal.\n"
+                         % (SHARED / "logs" / "pre-commit-review.log"))
+        return 2
+
+
+def _excluded(action, cwd, top=_MISSING):
+    """True when an action (or a git command, from _Reader.reach) works in a repository listed in
+    harness-exclude: a known folder, with no --git-dir, --work-tree or GIT_DIR pointing elsewhere
+    (the commit lands in the repository of the git folder, which may be another). top: the
+    repository holding the action's folder, when already known."""
+    env = action.get("env") or {}
+    if action.get("folder") is None or action.get("git_dir") is not None or action.get("work_tree") is not None \
+            or any(k in env for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE")):
+        return False
+    top = _top(action["folder"])[0] if top is _MISSING else top
+    return top is not None and gate_mode(top) == "off"
+
+
+def _source_commit(actions, cwd):
+    """The hold-back message for a command that may commit in the ai-dotfiles checkout the engine
+    was installed from: SessionStart installs that checkout's own commits (doctor.update_allowed),
+    so a commit there changes the owner's hooks at the next session."""
+    from . import doctor
+    src = doctor.source_repo()
+    if src is None:
+        return None
+    for action in actions:
+        if action["kind"] in ("commit", "patch", "opaque", "unread") or \
+                action["kind"] == "write" and action.get("sub") not in PUSHERS | {"fetch"}:
+            top, _ = _top(action.get("folder") or cwd)
+            if top is not None and os.path.realpath(str(top)) == os.path.realpath(str(src)):
+                return ("Held back: this command may commit in %s, the ai-dotfiles checkout the gate was installed "
+                        "from. The next session installs commits made there into ~/.ai-rules and Claude Code's "
+                        "hooks, so they are the owner's to make, in a terminal." % _plain(src, 160))
+    return None
+
+
+def _once_per_session(notes, session):
+    """The notes without a routine "review not run" note already given for the same repository in
+    this session (kept in the logs folder)."""
+    routine = re.compile(r"^Review gate note for (.+?): " + re.escape(NOT_RUN) + r" \(fingerprint \w+\)\.\n"
+                         r"Run /precommit[^\n]*$")
+    found = [(n, routine.match(n)) for n in notes]
+    if not session or not any(m for _, m in found):
+        return notes
+    path = SHARED / "logs" / "review-not-run-noted"
+    try:
+        seen = path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+    except OSError:
+        seen = []
+    keep, new = [], []
+    for note, m in found:
+        key = m and session + "\t" + m.group(1)
+        if key and key in seen + new:
+            continue
+        if key:
+            new.append(key)
+        keep.append(note)
+    if new:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("\n".join((seen + new)[-500:]) + "\n", encoding="utf-8")
+        except OSError:
+            pass
+    return keep
 
 
 HOOKS_PATH_NOTE = ("core.hooksPath (from the repository, global or included git config) names hooks that do not run "
@@ -3916,10 +4114,13 @@ def _unexpected_hooks_path(top):
         return True, HOOKS_PATH_NOTE
     folder, want = Path(r.stdout.strip()) / "hooks", doctor.release_hooks()
     missing = set()
-    for name in doctor.GATE_HOOKS:
-        path = folder / name
+    def ours(path, name):
         data = safefs.read_small(os.path.realpath(path) if os.path.islink(path) else path, 1_000_000)
-        if data is None or not os.access(path, os.X_OK) or (data != want[name] if want else not doctor._our_hook(data)):
+        return data is not None and os.access(path, os.X_OK) and (data == want[name] if want else doctor._our_hook(data))
+
+    for name in doctor.GATE_HOOKS:
+        # A hook manager that keeps the engine's hook as <name>.legacy runs it (doctor accepts it too).
+        if not ours(folder / name, name) and not ours(folder / (name + ".legacy"), name):
             missing.add(name)
     return missing or False, (
         "the engine's git hooks %s are missing from %s or are not this release's" % (", ".join(sorted(missing)), folder),
@@ -3954,7 +4155,6 @@ def _allow_note(command):
 # on its own line) or an [include] / [includeIf "..."] section, any letter case. A .gitmodules or
 # TOML `path = ...` outside such a section is not one.
 CONFIG_HOOK_TEXT = re.compile(r"(?im)^[ \t]*(?:\[[^\]\n]*\][ \t]*)?hookspath[ \t]*(?:=|$)|^[ \t]*\[[ \t]*include(?:if)?\b")
-OWNER_FILES = ("harness-exclude", "trusted", "harness.off")
 GIT_DIR_FILES = (LEDGER, "ai-dotfiles-approved-tree", "ai-dotfiles-pushed-scanned", "ai-dotfiles-scanned-commits",
                  "ai-dotfiles-clone-baseline")
 

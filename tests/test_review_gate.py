@@ -421,11 +421,11 @@ class ClaudeHook(GateCase):
         self.assertEqual((r.returncode, r.stdout), (0, ""))
         self.assertIn("systemMessage", self.run_hook("git commit -m x").stdout)
 
-    def test_fails_open_and_logs_on_its_own_errors(self):
+    def test_malformed_pretooluse_input_blocks_and_logs(self):
         log = self.shared / "logs" / "pre-commit-review.log"
-        self.assertEqual(self.run_hook("", raw="not json").returncode, 0)
+        self.assertEqual(self.run_hook("", raw="not json").returncode, 2)
         r = self.run_hook("", raw=json.dumps({"tool_name": "Bash", "tool_input": ["git commit -m x"]}))
-        self.assertEqual(r.returncode, 0)
+        self.assertEqual(r.returncode, 2)
         self.assertIn('"event": "error"', log.read_text(encoding="utf-8"))
 
     def test_fails_open_when_the_engine_is_broken_or_missing(self):

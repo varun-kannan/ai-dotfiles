@@ -28,7 +28,7 @@ class SettingsMerge(Installed):
                 "PreToolUse": [{"hooks": [{"type": "command", "command": command("pre-write-guard.sh"),
                                               "timeout": 15}], "matcher": "Write|Edit|NotebookEdit"},
                                {"hooks": [{"type": "command", "command": command("pre-commit-review.sh"),
-                                              "timeout": 30}], "matcher": "Bash"},
+                                              "timeout": 30, "onFailure": "block"}], "matcher": "Bash"},
                                {"hooks": [{"type": "command", "command": command("review-guard.sh"),
                                               "timeout": 10}], "matcher": "Write|Edit|NotebookEdit"}],
                 "PostToolUse": [{"hooks": [{"type": "command", "command": command("post-write-audit.sh"),
