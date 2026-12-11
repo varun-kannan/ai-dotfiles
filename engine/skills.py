@@ -104,6 +104,7 @@ class _Tree:
         self.dirs = []                   # every folder walked, relative
         self._texts = {}
         self._reads = 0
+        self.capped = False              # a walk or read limit was reached
         seen = 0
         queue = [(self.root, ())]
         while queue:
@@ -117,6 +118,7 @@ class _Tree:
             for name, is_dir, is_file in names:
                 seen += 1
                 if seen > WALK_LIMIT:
+                    self.capped = True
                     queue = []
                     break
                 if name.startswith(".") or not context.PART.match(name):
@@ -133,6 +135,7 @@ class _Tree:
     def text(self, rel):
         if rel not in self._texts:
             if self._reads >= READ_LIMIT:
+                self.capped = True
                 return ""
             self._reads += 1
             self._texts[rel] = safefs.read_text(self.root, self.root / rel, FILE_BYTES) or ""
@@ -324,7 +327,8 @@ def _endpoint(root, tree, store, cmds, deps):
     listing = ["- %s: %s" % (_code(f), ", ".join(found[f][:3]) + (" and %d more" % (len(found[f]) - 3) if len(found[f]) > 3 else ""))
                for f in files[:4]]
     if len(files) > 4:
-        listing.append("- and %d more route files" % (len(files) - 4))
+        # Past the walk or read limit the scan saw only part of the tree: the count is a floor.
+        listing.append("- and %s%d more route files" % ("at least " if tree.capped else "", len(files) - 4))
     facts = []
     if handler:
         facts.append("Handlers live in %s, for example %s." % (_code(handler.rsplit("/", 1)[0] + "/"), _code(handler)))

@@ -234,12 +234,20 @@ def log_line(record):
         fh.write(json.dumps(record) + "\n")
 
 
+def _active_root(result):
+    """The project root only when the engine runs there: a skipped (excluded, unsafe, declined)
+    folder still comes back with its root, and nothing in it may be read."""
+    if result.get("action") in ("current", "setup", "updated") and result.get("root"):
+        return Path(result["root"])
+    return None
+
+
 def context_map(generate, result, prompt, sid, transcript):
     """The context mapper's note for this prompt, or None. It logs what it would send either way
     and returns text only in live mode (engine/mapper.py). Same gate as the memory pointer:
     .harness/ in a repo nobody trusted, or in a folder that arrived with its files, is not ours."""
-    root = Path(result["root"]) if result.get("root") else None
-    if root is None or result.get("action") not in ("current", "setup", "updated"):
+    root = _active_root(result)
+    if root is None:
         return None
     if not generate.index_allowed(root):
         return None
@@ -295,7 +303,7 @@ def run(data):
         # The switch silences the model and task notes only; the mapper has its own shadow and live modes.
         _add_map(context, generate, result, prompt, sid, transcript)
         return _output(message, context), record
-    root = Path(result["root"]) if result.get("root") else None
+    root = _active_root(result)
     record["project"] = root.name if root else os.path.basename(cwd)
     ctx = {"session": sid, "transcript": transcript}
     try:
@@ -319,9 +327,9 @@ def run(data):
             except (Exception, SystemExit):
                 message = None
 
-        if cm is not None and not context and root is not None:
+        if cm is not None and not context:
             try:
-                picked = cm.task_matches(prompt, root, use_config=result.get("action") in ("current", "setup", "updated"))
+                picked = cm.task_matches(prompt, root, use_config=root is not None)
             except (Exception, SystemExit):
                 picked = {}
             # A bank in a repo nobody trusted, or in a folder that arrived with its files (an
@@ -339,7 +347,7 @@ def run(data):
                     "short_prompt": int(len(prompt) < 60),
                 }, ctx=dict(ctx, names=fresh))
                 if d["answer"] is True:
-                    context.append(pointer_text(fresh, memory.store(root)))
+                    context.append(pointer_text(fresh, memory.store(root) if root else None))
                     state["shown"] = sorted(shown | {n for v in fresh.values() for n in v})
                     pointed = True
     _add_map(context, generate, result, prompt, sid, transcript)

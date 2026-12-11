@@ -1,19 +1,10 @@
-"""Round 23 regression tests for hook partners, install locks, and empty folders."""
-import importlib.util
+"""Round 23 regression tests for hook partners and empty folders."""
 import os
 import shutil
 import subprocess
-from unittest import mock
 
 from helpers import ME, ROOT, Sandbox, commit_all, git, git_env, git_init
 from engine import project
-
-
-_spec = importlib.util.spec_from_file_location(
-    "session_start_round23_under_test", ROOT / "agents" / "claude-code" / "hooks" / "session-start.py"
-)
-session_start = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(session_start)
 
 
 class TypedAmPartnerMatrix(Sandbox):
@@ -75,18 +66,6 @@ class TypedAmPartnerMatrix(Sandbox):
                     result = self.am(repo, patch, marker)
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertEqual(marker.exists(), regular and executable)
-
-
-class InstallLockWithoutStartTime(Sandbox):
-    def setUp(self):
-        super().setUp()
-        session_start.SHARED = self.shared
-
-    def test_live_pid_with_empty_start_time_is_not_running(self):
-        os.symlink("%d:" % os.getpid(), self.shared / ".install.lock")
-        with mock.patch.object(session_start.subprocess, "run") as ps:
-            self.assertFalse(session_start._install_running())
-        ps.assert_not_called()
 
 
 class FinderFileEmptiness(Sandbox):

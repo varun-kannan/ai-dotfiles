@@ -206,7 +206,7 @@ class Cx10Round3Tests(Sandbox):
         git(main, "worktree", "add", "-q", str(wt), "-b", "side")
         before = (wt / ".harness/CHANGELOG.md").read_text(encoding="utf-8")
         generate.auto(wt, "session")
-        self.assertIn("main-name is", (wt / ".harness/context.md").read_text(encoding="utf-8"))
+        self.assertIn("Folder name from the repository: `main-name`", (wt / ".harness/context.md").read_text(encoding="utf-8"))
         self.assertEqual((wt / ".harness/CHANGELOG.md").read_text(encoding="utf-8"), before)
         self.assertEqual(self.status(wt), "")
 

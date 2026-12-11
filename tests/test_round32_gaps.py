@@ -1,11 +1,9 @@
-"""Round 32 regressions for workflow masking, dependency checks, and install locks."""
-import importlib.util
+"""Round 32 regressions for workflow masking and dependency checks."""
 import os
 import runpy
 import subprocess
 import sys
 import unittest
-from unittest import mock
 
 from helpers import ROOT, Sandbox
 from test_install import Installed
@@ -62,32 +60,6 @@ class Python39Dependencies(unittest.TestCase):
             if saved is not marker:
                 sys.stdlib_module_names = saved
         self.assertTrue({"zoneinfo", "graphlib", "ast", "pathlib"} <= values["PY_STDLIB"])
-
-
-_SPEC = importlib.util.spec_from_file_location(
-    "session_start_round32", ROOT / "agents" / "claude-code" / "hooks" / "session-start.py"
-)
-SESSION_START = importlib.util.module_from_spec(_SPEC)
-_SPEC.loader.exec_module(SESSION_START)
-
-
-class InstallLockInspection(Sandbox):
-    def setUp(self):
-        super().setUp()
-        SESSION_START.SHARED = self.shared
-        os.symlink("123:MonDec112:34:562023", self.shared / ".install.lock")
-
-    def inspect(self, returncode, stdout):
-        completed = subprocess.CompletedProcess(["/bin/ps"], returncode, stdout=stdout, stderr="")
-        with mock.patch.object(SESSION_START.os, "kill"), \
-                mock.patch.object(SESSION_START.subprocess, "run", return_value=completed):
-            return SESSION_START._install_running()
-
-    def test_spaced_ps_start_time_matches_compact_lock_value(self):
-        self.assertTrue(self.inspect(0, "Mon Dec  1 12:34:56 2023\n"))
-
-    def test_nonzero_ps_status_never_matches_start_time(self):
-        self.assertFalse(self.inspect(1, "Mon Dec  1 12:34:56 2023\n"))
 
 
 class LegacyHookOwnership(Installed):

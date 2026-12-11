@@ -17,7 +17,7 @@ KNOWN_TOOLS = {"Read", "Grep", "Glob", "Bash", "Write", "Edit", "NotebookEdit", 
 DESCRIPTION_MAX = 200
 SKILL_MD_MAX = 2500           # SKILL.md counts toward every session; the cases live in reference/
 REFERENCE_MAX = 12000
-OUR_COMMANDS = {"architecture": "architect", "design": "architect", "scope": "architect",
+OUR_COMMANDS = {"architecture": "architect", "harness-design": "architect", "scope": "architect",
                 "explain-architecture": "architect", "qc": "qc-analyst"}
 CATEGORIES = ("network", "payments", "device", "concurrency", "data", "scale", "field")
 
@@ -100,7 +100,7 @@ class Commands(unittest.TestCase):
     def test_architecture_points_at_the_design_flow(self):
         _, body = frontmatter(COMMANDS / "architecture.md")
         self.assertIn("design mode", body)
-        self.assertIn("/design", body)
+        self.assertIn("/harness-design", body)
 
     def test_qc_hands_automatable_cases_to_the_tester(self):
         _, body = frontmatter(COMMANDS / "qc.md")

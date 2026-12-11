@@ -11,6 +11,9 @@ commands are for looking and for overrides.
                                     measured tokens per project from Claude Code transcripts (numbers only)
     harness trust [DIR]             this repo is yours: the engine may write AGENTS.md and CLAUDE.md and run fieldbook
     harness untrust [DIR]           back to local mode: nothing git tracks is touched
+    harness exclude PATH            keep the engine and the commit gate out of PATH (owner terminal only)
+    harness confirm [DIR]           confirm harness-exclude lines and DIR's .harness/config.json for the
+                                    commit gate, which waits for the owner (owner terminal only)
     harness init [--all] [DIR]      set one project up now, or every project under DIR
     harness remove [DIR]            delete what the engine wrote here and keep it out (.harness-skip)
     harness plan --task TEXT [DIR]  which rules, skills, agents and memory fit a task
@@ -110,9 +113,59 @@ def _folder(positional):
     return target
 
 
+def owner_record(cmd, target):
+    """harness exclude and harness confirm: what only the owner, in a terminal, may tell the gate."""
+    ok, why = review.owner_terminal()
+    if not ok:
+        print("harness %s: only the owner may run this, in a terminal, and %s" % (cmd, why), file=sys.stderr)
+        return 3
+    shared = engine.SHARED
+    confirmed = project.load_confirmed(shared)
+    if cmd == "exclude":
+        line = str(project.canonical(target))
+        listed = shared / "harness-exclude"
+        lines = listed.read_text(encoding="utf-8").split("\n") if listed.exists() else []
+        if line not in (l.strip() for l in lines):
+            with open(listed, "a", encoding="utf-8") as fh:
+                fh.write(("" if not lines or lines[-1] == "" else "\n") + line + "\n")
+        confirmed["exclude"] = sorted(set(confirmed["exclude"]) | {project.line_hash(line)})
+        project.save_confirmed(shared, confirmed)
+        print("excluded and confirmed: %s" % line)
+        return 0
+    lines = project.pending_excludes(shared)
+    pending = ["harness-exclude line: %s" % memory.clean(l, 300) for l in lines]
+    repo = project.enclosing_repo(target)
+    config_key = config_hash = None
+    if repo is not None:
+        config_key = str(project.canonical(repo))
+        config_hash = project.file_hash(Path(repo) / ".harness" / "config.json")
+        if config_hash and confirmed["config"].get(config_key) != config_hash:
+            text = (Path(repo) / ".harness" / "config.json").read_text(encoding="utf-8", errors="replace")
+            pending.append("%s/.harness/config.json:\n%s" % (config_key, "\n".join(
+                "    " + memory.clean(l, 200) for l in text.splitlines()[:40])))
+    if not pending:
+        print("nothing waits for confirmation")
+        return 0
+    print("The commit gate waits for you on:\n" + "\n".join("  " + p for p in pending))
+    try:
+        answer = input("Confirm all of these? [y/N] ")
+    except EOFError:
+        answer = ""
+    if answer.strip().lower() not in ("y", "yes"):
+        print("nothing confirmed")
+        return 1
+    # Only what was shown: a line added while the question was open stays pending.
+    confirmed["exclude"] = sorted(set(confirmed["exclude"]) | {project.line_hash(l) for l in lines})
+    if config_hash:
+        confirmed["config"][config_key] = config_hash
+    project.save_confirmed(shared, confirmed)
+    print("confirmed")
+    return 0
+
+
 def status(root, why):
     state = generate._load(generate._state_path(root), {})
-    excluded = project.is_excluded(root, project.load_excludes(engine.SHARED / "harness-exclude"))
+    excluded = project.is_excluded(root, project.engine_excludes(engine.SHARED))
     repo = project.enclosing_repo(root)
     trusted = generate.is_trusted(root)
     print("project   %s (%s)" % (root, why))
@@ -137,7 +190,7 @@ def status(root, why):
 
 def _all_line(root, want):
     """Print one status --all line; True when the repo's git hooks are from an older release."""
-    excluded = project.is_excluded(root, project.load_excludes(engine.SHARED / "harness-exclude"))
+    excluded = project.is_excluded(root, project.engine_excludes(engine.SHARED))
     state = generate._load_state(root)
     repo = project.enclosing_repo(root)
     mode = "full" if repo is None or generate.is_trusted(root) else "local"
@@ -165,8 +218,8 @@ def _blocked(root, init=False):
     """
     if engine.harness_off():
         return "the engine is switched off (~/.ai-rules/harness.off or AI_HARNESS_OFF=1)"
-    if project.is_excluded(root, project.load_excludes(engine.SHARED / "harness-exclude"), skip_file=False):
-        return "%s is listed in ~/.ai-rules/harness-exclude; remove that line first" % root
+    if project.is_excluded(root, project.engine_excludes(engine.SHARED), skip_file=False):
+        return "%s is listed in ~/.ai-rules/harness-exclude or engine-skip; remove that line first" % root
     if not init and generate.skip_file_holds(root):
         return "%s has a .harness-skip file; run `harness init` to let the engine back in" % root
     return None
@@ -217,11 +270,13 @@ def main(argv):
         return 0
     cmd, args = argv[0], argv[1:]
     if cmd not in ("status", "doctor", "trust", "untrust", "init", "remove", "plan", "eval", "learn", "auto", "excluded",
-                   "tokens", "review", "context"):
+                   "tokens", "review", "context", "confirm", "exclude"):
         print("harness: unknown command %r; `harness help` lists them" % cmd, file=sys.stderr)
         return 3
     try:
         positional, options = parse(cmd, args)
+        if cmd == "exclude" and len(positional) != 1:
+            raise Usage("exclude takes one PATH")
 
         if cmd == "auto":
             trigger = options.get("--trigger", "manual")
@@ -287,6 +342,9 @@ def main(argv):
         print("harness: %s" % exc, file=sys.stderr)
         return 3
 
+    if cmd in ("confirm", "exclude"):
+        return owner_record(cmd, target)
+
     if cmd == "review":
         ids = options.get("--accept")
         return review.cli(target, status_only=bool(options.get("--status")),
@@ -318,7 +376,7 @@ def main(argv):
                           % doctor.update_hooks_command(scan_root))
             return 0
         failed = False
-        patterns = project.load_excludes(engine.SHARED / "harness-exclude")
+        patterns = project.engine_excludes(engine.SHARED)
         for found in roots:
             if project.is_excluded(found, patterns):
                 print("skip: %s (excluded)" % found)

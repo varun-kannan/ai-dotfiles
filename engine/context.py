@@ -243,8 +243,9 @@ def build_context(root, facts):
     bank = rel + "/bank/" if rel else ""
     stage, purpose = facts.get("profile") or ("", "")
     tags = facts.get("tags") or []
-    intro = "%s is a %s project%s." % (memory.clean(facts.get("name", root.name), 40),
-                                       ", ".join(tags) if tags else "software", " (%s)" % facts["pm"] if facts.get("pm") else "")
+    intro = "%s. This is a %s project%s." % (repository_names("Folder", [facts.get("name", root.name)]),
+                                              ", ".join(tags) if tags else "software",
+                                              " (%s)" % facts["pm"] if facts.get("pm") else "")
     if facts.get("workspace"):
         intro += " The code is in `%s/`." % memory.clean(facts["workspace"], 40)
     # The manifest description and README paragraph are not copied at all; the profile's purpose
@@ -269,7 +270,7 @@ def build_context(root, facts):
     if stage_quote:
         items.append((70, "", 'Stage, quoted from .harness/profile.md: "%s"' % stage_quote))
     for n, (key, value) in enumerate((facts.get("commands") or {}).items()):
-        items.append((90 - n, "## Commands", "- %s: `%s`" % (_command_key(key), value)))
+        items.append((90 - n, "## Commands", "- " + _command_line(key, value)))
     titles = memory.decisions(memory.read(root, rel, "04-decisions.md") if rel else facts.get("decisions_text", ""))
     for n, title in enumerate(titles):
         items.append(((62 - n) if n < 3 else 35 - n, "## Recent decisions",
@@ -382,13 +383,25 @@ def _dirty(root):
     return len([e for e in r.stdout.split("\0") if e.strip()])
 
 
-def _command_key(key):
-    """A command's label. A console-script key carries a name from the repository, shown as such."""
-    return "console-script name from the repository: `%s`" % key[7:] if key.startswith("script ") else key
+def _command_line(key, value, sep=": "):
+    """A command as label and code. A console script's command already holds its name, which is
+    the repository's, so it is labelled as such and not printed twice."""
+    if key.startswith("script "):
+        return "console-script name from the repository: `%s`" % value
+    return "%s%s`%s`" % (key, sep, value)
 
 
 def _short(items, limit=4):
     return ", ".join(items[:limit]) + (" and %d more" % (len(items) - limit) if len(items) > limit else "")
+
+
+def repository_names(kind, names, limit=4):
+    """Names that come from the repository (a folder, a branch, packages), labelled as such, shortened
+    and set as code, so a name worded as an instruction reads as data."""
+    shown = ", ".join("`%s`" % memory.clean(str(name), 40).replace("`", "") for name in names[:limit])
+    more = len(names) - limit
+    return "%s name%s from the repository: %s%s" % (kind, "s" if len(names) > 1 else "", shown,
+                                                    " and %d more" % more if more > 0 else "")
 
 
 def _task_is_local(root, rel, task):
@@ -419,10 +432,11 @@ def session_summary(root, own, git_trusted, previous, fb):
         # symbolic-ref names a branch with no commit yet too; it fails only on a detached HEAD.
         branch = _git(root, "symbolic-ref", "-q", "--short", "HEAD")
         snap["head"] = _git(root, "rev-parse", "-q", "--verify", "HEAD") or ""
-        if branch is None:
+        # Neither answering means git did not run (missing, timed out): no branch line at all.
+        if branch is not None:
+            snap["branch"] = branch if SAFE_BRANCH.match(branch) else ""
+        elif snap["head"]:
             snap["branch"] = None
-        else:
-            snap["branch"] = branch if SAFE_BRANCH.match(branch) else "(a branch with an unusual name)"
         if git_trusted:
             snap["dirty"] = _dirty(root)
     task = memory.last_task(root, rel)
@@ -442,11 +456,12 @@ def session_summary(root, own, git_trusted, previous, fb):
         return None, snap
     previous = previous if isinstance(previous, dict) else {}
     lines = []
-    if repo is not None:
+    if repo is not None and "branch" in snap:
         if snap["branch"] is None:
-            state = "Detached HEAD at %s" % (snap["head"][:7] or "an unknown commit")
+            state = "Detached HEAD at %s" % snap["head"][:7]
         else:
-            state = "Branch %s%s" % (snap["branch"], "" if snap["head"] else " (no commits yet)")
+            state = "%s%s" % (repository_names("Branch", [snap["branch"]]) if snap["branch"]
+                               else "A branch with an unusual name", "" if snap["head"] else " (no commits yet)")
         if snap.get("dirty") is not None:
             state += ", %d uncommitted file%s" % (snap["dirty"], "" if snap["dirty"] == 1 else "s")
         lines.append(state + ".")
@@ -465,7 +480,9 @@ def session_summary(root, own, git_trusted, previous, fb):
                 changed.append("%d new commit%s" % (count, "" if count == 1 else "s") if count else "HEAD moved to another line of history")
         deps = [d for d in snap["deps"] if d not in previous.get("deps", [])]
         if deps:
-            changed.append("new dependencies %s" % _short(deps))
+            # In local mode the repository is not yours, so its package names are not shown at all.
+            changed.append("%d new dependenc%s" % (len(deps), "y" if len(deps) == 1 else "ies")
+                           if repo is not None and not git_trusted else repository_names("new dependency", deps))
         if changed:
             lines.append("Since the last session: %s." % "; ".join(changed))
     if snap.get("stale"):
@@ -520,7 +537,7 @@ def subagent_brief(root, agent, own, recent):
     parts = ["Project facts for this subagent (from ai-dotfiles):",
              "Stack: %s." % (", ".join(tags) or "not detected")]
     if commands:
-        parts.append("Commands: %s." % "; ".join("%s `%s`" % (_command_key(k), v) for k, v in commands.items()))
+        parts.append("Commands: %s." % "; ".join(_command_line(k, v, " ") for k, v in commands.items()))
     areas = detect_areas(root, rel)
     area = area_of(recent, areas, root)
     if area:

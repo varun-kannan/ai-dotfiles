@@ -60,7 +60,9 @@ class Install(Installed):
         zshrc = (self.home / ".zshrc").read_text()
         self.assertEqual(zshrc.count("BEGIN ai-dotfiles:harness"), 1)
         self.assertTrue(zshrc.startswith("# mine\nexport FOO=1\n"))
-        self.assertIn(str(ROOT), (self.shared / "harness-exclude").read_text())
+        # G1-17: the checkout is kept out of the engine only; harness-exclude would turn the gate off too.
+        self.assertIn(str(ROOT), (self.shared / "engine-skip").read_text())
+        self.assertNotIn(str(ROOT), (self.shared / "harness-exclude").read_text())
         self.assertEqual(git(self.home, "config", "--global", "--get", "init.templateDir").stdout.strip(),
                          str(self.home / ".git-templates"))
         self.assertEqual(sorted(os.listdir(self.home / ".git-templates" / "hooks")),

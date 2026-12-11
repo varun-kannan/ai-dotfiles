@@ -11,9 +11,8 @@ On each session start it:
   - adds a short summary of the project's state (branch, uncommitted files, last task
     log, new decisions, commits and dependencies, stale memory) when any of it changed
     since the last summary for this project,
-  - at most hourly, re-runs install.sh in the background when the ai-dotfiles repo
-    moved forward on the installed branch with a clean tree (never for another
-    branch, an older commit, or an install made from uncommitted changes),
+  - at most hourly, tells the user (not Claude) when the ai-dotfiles checkout has local
+    commits on the installed branch that are not installed; it never installs them,
   - at most daily, labels decision outcomes and recalibrates in the background.
 
 ~/.ai-rules/harness.off stops all of it. It prints nothing unless a block was
@@ -28,7 +27,6 @@ import sys
 if not sys.flags.isolated and __name__ == "__main__":
     os.execv(sys.executable, [sys.executable, "-I", os.path.abspath(__file__)] + sys.argv[1:])
 import json
-import re
 import subprocess
 import time
 from pathlib import Path
@@ -56,31 +54,6 @@ def _due(name, seconds):
             except OSError:
                 pass
     return True
-
-
-def _install_running():
-    """True when another install holds the lock and its process is alive.
-
-    The lock is a symlink whose target is the installer's pid and process start time.
-    Older installers used a plain pid target or a folder holding a pid file.
-    """
-    lock = SHARED / ".install.lock"
-    try:
-        raw = os.readlink(lock) if lock.is_symlink() else (lock / "pid").read_text().strip()
-        pid_text, separator, started = raw.partition(":")
-        pid = int(pid_text)
-        os.kill(pid, 0)
-        if separator:
-            if not started:
-                return False
-            env = dict(os.environ, LC_ALL="C")
-            ps = subprocess.run(["/bin/ps", "-o", "lstart=", "-p", str(pid)], capture_output=True,
-                                text=True, timeout=5, env=env)
-            return ps.returncode == 0 and ps.stdout.replace(" ", "").strip() == started
-        ps = subprocess.run(["/bin/ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True, timeout=5)
-        return bool(re.search(r"(^|[ /])install\.sh( |$)", ps.stdout.strip()))    # a reused pid is not an install
-    except (OSError, ValueError, subprocess.SubprocessError):
-        return False         # no lock, or one left by a killed install; install.sh clears it
 
 
 def _detached(cmd, log_name):
@@ -116,11 +89,15 @@ def main():
         generate.prune_imports(data.get("cwd") if isinstance(data.get("cwd"), str) else os.getcwd())
         return
 
+    notice = None
     try:
+        # Only told, never installed: a commit in the checkout may be an agent's, and installing
+        # it would replace the hooks that judge that agent. The owner runs ./install.sh.
         if _due("update-check", UPDATE_CHECK_SECONDS):
             src = doctor.source_repo()
-            if src is not None and doctor.update_allowed(src) and not _install_running():
-                _detached(["/bin/bash", str(src / "install.sh")], "self-update.log")
+            if src is not None and doctor.update_allowed(src):
+                notice = ("ai-dotfiles: %s has commits that are not installed. Review them, then run ./install.sh "
+                          "there in your terminal." % src)
         if _due("learn", LEARN_SECONDS):
             _detached([sys.executable, str(SHARED / "bin" / "harness"), "learn"], "learn-runs.log")
     except Exception:
@@ -134,14 +111,42 @@ def main():
         verb = "generated" if result["action"] == "setup" else "updated"
         parts.append("The project harness block in %s was just %s for this project. "
                      "It loads from the file in later sessions. Its current content:\n\n%s" % (where, verb, result["block"]))
+        try:
+            first = _first_commit_note(result)
+        except Exception:
+            first = None
+        if first:
+            parts.append(first)
     try:
         note = _summary(result)
     except Exception:
         note = None
     if note:
         parts.append(note)
+    out = {"systemMessage": notice} if notice else {}
     if parts:
-        print(json.dumps({"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "\n\n".join(parts)}}))
+        out["hookSpecificOutput"] = {"hookEventName": "SessionStart", "additionalContext": "\n\n".join(parts)}
+    if out:
+        print(json.dumps(out))
+
+
+def _first_commit_note(result):
+    """One line naming the files just written that a project's first commit would take in, or None."""
+    from engine import gitsafe, project
+    if result["action"] != "setup" or result.get("mode") != "full":
+        return None
+    root = Path(result["root"])
+    repo = project.enclosing_repo(root)
+    if repo is not None:
+        head = gitsafe.run(repo, "rev-parse", "-q", "--verify", "HEAD")
+        if head is None or head.returncode == 0:
+            return None                   # it has commits, or git did not answer
+    names = [n for n in ("AGENTS.md", "CLAUDE.md", ".harness/") if os.path.lexists(root / n)]
+    names += sorted(".claude/skills/%s/" % p.name for p in root.glob(".claude/skills/project-*"))
+    if not names:
+        return None
+    return ("This project has no commits yet, so a first `git add -A` takes in these files the engine just wrote: "
+            "%s. Mention it before that commit." % ", ".join(names))
 
 
 def _summary(result):
@@ -158,11 +163,22 @@ def _summary(result):
     fb = None
     if own and state.get("mode") == "full" and memory.store(root) and generate.fieldbook_blocker(root) is None:
         fb = memory.doctor_cached(generate.find_fieldbook(), root)
-    text, snap = context.session_summary(root, own, trusted, state.get("summary"), fb)
+    previous = dict(state["summary"]) if isinstance(state.get("summary"), dict) else {}
+    shown_warning = previous.pop("hook_warning", None)
+    text, snap = context.session_summary(root, own, trusted, previous, fb)
     repo = project.enclosing_repo(root)
-    warning = doctor.repo_hook_manager_warning(repo) if repo is not None else None
-    if warning:
+    warnings = []
+    if repo is not None:
+        warnings.append(doctor.repo_hook_manager_warning(repo))
+        if doctor.repo_hooks(repo)[0] == "stale":
+            warnings.append("this repository's git hooks are from an older release; update them with: %s"
+                            % doctor.update_hooks_command(repo))
+    warning = "; ".join(w for w in warnings if w) or None
+    # Said once, then again only when it changes: the same 48 tokens every session teach nothing.
+    if warning and warning != shown_warning:
         text = "\n".join(part for part in (text, "Git hook warning: " + warning) if part)
+    if warning:
+        snap["hook_warning"] = warning
     if snap != state.get("summary"):
         generate.save_summary(root, snap)
     return text
