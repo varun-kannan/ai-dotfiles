@@ -2558,9 +2558,8 @@ class _Reader:
         """True when what is piped into a shell names git or comes from files (a pattern included)
         that mention git."""
         import glob
+        # Typed text in the pipe is read as a command already; only the files it names are looked into.
         text = self.pipe_text or ""
-        if "git" in text:
-            return True
         for word in re.findall(r"[\w./~@*?\[\]+-]+", text)[:64]:
             for one in glob.glob(os.path.join(self.folder or self.cwd, os.path.expanduser(word)))[:16]:
                 data = safefs.read_small(one, 1 << 20)
