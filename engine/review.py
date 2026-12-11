@@ -2552,7 +2552,24 @@ class _Reader:
                     self.script(word, depth=1)
         self.actions.append({"kind": "opaque", "folder": self.folder if folder is _MISSING else folder, "env": {}})
 
+    def _made_from_git_text(self):
+        """True when the command, or a file it names, mentions git: a script it makes from them
+        may run git. A helper written and run in one go without git passes."""
+        text = getattr(self, "command_text", "") or ""
+        if "git" in text or "$" in text or "`" in text or re.search(
+                r"\\[0-7xu]|\b(?:curl|wget|base64|xxd|openssl|rev|tr|sed|awk|perl|python\d*|ruby|node|gzip|zcat|tar|unzip)\b", text):
+            return True
+        for word in re.findall(r"[\w./~@+-]+", text)[:64]:
+            data = safefs.read_small(os.path.join(self.folder or self.cwd, os.path.expanduser(word)), 1 << 20)
+            if data is not None and (b"git" in data or len(data) >= 1 << 20):
+                return True
+        return False
+
     def script(self, path, shell=False, depth=0, targets=None):
+        if re.match(r"/(?:dev|proc)/", os.path.join(self.folder or self.cwd, path)) and depth == 0:
+            # /dev/stdin, /dev/fd/N: the script comes from a stream the reader cannot see.
+            self.unread("", "", "%s is a stream, so the commit gate cannot read what it runs" % _plain(path, 80))
+            return
         """A script file the command runs, or a task runner's file (targets: the make or just
         targets asked for). A word in it that uploads commits or skips git's hooks holds the
         command, and so does one in a file it names; a shell script that names git is
@@ -2569,9 +2586,9 @@ class _Reader:
             self.unread(path, "", "%s is too large or cannot be read, so the commit gate cannot tell what it runs"
                         % _plain(path, 80))
             return
-        if data is None and depth == 0 and not os.path.exists(full):
-            # Made, copied or moved by an earlier part of the same command: what it runs cannot
-            # be read now, so it is held like any unread script.
+        if data is None and depth == 0 and not os.path.exists(full) and self._made_from_git_text():
+            # Made, copied or moved by an earlier part of the same command from text that names
+            # git: what it runs cannot be read now, so it is held like any unread script.
             self.unread("", "", "%s does not exist yet when the command is checked, so the commit gate "
                         "cannot read what it runs" % _plain(path, 80))
             return
@@ -2856,6 +2873,11 @@ class _Reader:
                         or INTERPRETER.match(base) or "$" in word or "`" in word or "/" in word):
                     self.command(rest[j:], env, redirs, depth)
                     return
+            return
+        if name in CMD_RUNNING_TOOLS and CMD_RUNNING_TOOLS[name].search(" ".join(rest) + " " + redirs_text(redirs)):
+            # awk system(), m4 syscmd and sqlite3 .shell run a command the reader cannot follow.
+            self.unread("", "", "%s runs a shell command from its own program text, which the commit gate "
+                        "cannot read" % name)
             return
         if name == "busybox" and rest and not rest[0].startswith("-"):
             # busybox <applet> ...: the first word picks the program, as if it were run by name.
@@ -3316,6 +3338,7 @@ def analyze(command, cwd, aliases=None, reach=None):
     reach, a list: filled with where each git command runs, and a None for a part the hook cannot
     read (which may run git anywhere)."""
     reader = _Reader(cwd, aliases)
+    reader.command_text = command
     reader.run(_without_data(command))
     if reach is not None:
         reach.extend(reader.reach + ([{"folder": None}] if reader.unreadable else []))
@@ -4311,6 +4334,19 @@ def _allow_note(command):
 PAGER_KEY = re.compile(r"(?i)^pager\..+$")
 # Project settings keys that turn the guards off or point git and the gate elsewhere.
 # Every variable the hooks or git read to find their programs counts, not only the gate's own switches.
+CMD_RUNNING_TOOLS = {n: re.compile(p) for names, p in (
+    (("awk", "gawk", "nawk", "mawk"), r"\bsystem\s*\(|\|\s*getline|\bprint[^;}]*\|"),
+    (("m4", "gm4"), r"\b(?:e?syscmd)\b"),
+    (("sqlite3",), r"\.(?:shell|system)\b")) for n in names}
+
+
+def redirs_text(redirs):
+    try:
+        return " ".join(str(r) for r in redirs or ())
+    except TypeError:
+        return ""
+
+
 SETTINGS_ENV = re.compile(r"^(?:GIT_.*|AI_.*|CONTENT_HYGIENE_BIN|CHECK_DEPS_BIN|PATH|PYTHON.*|BASH_ENV|ENV|ZDOTDIR|HOME)$")
 GIT_DIR_FILES = (LEDGER, "ai-dotfiles-approved-tree", "ai-dotfiles-pushed-scanned", "ai-dotfiles-scanned-commits",
                  "ai-dotfiles-clone-baseline")

