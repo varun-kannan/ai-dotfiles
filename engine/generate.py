@@ -119,11 +119,24 @@ def _load_state(root):
     return carried
 
 
+def _state_damaged(path):
+    """True when a state file is there but is not a JSON object (a write cut short, say)."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return not isinstance(json.load(fh), dict)
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError):
+        return True
+
+
 def _save_state(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = "%s.%d.tmp" % (path, os.getpid())
     with open(tmp, "w", encoding="utf-8") as fh:
         json.dump(data, fh)
+        fh.flush()
+        os.fsync(fh.fileno())
     os.replace(tmp, path)
 
 
@@ -1541,7 +1554,7 @@ def _write_import(root, mode, importer, state):
             remove_block(root, importer, IMPORT_BEGIN, IMPORT_END)
             return "left"
         return upsert_block(root, importer, IMPORT_BEGIN, IMPORT_END, "\n".join(lines))
-    if importer.name in state.get("imports_added", []):
+    if importer.name in state.get("imports_added", []) and importer.name not in state.get("imports_retired", []):
         return "left"                     # you removed the import the engine added to this file
     if not lines:
         return "left"                     # it already imports AGENTS.md itself
@@ -1602,7 +1615,7 @@ def prune_imports(cwd):
         if harness_off():
             return
         root, _ = project.locate(cwd)
-        if root is None or project.is_excluded(root, project.load_excludes(SHARED / "harness-exclude"), skip_file=False) \
+        if root is None or project.is_excluded(root, project.engine_excludes(SHARED), skip_file=False) \
                 or skip_file_holds(root):
             return
         with _one_scan(), _locked(root) as got:
@@ -1623,6 +1636,12 @@ def setup(root, trigger="manual", force=False):
 def _setup(root, trigger, force):
     result = {"root": str(root), "action": "current", "notes": []}
     state_path = _state_path(root)
+    if _state_damaged(state_path):
+        # Read as empty, the project would look new: blocks you removed would come back.
+        result["action"] = "skipped"
+        result["notes"].append("the engine's state for this project (%s) is not valid JSON; skipped so nothing you "
+                               "removed comes back. Delete that file to set the project up again" % state_path)
+        return result
     if not force:
         quick = _fast_path(root, _load_state(root), project.stamp(root), trigger)
         if quick:
@@ -1637,6 +1656,7 @@ def _setup(root, trigger, force):
         if force:
             for key in ("removed", "blocked", "blocked_target", "blocked_mtime", "blocked_mode", "declined", "abstained"):
                 state.pop(key, None)
+            state["imports_retired"] = list(state.get("imports_added", []))    # init puts removed imports back
         stamp0 = project.stamp(root)
         repo = _repo(root)               # the repository holding this project; it may be a folder above
         git = repo is not None
@@ -1809,6 +1829,8 @@ def _setup(root, trigger, force):
 
         if state.get("setup") and state.get("mode") and state["mode"] != mode:
             _retire(root, state["mode"], notes)
+            # The engine took that import out itself: a later return to the mode is no opt-out.
+            state["imports_retired"] = sorted(set(state.get("imports_retired", [])) | {_paths(root, state["mode"])[1].name})
 
         if _fieldbook_due(root, mode, trigger, state):
             moving = memory.legacy_only(root)
@@ -1943,6 +1965,7 @@ def _setup(root, trigger, force):
         if import_state in ("damaged", "unsafe"):
             notes.append("%s: could not add the import (%s); Claude Code will not see the block" % (importer.name, import_state))
         imports = set(state.get("imports_added", []))
+        retired = set(state.get("imports_retired", [])) - {importer.name}     # settled by this write
         if import_state in ("created", "updated", "kept"):
             imports.add(importer.name)
 
@@ -1997,6 +2020,8 @@ def _setup(root, trigger, force):
                "memory_present": _has_bank(root),
                "skill_stamp": skill_stamp,
                "born_plain": bool(state.get("born_plain")) or bool(first and not git and born_token)}
+        if retired:
+            new["imports_retired"] = sorted(retired)
         if born_token:
             new["born_token"] = born_token
         if not git and state.get("seen_empty"):          # what the late-arrival rule compares against next time
@@ -2022,7 +2047,7 @@ def _retire_if_set_up(folder):
     state_path = _state_path(folder)
     state = _load_state(folder)
     if not state.get("setup") or project.locate(folder)[0] == folder \
-            or project.is_excluded(folder, project.load_excludes(SHARED / "harness-exclude"), skip_file=False):
+            or project.is_excluded(folder, project.engine_excludes(SHARED), skip_file=False):
         return False
     with _locked(folder) as got:
         if not got:
@@ -2071,7 +2096,7 @@ def auto(cwd, trigger, previous_head=None):
             if parent == home or home not in parent.parents:
                 break
             _retire_if_set_up(parent)
-        if project.is_excluded(root, project.load_excludes(SHARED / "harness-exclude"), skip_file=False) \
+        if project.is_excluded(root, project.engine_excludes(SHARED), skip_file=False) \
                 or skip_file_holds(root):
             return {"action": "skip", "why": "excluded", "root": str(root)}
         if trigger == "git" and trust_initial_clone(root, previous_head):
@@ -2120,8 +2145,8 @@ def remove(root):
     .harness-skip is written first, so even a partial failure leaves the project opted out. A repository
     in harness-exclude is never written, so it raises ValueError instead.
     """
-    if project.is_excluded(root, project.load_excludes(SHARED / "harness-exclude"), skip_file=False):
-        raise ValueError("%s is listed in ~/.ai-rules/harness-exclude; remove that line first" % root)
+    if project.is_excluded(root, project.engine_excludes(SHARED), skip_file=False):
+        raise ValueError("%s is listed in ~/.ai-rules/harness-exclude or engine-skip; remove that line first" % root)
     with _one_scan():
         return _remove(Path(root))
 

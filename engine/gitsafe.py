@@ -15,10 +15,11 @@ refs: config --get, rev-parse, log, ls-files.
 """
 from __future__ import annotations
 
+import json
 import os
-import shutil
 import subprocess
 import threading
+from pathlib import Path
 
 HARDEN = [
     "-c", "log.showSignature=false",
@@ -35,14 +36,28 @@ HARDEN = [
 ]
 TIMEOUT = 3
 _GIT = None
+SYSTEM_FOLDERS = ("/usr/bin", "/usr/local/bin", "/opt/homebrew/bin", "/bin")
+
+
+def program(name):
+    """Absolute path of a program (git, claude) from the fixed system folders, else the path install.sh
+    recorded for it in data/programs.json, or None. Never the inherited PATH: an activated venv or
+    direnv puts folders from the project there, absolute ones included."""
+    from . import DATA
+    try:
+        with open(Path(DATA) / "programs.json", encoding="utf-8") as fh:
+            recorded = json.load(fh).get(name)
+    except (OSError, ValueError, AttributeError):
+        recorded = None
+    places = [os.path.join(folder, name) for folder in SYSTEM_FOLDERS]
+    places += [recorded] if isinstance(recorded, str) and os.path.isabs(recorded) else []
+    return next((p for p in places if os.path.isfile(p) and os.access(p, os.X_OK)), None)
 
 
 def git_binary():
-    """Absolute git, found only through absolute PATH entries."""
     global _GIT
     if _GIT is None:
-        safe_path = os.pathsep.join(p for p in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(p))
-        _GIT = shutil.which("git", path=safe_path or "/usr/bin:/bin") or ""
+        _GIT = program("git") or ""
     return _GIT or None
 
 

@@ -20,6 +20,19 @@ done
 for f in "$SRC"/commands/*.md; do
   install -m 0644 "$f" "$HOME/.claude/commands/$(basename "$f")"
 done
+# Earlier releases shipped /context, /plan, /review and /design, names Claude Code uses itself.
+# A copy goes only when it is byte for byte one a kept release shipped; one you edited stays,
+# and doctor names it.
+for name in context plan review design; do
+  old="$HOME/.claude/commands/$name.md"
+  [ -f "$old" ] && [ ! -L "$old" ] || continue
+  for shipped in "${AI_RULES_HOME:-$HOME/.ai-rules}"/releases/*/commands/"$name.md"; do
+    if [ -f "$shipped" ] && cmp -s "$old" "$shipped"; then
+      rm -f "$old" && echo "  gone  command /$name (renamed /harness-$name)"
+      break
+    fi
+  done
+done
 echo "  ok    subagents: $(ls "$SRC"/agents/definitions/*.md | wc -l | tr -d ' '), commands: $(ls "$SRC"/commands/*.md | wc -l | tr -d ' ')"
 
 "$PYTHON" -I - "$HOME/.claude/settings.json" "$HOME/.claude" "$PYTHON" <<'PY'

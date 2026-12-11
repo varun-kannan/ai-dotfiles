@@ -146,19 +146,21 @@ def candidates(project, relevance):
         out.append(("skills", name, BASE / "skills" / name / "SKILL.md", dict(entry, always=always or entry.get("always"))))
     for name, entry in relevance.get("rules", {}).items():
         out.append(("rules", name, BASE / "rules" / "domains" / (name + ".md"), entry))
-    rel = memory.store(project) or next((s for s in (memory.STORE, memory.LEGACY_STORE)
-                                         if (Path(project) / s / "bank").is_dir()), memory.STORE)
-    bank = Path(project) / rel / "bank"
-    listed = relevance.get("memory", {})
-    for name, entry in listed.items():
-        if memory.PLAIN_FILE.match(name):
-            out.append(("memory", name, bank / name, entry))
-    # fieldbook writes more files than the config lists, and users add their own: an unlisted file
-    # is matched on the words of its name.
-    for name, st in sorted(safefs.list_dir(project, bank)):
-        if memory.PLAIN_FILE.match(name) and name not in listed and name not in MEMORY_SKIP and stat.S_ISREG(st.st_mode):
-            words = [w for w in re.findall(r"[a-z]+", name[:-3].lower()) if len(w) > 2]
-            out.append(("memory", name, bank / name, {"tags": words, "weight": UNLISTED_WEIGHT}))
+    # No project the engine runs in: shipped items only, nothing is read from the folder.
+    if project is not None:
+        rel = memory.store(project) or next((s for s in (memory.STORE, memory.LEGACY_STORE)
+                                             if (Path(project) / s / "bank").is_dir()), memory.STORE)
+        bank = Path(project) / rel / "bank"
+        listed = relevance.get("memory", {})
+        for name, entry in listed.items():
+            if memory.PLAIN_FILE.match(name):
+                out.append(("memory", name, bank / name, entry))
+        # fieldbook writes more files than the config lists, and users add their own: an unlisted file
+        # is matched on the words of its name.
+        for name, st in sorted(safefs.list_dir(project, bank)):
+            if memory.PLAIN_FILE.match(name) and name not in listed and name not in MEMORY_SKIP and stat.S_ISREG(st.st_mode):
+                words = [w for w in re.findall(r"[a-z]+", name[:-3].lower()) if len(w) > 2]
+                out.append(("memory", name, bank / name, {"tags": words, "weight": UNLISTED_WEIGHT}))
     rows = []
     for cat, name, path, entry in out:
         if cat == "memory":
@@ -406,11 +408,12 @@ def task_matches(task, project, per_category=4, use_config=True):
     """Items the task's own words point to (not project tags, not always-on items), best first.
 
     use_config=False ignores the project's .harness/config.json: in a repository the engine
-    did not set up, that file is the repository's, not the user's.
+    did not set up, that file is the repository's, not the user's. project=None matches the
+    shipped items only and reads nothing from any folder.
     """
     _, relevance = configs()
-    project = Path(project).resolve()
-    cfg = project_config(project) if use_config else {}
+    project = Path(project).resolve() if project is not None else None
+    cfg = project_config(project) if use_config and project is not None else {}
     exclude = set(x for x in cfg.get("exclude", []) if isinstance(x, str))
     words = task_words(task)
     found = {c: [] for c in CATEGORIES}

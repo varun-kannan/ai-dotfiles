@@ -154,9 +154,9 @@ class SummaryBranch(Sandbox):
         git(fresh, "init", "-q")
         git(fresh, "symbolic-ref", "HEAD", "refs/heads/trunk")
         make(fresh, {"package.json": "{}"})
-        self.assertEqual(self.branch_line(fresh), "- Branch trunk (no commits yet).")
+        self.assertEqual(self.branch_line(fresh), "- Branch name from the repository: `trunk` (no commits yet).")
         git(repo, "checkout", "-q", "-b", "feature/x")
-        self.assertEqual(self.branch_line(repo), "- Branch feature/x.")
+        self.assertEqual(self.branch_line(repo), "- Branch name from the repository: `feature/x`.")
 
 
 class Cli(test_install.Installed):

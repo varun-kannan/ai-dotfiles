@@ -461,7 +461,7 @@ class Hooks(Base):
         text = json.loads(self.run_hook(SESSION_HOOK, dict(start, session_id="d")))["hookSpecificOutput"]["additionalContext"]
         self.assertIn("Decisions recorded in 04-decisions.md since the last session: ADR-004: Ship prices in cents.", text)
         self.assertIn("1 new commit", text)
-        self.assertIn("new dependencies zod", text)
+        self.assertIn("new dependency name from the repository: `zod`", text)
         self.assertLessEqual(len(text.split("Project state", 1)[1]) + len("Project state"), 1200)
 
     def test_local_mode_summary_runs_no_git_status(self):

@@ -13,9 +13,11 @@ from __future__ import annotations
 
 import fcntl
 import fnmatch
+import hashlib
 import json
 import os
 import re
+import time
 import unicodedata
 from pathlib import Path
 
@@ -260,6 +262,70 @@ def load_excludes(path):
         if line and not line.startswith("#"):
             out.append(str(canonical(os.path.expanduser(line))) if not any(c in line for c in "*?[") else _canonical_glob(line))
     return out
+
+
+def engine_excludes(shared):
+    """Patterns the engine keeps out of: harness-exclude (engine and commit gate) and engine-skip (the
+    engine only; the installer lists its own checkout there, so the gate still guards it)."""
+    return load_excludes(Path(shared) / "harness-exclude") + load_excludes(Path(shared) / "engine-skip")
+
+
+# What the owner confirmed in a terminal (`harness confirm`, `harness exclude`). The commit gate
+# honours a harness-exclude line or a repository's .harness/config.json only once it is here, so a
+# change an agent slips in waits for the owner. A line is hashed stripped; a config file whole.
+CONFIRMED = "data/confirmed.json"
+
+
+def line_hash(line):
+    return hashlib.sha256(line.strip().encode("utf-8")).hexdigest()
+
+
+def file_hash(path):
+    """sha256 of a regular file's bytes, or None when it is missing, a link or not a file."""
+    try:
+        if os.path.islink(path) or not os.path.isfile(path):
+            return None
+        with open(path, "rb") as fh:
+            return hashlib.sha256(fh.read()).hexdigest()
+    except OSError:
+        return None
+
+
+def load_confirmed(shared):
+    try:
+        data = json.loads((Path(shared) / CONFIRMED).read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        data = {}
+    data = data if isinstance(data, dict) else {}
+    exclude = data.get("exclude") if isinstance(data.get("exclude"), list) else []
+    config = data.get("config") if isinstance(data.get("config"), dict) else {}
+    since = data.get("since")
+    # since is the gate's upgrade baseline (engine/review.py gate_confirmations): kept as it is,
+    # and set the first time this file is written.
+    return {"exclude": [h for h in exclude if isinstance(h, str)],
+            "config": {k: v for k, v in config.items() if isinstance(k, str) and isinstance(v, str)},
+            "since": since if isinstance(since, (int, float)) and not isinstance(since, bool) else time.time()}
+
+
+def save_confirmed(shared, data):
+    path = Path(shared) / CONFIRMED
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = "%s.%d.tmp" % (path, os.getpid())
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(data, fh)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, str(path))
+
+
+def pending_excludes(shared):
+    """harness-exclude lines the owner has not confirmed."""
+    try:
+        lines = (Path(shared) / "harness-exclude").read_text(encoding="utf-8").split("\n")
+    except OSError:
+        return []
+    done = set(load_confirmed(shared)["exclude"])
+    return [l.strip() for l in lines if l.strip() and not l.strip().startswith("#") and line_hash(l) not in done]
 
 
 def _canonical_glob(pattern):

@@ -55,7 +55,7 @@ def _project(data):
     from engine import generate, project
     cwd = data.get("cwd") if isinstance(data.get("cwd"), str) else os.getcwd()
     root, _ = project.locate(cwd)
-    if root is None or project.is_excluded(root, project.load_excludes(SHARED / "harness-exclude"), skip_file=False) \
+    if root is None or project.is_excluded(root, project.engine_excludes(SHARED), skip_file=False) \
             or generate.skip_file_holds(root):
         return None, False
     return root, generate.owns_memory(root)
@@ -89,6 +89,7 @@ def main():
             wrote = state.get("wrote_at", 0) > state.get("turn_end", 0)
             state["turn_end"] = time.time()
             memory_at = state.get("memory_at", 0)
+            nudged_at = state.get("memory_nudged_at", 0)
         if not wrote:
             return
         root, own = _project(data)
@@ -96,9 +97,11 @@ def main():
             return
         logged = max(memory_at, memory.newest_log_mtime(root, memory.store(root) if own else None))
         where = context.memory_targets(root, own)
-        if where and time.time() - logged > RECENT_SECONDS:
+        if where and time.time() - max(logged, nudged_at) > RECENT_SECONDS:
             # Stop takes hookSpecificOutput.additionalContext as feedback: the turn goes on so Claude
             # can act on it, without the error framing of decision "block".
+            with session.update(sid) as state:
+                state["memory_nudged_at"] = time.time()
             print(json.dumps({"hookSpecificOutput": {"hookEventName": "Stop", "additionalContext": context.stop_note(where)}}))
         return
 

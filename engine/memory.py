@@ -112,7 +112,7 @@ def _label(item, *keys):
 def doctor(binary, root, timeout=DOCTOR_TIMEOUT):
     """fieldbook's own status for root, from `fieldbook doctor --json` (schema 1).
 
-    {"state": "missing" | "outdated" | "uninitialized" | "ok", "store", "bank": [(file, tokens)],
+    {"state": "missing" | "outdated" | "timeout" | "uninitialized" | "ok", "store", "bank": [(file, tokens)],
     "stale": ["section (reason)"], "unfilled": ["file (n)"], "hooks"}. A fieldbook whose output is
     not a JSON object with a schema number predates the interface: the caller says to rebuild it.
     Before init fieldbook prints the object with initialized false and exits 1."""
@@ -123,7 +123,10 @@ def doctor(binary, root, timeout=DOCTOR_TIMEOUT):
         run = subprocess.run([binary, "doctor", "--json"], cwd=str(root), capture_output=True, text=True,
                              timeout=timeout, env=fieldbook_env(run_path()), stdin=subprocess.DEVNULL)
         raw = json.loads(run.stdout)
-    except (OSError, subprocess.TimeoutExpired, ValueError):
+    except subprocess.TimeoutExpired:
+        out["state"] = "timeout"
+        return out
+    except (OSError, ValueError):
         raw = None
     if not isinstance(raw, dict) or not isinstance(raw.get("schema"), int):
         out["state"] = "outdated"
@@ -172,7 +175,8 @@ def _doctor_key(binary, root):
 
 def doctor_cached(binary, root, timeout=DOCTOR_TIMEOUT):
     """doctor(), reused from the last run while nothing it depends on changed, for the session-start
-    summary. Results that say fieldbook could not answer are not kept."""
+    summary. A timeout is kept too, so a slow repository costs the wait once, not every session;
+    other failures are not kept."""
     root = Path(root)
     key = _doctor_key(binary, root) if binary else None
     path = Path(DATA) / "fieldbook-doctor" / (hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:32] + ".json")
@@ -186,7 +190,7 @@ def doctor_cached(binary, root, timeout=DOCTOR_TIMEOUT):
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             pass
     result = doctor(binary, root, timeout)
-    if key and result["state"] in ("ok", "uninitialized"):
+    if key and result["state"] in ("ok", "uninitialized", "timeout"):
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             tmp = path.with_suffix(".tmp%d" % os.getpid())
@@ -310,10 +314,6 @@ def pitfall_file(root, rel):
     return names[0] if names else "13-errors.md"
 
 
-def pitfalls_text(root, rel):
-    return "\n".join(read(root, rel, n) for n in pitfall_files(root, rel))
-
-
 def pitfalls(text, limit=5):
     """Pitfalls recorded as headings or bullets in the pitfall files. Scaffold prompts are
     questions and unfilled parts carry a TODO marker or an agent note; none is a pitfall."""
@@ -424,10 +424,3 @@ def profile(root):
     return stage, purpose, warnings
 
 
-def bank_tokens(root, rel):
-    """[(file, estimated tokens)] of the bank's Markdown files."""
-    if not rel:
-        return []
-    root = Path(root)
-    return sorted((n, (st.st_size + 3) // 4) for n, st in safefs.list_dir(root, root / rel / "bank")
-                  if n.endswith(".md") and stat.S_ISREG(st.st_mode))

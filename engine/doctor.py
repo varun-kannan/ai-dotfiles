@@ -26,10 +26,13 @@ REGISTRATIONS = (("PreToolUse", "pre-write-guard.sh"), ("PreToolUse", "pre-commi
                  ("PreCompact", "project-lifecycle.py"), ("Stop", "project-lifecycle.py"),
                  ("SubagentStart", "project-lifecycle.py"), ("PreToolUse", "review-guard.sh"),
                  ("PostToolUse", "review-guard.sh"), ("SessionStart", "review-guard.sh"), ("Stop", "review-guard.sh"),
-                 ("SessionEnd", "review-guard.sh"))
+                 ("SessionEnd", "review-guard.sh"), ("ConfigChange", "review-guard.sh"))
 IMPORT_RE = re.compile(r"(?m)^@(\S+)\s*$")
 GIT_HOOKS = ("pre-commit", "commit-msg", "pre-applypatch", "applypatch-msg", "post-checkout", "post-merge",
              "reference-transaction", "pre-push")
+# Built-in commands (/context, /plan) and bundled skills (/review, /design) of Claude Code that a
+# file in ~/.claude/commands would clash with; earlier releases shipped all four.
+CLAUDE_BUILTINS = ("context", "plan", "review", "design")
 # The header lines install.sh's is_ours() recognises, this release's and older ones.
 OUR_HOOK = re.compile(r"(?m)^# (?:ai-dotfiles hook: |ai-dotfiles-hook:|strip-ai-attribution - git commit-msg hook"
                       r"|pre-commit - universal output-hygiene gate|Keeps the project harness current)")
@@ -190,8 +193,11 @@ def source_repo():
 def _git(src, *args):
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env["LC_ALL"] = "C"
+    git = gitsafe.git_binary()
+    if git is None:
+        return None
     try:
-        return subprocess.run(["git", "--no-optional-locks", "-C", str(src)] + list(args), capture_output=True,
+        return subprocess.run([git, "--no-optional-locks", "-C", str(src)] + list(args), capture_output=True,
                               text=True, timeout=5, env=env, cwd="/", stdin=subprocess.DEVNULL)
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -220,8 +226,15 @@ def release_hooks():
     src = source_repo()
     if src is not None:
         folders.append(src / "hooks" / "git")
+    # The source copy still holds the placeholders install.sh fills in (install_release); its
+    # python3 is the first in the fixed folders, as gitsafe.program finds it.
+    quote = lambda v: v.replace("'", "'\\''").encode()
+    fill = ((b"@AI_RULES_DIR@", quote(os.path.abspath(str(SHARED)))),
+            (b"@AI_RULES_PYTHON@", quote(gitsafe.program("python3") or "")))
     for folder in folders:
         found = {n: safefs.read_small(folder / n, 1_000_000) for n in GIT_HOOKS}
+        for token, value in fill:
+            found = {n: v.replace(token, value) if v else v for n, v in found.items()}
         if all(_our_hook(v) for v in found.values()):
             return found
     return {}
@@ -323,7 +336,10 @@ def gate_hooks_missing(repo):
         if data is None and not value:
             continue    # missing engine hooks in the repo's own folder are repo_hooks' report
         legacy = safefs.read_small(folder / (name + ".legacy"), 1_000_000)
-        husky = [(safefs.read_text(repo, Path(repo) / ".husky" / name) or "").encode()] if tool == "husky" else []
+        # husky runs .husky/<name> only through its stub in the hooks folder, and it makes no
+        # reference-transaction stub: without one, .husky/<name> is never run.
+        husky = [(safefs.read_text(repo, Path(repo) / ".husky" / name) or "").encode()] \
+            if tool == "husky" and data is not None else []
         chain = b".git-templates/hooks/" + name.encode()
         if _our_hook(data) or _our_hook(legacy) or any(f and chain in f for f in [data, legacy] + husky + configs):
             continue
@@ -339,19 +355,21 @@ def _gap_line(tool, missing):
     named = ", ".join(missing)
     hook = missing[0] if len(missing) == 1 else "<hook>"
     where = {"husky": ".husky/" + hook, None: "the hooks there"}.get(tool, MANAGERS.get(tool, ("", ""))[1])
+    if tool == "husky" and "reference-transaction" in missing:
+        # husky makes no stub for it, so .husky/reference-transaction alone never runs.
+        where = ("an executable .husky/_/reference-transaction (husky makes none)" if len(missing) == 1 else
+                 where + " (.husky/_/<hook> for reference-transaction)")
     who = (tool + " replaces") if tool else "core.hooksPath leaves out"
     return "%s the engine's %s (no secret check at %s); call ~/.git-templates/hooks/%s from %s" % (
         who, named, unchecked, hook, where)
 
 
-def _and(items):
-    return items[0] if len(items) == 1 else ", ".join(items[:-1]) + " and " + items[-1]
-
-
 def update_hooks_command(repo):
     src = source_repo()
     script = str(src / "install.sh") if src is not None else "./install.sh"
-    return "%s --existing-repos %s" % (shlex.quote(script), shlex.quote(str(repo)))
+    layout = project.git_layout(repo)
+    checkout = layout[1].parent if layout and layout[1].name == ".git" else Path(repo)
+    return "%s --existing-repos %s" % (shlex.quote(script), shlex.quote(str(checkout)))
 
 
 def source_head(src):
@@ -391,12 +409,11 @@ def committed_here(src, installed, head):
 
 
 def update_allowed(src):
-    """True when the source repo's HEAD may be installed without asking.
+    """True when the source repo's HEAD is local work worth telling the owner about at session start.
 
     Only a clean tree, on the branch that was installed, at a commit that descends
-    from the installed one through commits made in this checkout. Another branch, an
-    older commit, a rewritten history, pulled or merged commits, or an install made
-    from a dirty tree never installs anything automatically.
+    from the installed one through commits made in this checkout. Nothing is installed
+    on this answer: the owner runs ./install.sh.
     """
     head, clean = source_head(src)
     installed = _read_home(SHARED / "installed-commit").strip()
@@ -469,6 +486,8 @@ def memory_lines(root, state, fb):
         return rows + [("--", "freshness not checked: fieldbook binary not found")]
     if fb["state"] == "outdated":
         return rows + [("WARN", "fieldbook is outdated, rebuild it (it has no `doctor --json`, so memory stays in %s)" % rel)]
+    if fb["state"] == "timeout":
+        return rows + [("--", "freshness not checked: `fieldbook doctor --json` did not answer within %d s" % memory.DOCTOR_TIMEOUT)]
     if rel == memory.LEGACY_STORE:
         rows.append(("--", "memory is still in .fieldbook/; fieldbook moves it at the next session start or `harness init`"))
     if fb["state"] == "uninitialized":
@@ -478,6 +497,18 @@ def memory_lines(root, state, fb):
     if fb["hooks"]:
         rows.append(("ok" if fb["hooks"].count(" ok") == fb["hooks"].count(",") + 1 else "--", "fieldbook hooks: " + fb["hooks"]))
     return rows
+
+
+def git_version_line():
+    """git 2.28 added the reference-transaction hook the commit gate uses to see branch moves."""
+    r = gitsafe.run(Path.home(), "--version", harden=False)
+    found = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", r.stdout) if r is not None and r.returncode == 0 else None
+    if found is None:
+        return "  WARN git did not report its version; the commit gate needs git 2.28 or later"
+    version = found.group(0)
+    if (int(found.group(1)), int(found.group(2))) < (2, 28):
+        return "  WARN git %s is older than 2.28, so the commit gate's reference-transaction hook never runs; update git" % version
+    return "  ok   git %s" % version
 
 
 def run(cwd):
@@ -531,7 +562,7 @@ def run(cwd):
             block = text.split(generate.BEGIN, 1)[1].split(generate.END, 1)[0]
             row("  of which generated block (%s mode)" % mode, tokens(block), caps.get("project_block"))
         else:
-            excluded = project.is_excluded(root, project.load_excludes(SHARED / "harness-exclude"), skip_file=False) \
+            excluded = project.is_excluded(root, project.engine_excludes(SHARED), skip_file=False) \
                 or generate.skip_file_holds(root)
             reason = ("excluded" if excluded else "you removed it; `harness init` brings it back" if state.get("removed")
                       else state.get("blocked") or "not set up yet")
@@ -593,19 +624,25 @@ def run(cwd):
         same = tree_hash(src) == tree_hash(current.resolve(), installed=True)
         failed = failed or not same
         lines.append("  %-4s installed copy %s %s" % ("ok" if same else "DIFF", "matches" if same else "differs from", src))
-        installed = _read_home(SHARED / "installed-commit").strip()
-        if installed == "uncommitted":
-            lines.append("       installed from uncommitted changes, so automatic updates are off until a clean ./install.sh")
-        elif not same:
-            lines.append("       run ./install.sh. A commit you make here on the installed branch is installed at the next")
-            lines.append("       session start; commits that arrive by pull or merge are not, until you run ./install.sh")
+        if not same:
+            lines.append("       run ./install.sh there; nothing installs on its own (a session start only says so)")
     claude = (Path.home() / ".claude").is_dir()
     if not claude:
         lines.append("  --   Claude Code is not installed (~/.claude missing); its hooks were not set up")
     for name, problem in (_hooks_registered().items() if claude else ()):
         failed = failed or bool(problem)
         lines.append("  %-4s Claude Code hook %s%s" % ("ok" if not problem else "MISS", name, " (%s)" % problem if problem else ""))
+    clashes = [name for name in CLAUDE_BUILTINS if os.path.lexists(Path.home() / ".claude" / "commands" / (name + ".md"))]
+    if clashes:
+        lines.append("  WARN ~/.claude/commands holds %s, named like Claude Code's own; rename or delete %s" % (
+            ", ".join("/" + n for n in clashes), "it" if len(clashes) == 1 else "them"))
+    pending = project.pending_excludes(SHARED)
+    if pending:
+        lines.append("  WARN %d harness-exclude line%s not confirmed, so the commit gate still checks %s: run "
+                     "`harness confirm` in your terminal" % (len(pending), "" if len(pending) == 1 else "s",
+                                                             "it" if len(pending) == 1 else "them"))
     # The git and shell layers are reported, not failed on: you may have chosen to leave them out.
+    lines.append(git_version_line())
     template = Path.home() / ".git-templates" / "hooks"
     missing = [h for h in GIT_HOOKS if not os.access(template / h, os.X_OK)]
     note = " (missing in ~/.git-templates/hooks: %s; new repos get no hooks)" % ", ".join(missing) if missing else ""

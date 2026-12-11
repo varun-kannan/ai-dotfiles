@@ -256,10 +256,10 @@ class Router(Sandbox):
 
 class Tools(Sandbox):
     def test_loader_and_scanner_self_tests(self):
-        for cmd in ([sys.executable, str(ROOT / "bin" / "context-manager.py"), "--self-test"],
-                    [sys.executable, str(ROOT / "bin" / "content-hygiene"), "--self-test"]):
-            r = subprocess.run(cmd, capture_output=True, text=True)
-            self.assertEqual(r.returncode, 0, r.stdout[-600:] + r.stderr)
+        # The scanner's cases moved to test_hygiene_cases.py; the loader keeps its built-in ones.
+        r = subprocess.run([sys.executable, str(ROOT / "bin" / "context-manager.py"), "--self-test"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout[-600:] + r.stderr)
 
     def test_loader_survives_a_hostile_project_config(self):
         root = make(self.docs / "cfg", {"package.json": "{}"})

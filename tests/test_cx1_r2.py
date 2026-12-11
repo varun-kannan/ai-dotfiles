@@ -132,6 +132,11 @@ class RepoHookPath(Sandbox):
         self.assertIn("reference-transaction, pre-push", doctor.repo_hook_manager_warning(self.repo))
         for name in ("reference-transaction", "pre-push"):
             (self.repo / ".husky" / name).write_text("~/.git-templates/hooks/%s \"$@\"\n" % name)
+        # U6-4: husky runs .husky/<name> only through its stub in .husky/_, and makes none for
+        # reference-transaction, so that one chain alone never runs.
+        (self.repo / ".husky" / "_" / "pre-push").write_text("#!/bin/sh\n. \"$(dirname \"$0\")/h\"\n")
+        self.assertIn("reference-transaction (", doctor.repo_hook_manager_warning(self.repo))
+        (self.repo / ".husky" / "_" / "reference-transaction").write_text("~/.git-templates/hooks/reference-transaction\n")
         self.assertIsNone(doctor.repo_hook_manager_warning(self.repo))
 
     def test_engine_hook_in_place_is_quiet_even_with_a_lefthook_config(self):
@@ -195,5 +200,8 @@ class RepoHookSessionLine(HookCase):
         self.assertLessEqual(tokens(lines[0]), 60)
 
     def test_session_start_is_quiet_when_the_engine_hook_runs(self):
-        shutil.copy(ENGINE_PRE_COMMIT, self.repo / ".git" / "hooks" / "pre-commit")
+        # Every engine hook, as install.sh puts them: one alone is a partly hooked repo, which
+        # SessionStart now names (G1-12).
+        for hook in ENGINE_PRE_COMMIT.parent.iterdir():
+            shutil.copy(hook, self.repo / ".git" / "hooks" / hook.name)
         self.assertNotIn("Git hook warning", self.session_text("quiet"))
