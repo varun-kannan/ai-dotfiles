@@ -25,4 +25,4 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
         run: |
           git diff -z --name-only --diff-filter=d "origin/$BASE_REF...HEAD" \
-            | xargs -0 -r python3 .github/ai-dotfiles/content-hygiene
+            | xargs -0 -r python3 .github/ai-dotfiles/content-hygiene --

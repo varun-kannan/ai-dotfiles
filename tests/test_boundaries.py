@@ -1503,7 +1503,7 @@ class RoundThreeSecurity(Sandbox):
         self.assertFalse(generate._fresh_init(root))
 
     def test_ignore_rules_that_show_any_engine_file_mean_skip(self):
-        root = git_init(self.docs / "partial-unignore", files={"package.json": "{}", ".gitignore": "!.harness/context.md\n.harness/AGENTS.md\n"})
+        root = git_init(self.docs / "partial-unignore", files={"package.json": "{}", ".gitignore": "!.harness/\n.harness/AGENTS.md\n"})
         commit_all(root)
         r = generate.auto(root, "session")
         self.assertEqual(r["action"], "skipped")

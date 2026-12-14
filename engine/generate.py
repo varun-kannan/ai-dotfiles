@@ -56,17 +56,15 @@ CHANGELOG_TEMPLATE = "# Harness changelog\n\nSetup and updates made automaticall
 CHANGELOG_LINE = re.compile(r"^- \d{4}-\d{2}-\d{2} (setup \(|update: |retired: )")
 EXCLUDE_MARK ="# ai-dotfiles (local harness)"
 EXCLUDE_END = "# end ai-dotfiles"
-# Only the engine's own files, never .harness/ as a whole: a bank a team commits must still show
-# new files in git status. "**/" matches a project in a folder below the repository's top.
-LOCAL_EXCLUDES = tuple("**/.harness/" + n for n in ("AGENTS.md", "CHANGELOG.md", "decisions.md", "config.json", "context.md",
-                                                     "README.md", ".gitignore", "index", "profile.md", "architecture",
-                                                     "api", "reviews", "qc", "security")) + ("CLAUDE.local.md", ".harness-skip")
+LOCAL_EXCLUDES = (".harness/", "CLAUDE.local.md", ".harness-skip")
 # What local setup writes, and the config it would read as yours: tracked, any of these stops it.
 LOCAL_WRITES = (".harness/AGENTS.md", ".harness/CHANGELOG.md", ".harness/decisions.md", ".harness/context.md",
                 ".harness/README.md", ".harness/config.json", "CLAUDE.local.md")
-MEMORY_EXCLUDE = "**/.harness/memory"
+# Where git tracks files under .harness/ (a bank the team commits), .harness/ as a whole would
+# hide the team's new files: only what local setup writes is listed. "**/" matches a project in a
+# folder below the repository's top.
+FILE_EXCLUDES = tuple("**/" + r for r in LOCAL_WRITES if r.startswith(".harness/")) + ("**/.harness/.gitignore",)
 TEAM_EXCLUDES = ("**/.harness/CHANGELOG.md", "**/.harness/config.json")
-OLD_EXCLUDE = ".harness/"     # what earlier releases listed; rewritten to the lines above
 AREA_RULES = tuple(".claude/rules/%s.md" % a for a in context.AREAS)
 # An area rule's info/exclude line: anchored at the repository's top, because a pattern with a
 # slash in it is matched from there, and the project may be a folder below it.
@@ -938,6 +936,15 @@ def _scan_tracked(root, rels):
     return {rel: rel not in pending for rel in rels}
 
 
+def _tracked_itself(root, rel):
+    """True when git tracks rel as one entry (a file, a link, a submodule) and not only paths below
+    it, or cannot say. A submodule not checked out leaves an empty folder that looks plain."""
+    r = gitsafe.run(root, "ls-files", "-z", "--", ":(icase)" + rel)
+    if r is None or r.returncode != 0:
+        return True
+    return any(_fold(p) == _fold(rel) for p in r.stdout.split("\0"))
+
+
 def _fold(name):
     return unicodedata.normalize("NFKC", unicodedata.normalize("NFKC", name).casefold())
 
@@ -1067,13 +1074,22 @@ def _exclude_file(root):
 
 def _local_excludes(root, state):
     """The entries local mode lists in info/exclude. A CLAUDE.local.md that came with the folder
-    is not the engine's to hide: it showed in git status before the engine arrived, and still does.
-    A bank of yours stays on this machine; one git tracks is the team's, and its new files must show."""
+    is not the engine's to hide: it showed in git status before the engine arrived, and still does."""
     entries = tuple(e for e in LOCAL_EXCLUDES if e != "CLAUDE.local.md" or not state.get("shipped_claude_local"))
-    return entries if _tracked_any(root, ".harness/memory") else entries + (MEMORY_EXCLUDE,)
+    if not _tracked_any(root, ".harness"):
+        return entries
+    # A tracked .harness/.gitignore is left alone, so it is not one of the files written here.
+    files = tuple(e for e in FILE_EXCLUDES if e != "**/.harness/.gitignore" or not _tracked_any(root, ".harness/.gitignore"))
+    return files + entries[1:]
 
 
-def _hide_locally(root, entries=LOCAL_EXCLUDES, drop=(OLD_EXCLUDE,)):
+def _excludes_to_drop(entries):
+    """The engine's .harness lines that entries no longer list: the block follows git starting or
+    stopping to track files under .harness/."""
+    return tuple(e for e in LOCAL_EXCLUDES[:1] + FILE_EXCLUDES if e not in entries)
+
+
+def _hide_locally(root, entries=LOCAL_EXCLUDES, drop=()):
     """List the local-mode files in info/exclude, inside a marked block, and take the lines in drop
     out of that block (lines of yours outside it stay). False when that is not possible."""
     target = _exclude_file(root)
@@ -1129,7 +1145,7 @@ def _unhide(root, keep=()):
             if lines[i] == EXCLUDE_MARK:
                 i += 1
                 held = []
-                while i < len(lines) and (lines[i] in LOCAL_EXCLUDES + TEAM_EXCLUDES + (MEMORY_EXCLUDE, OLD_EXCLUDE) or AREA_EXCLUDE.match(lines[i])
+                while i < len(lines) and (lines[i] in LOCAL_EXCLUDES + FILE_EXCLUDES or AREA_EXCLUDE.match(lines[i])
                                           or SKILL_EXCLUDE.match(lines[i])):
                     if lines[i] in keep:
                         held.append(lines[i])
@@ -1536,8 +1552,9 @@ def _mtime(path):
         return None
 
 
-def _retire(root, mode, notes):
-    """Leaving a mode: remove what that mode wrote, unless git tracks it (then say so instead)."""
+def _retire(root, mode, notes, unhide=True):
+    """Leaving a mode: remove what that mode wrote, unless git tracks it (then say so instead).
+    unhide=False keeps the engine's info/exclude lines, so what they hide does not start to show."""
     target, importer = _paths(root, mode)
     for path, begin, end in ((target, BEGIN, END), (importer, IMPORT_BEGIN, IMPORT_END)):
         rel = str(path.relative_to(root))
@@ -1550,7 +1567,7 @@ def _retire(root, mode, notes):
             remove_block(root, path, begin, end)
         except (safefs.Unsafe, OSError):
             notes.append("could not clean %s" % rel)
-    if mode != "full":
+    if mode != "full" and unhide:
         # Your own CLAUDE.local.md (or .harness-skip) stays out of git after the switch.
         _unhide(root, keep=[n for n in ("CLAUDE.local.md", ".harness-skip") if os.path.lexists(root / n)])
 
@@ -1859,7 +1876,8 @@ def _setup(root, trigger, force, refresh=False):
             # Only the files local setup writes: a bank or other files a team committed under .harness/ do
             # not stop it. .harness/.gitignore is left alone when tracked (see below), .harness-skip never written.
             # A tracked .harness that is not a plain folder (a link, a file, a submodule) still stops it.
-            plain = safefs.is_dir(root, root / ".harness") and not os.path.lexists(root / ".harness" / ".git")
+            plain = safefs.is_dir(root, root / ".harness") and not os.path.lexists(root / ".harness" / ".git") \
+                and not (_tracked_any(root, ".harness") and _tracked_itself(root, ".harness"))
             for rel in LOCAL_WRITES + (() if plain else (".harness",)):
                 if _tracked_any(root, rel):
                     return stop("skipped", "%s is tracked by git, so local setup would change a tracked file; the engine leaves "
@@ -1872,11 +1890,13 @@ def _setup(root, trigger, force, refresh=False):
             elif not (state.get("setup") and state.get("mode") == "local") \
                     and "CLAUDE.local.md" not in state.get("imports_added", []):
                 state["shipped_claude_local"] = True
-            if not _hide_locally(root, _local_excludes(root, state),
-                                 (OLD_EXCLUDE, MEMORY_EXCLUDE) if _tracked_any(root, ".harness/memory") else (OLD_EXCLUDE,)):
+            excludes = _local_excludes(root, state)
+            if not _hide_locally(root, excludes, _excludes_to_drop(excludes)):
                 return stop("skipped", "cannot list local files in this checkout's info/exclude; skipped so nothing shows as a change",
                             blocked="skipped")
             ours = list(LOCAL_WRITES) + [".harness-skip"]
+            if not _tracked_any(root, ".harness/.gitignore"):
+                ours.append(".harness/.gitignore")
             if state.get("shipped_claude_local"):
                 ours.remove("CLAUDE.local.md")
             hidden = _ignored(root, ours)
@@ -1931,7 +1951,7 @@ def _setup(root, trigger, force, refresh=False):
             # The engine took that import out itself: a later return to the mode is no opt-out.
             state["imports_retired"] = sorted(set(state.get("imports_retired", [])) | {_paths(root, state["mode"])[1].name})
         # After the retire above, which takes the engine's exclude lines out.
-        if mode == "team" and not _hide_locally(root, TEAM_EXCLUDES):
+        if mode == "team" and not _hide_locally(root, TEAM_EXCLUDES, _excludes_to_drop(TEAM_EXCLUDES)):
             return stop("skipped", "cannot list the engine's machine-only files in this checkout's info/exclude; skipped "
                         "so nothing shows as a change", blocked="skipped")
         if mode == "full" and git and _hand_bank(root):
@@ -2181,7 +2201,8 @@ def _retire_if_set_up(folder):
             return False
         notes = []
         mode = state.get("mode", "full")
-        _retire(folder, mode, notes)
+        # A team repository: an automatic run changes nothing it shows, and writes nothing there.
+        _retire(folder, mode, notes, unhide=mode != "team")
         try:
             if mode == "local":
                 # Someone else's repository: take the engine's files out, and keep whatever
@@ -2195,9 +2216,10 @@ def _retire_if_set_up(folder):
                     _hide_locally(folder, _local_excludes(folder, state))
             else:
                 _drop_generated(folder, keep_tracked=True)
-                _append(folder, folder / ".harness" / "CHANGELOG.md", CHANGELOG_TEMPLATE,
-                        "- %s retired: this folder is no longer a single project%s"
-                        % (time.strftime("%Y-%m-%d"), "".join("; " + n for n in notes)))
+                if mode == "full":
+                    _append(folder, folder / ".harness" / "CHANGELOG.md", CHANGELOG_TEMPLATE,
+                            "- %s retired: this folder is no longer a single project%s"
+                            % (time.strftime("%Y-%m-%d"), "".join("; " + n for n in notes)))
         except (safefs.Unsafe, OSError):
             pass
         try:
@@ -2348,7 +2370,8 @@ def _remove(root):
             pass
         if local:
             # The opt-out file, and what of yours is left, stay hidden; the area rule and skill lines go.
-            _unhide(root, keep=[e for e in LOCAL_EXCLUDES + (MEMORY_EXCLUDE,) if os.path.lexists(root / e.replace("**/", ""))])
+            _unhide(root, keep=[e for e in LOCAL_EXCLUDES + FILE_EXCLUDES
+                                if os.path.lexists(root / e.replace("**/", "").rstrip("/"))])
     elif not any(os.path.lexists(root / n) for n in (".harness", "CLAUDE.local.md")):
         _unhide(root)
     return done + ["FAILED: " + f for f in failed]

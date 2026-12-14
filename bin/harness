@@ -445,18 +445,23 @@ def main(argv):
                         for x in done) or "nothing to remove")
         return 1 if any(x.startswith("FAILED") for x in done) else 0
     if cmd in ("team", "unteam"):
+        # Team mode commits files others pull, so like trust it is the owner's decision; the
+        # commit gate holds it in a Claude Code session and this refuses it anywhere else.
+        ok, why = review.owner_terminal()
+        if not ok:
+            print("harness %s: only the owner may run this, in a terminal, and %s" % (cmd, why), file=sys.stderr)
+            return 3
         repo = project.enclosing_repo(root)
         if repo is None:
             print("harness: %s is not in a git repository; team mode is for a repository the team shares" % root, file=sys.stderr)
             return 3
+        if (options.get("--ci") or options.get("--refresh")) and not generate.is_team(root):
+            print("harness: %s is not a team repository; run `harness team` first" % root, file=sys.stderr)
+            return 3
         if options.get("--ci"):
-            return team_ci(root)
+            return team_ci(repo)          # .github/ is read at the repository's top
         repo = project.trust_target(root, repo)
-        if options.get("--refresh"):
-            if not generate.is_team(root):
-                print("harness: %s is not a team repository; run `harness team` first" % root, file=sys.stderr)
-                return 3
-        else:
+        if not options.get("--refresh"):
             changed = generate.trust(repo, "team") if cmd == "team" else generate.untrust(repo, "team")
             word = "a team repository" if cmd == "team" else "not a team repository"
             print("%s: %s" % ("now " + word if changed else "already " + word, repo))

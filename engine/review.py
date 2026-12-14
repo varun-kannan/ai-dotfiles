@@ -1992,7 +1992,7 @@ VARIABLE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]
 # OWNER_GLOBAL acts beyond one repository (the gate's own switches and records, where the gate
 # lives, a fake terminal) and holds even in an excluded repository; OWNER_LOCAL is about the
 # repository the command works in. gate-excluded may only be asked, with no argument but --cached.
-OWNER_GLOBAL = (r"harness-exclude|harness\.off|\.ai-rules/trusted|\bharness\s+(?:un)?trust\b|AI_GATE_BYPASS"
+OWNER_GLOBAL = (r"harness-exclude|harness\.off|\.ai-rules/(?:trusted|team\b)|\bharness\s+(?:un)?(?:trust|team)\b|AI_GATE_BYPASS"
                 r"|\b(?:AI_RULES_HOME|GIT_EXEC_PATH)[ \t]*=|\b(?:export|declare|typeset|readonly|local|unset|env)\b[^;&|\n]*\b(?:AI_RULES_HOME|GIT_EXEC_PATH)\b"
                 r"|\bopenpty\b|\bforkpty\b|\bimport\s+pty\b|\bpty\.spawn\b|\bnode-pty\b")
 OWNER_LOCAL = r"\breview\b.*--(?:accept|repair)|review-ledger|repair-ledger|ai-dotfiles-(?:approved|pushed)"
@@ -3573,7 +3573,7 @@ def _without_data(command, echo=False):
 
 def owner_only(command, cwd=None, local=True):
     """The hold-back message for a command that takes a decision only the owner makes, else None:
-    accepting findings, the ledger, harness trust, harness-exclude, harness.off, AI_GATE_BYPASS,
+    accepting findings, the ledger, harness trust, harness team, harness-exclude, harness.off, AI_GATE_BYPASS,
     AI_RULES_HOME, gate-excluded with arguments, any setting that moves git's hooks
     (core.hooksPath, --template, init.templateDir), a write of any kind (a redirection, cp, mv,
     find -delete or -exec, an interpreter...) that names or reaches the owner's setup
@@ -3665,7 +3665,7 @@ def owner_only(command, cwd=None, local=True):
             "GIT_CONFIG_*, AI_RULES_HOME, --template, init.templateDir, git push --no-verify), write to the owner's "
             "setup (~/.ai-rules, Claude Code's settings and hooks, ~/.git-templates, the global git config) or to a "
             "git folder's config, hooks or gate records, fake or open a terminal, or change which repositories the "
-            "commit gate trusts or leaves out (harness review --accept, harness trust, harness-exclude, harness.off, "
+            "commit gate trusts or leaves out (harness review --accept, harness trust, harness team, harness-exclude, harness.off, "
             "gate-excluded, AI_GATE_BYPASS). Ask the owner to run it themselves in a terminal. To lift a block "
             "yourself, fix the finding and review again with /precommit." % _plain(what.strip(), 80))
 
@@ -4401,8 +4401,8 @@ _HOME_OWNER = {}
 
 def _home_owner_paths():
     """Real paths of the owner's own setup that decides which checks run or what runs as the
-    owner: the whole shared folder (the gate's code, its releases, harness-exclude, trusted, the
-    ledger copies), Claude Code's settings, hooks, agents, commands and session environment, the
+    owner: the whole shared folder (the gate's code, its releases, harness-exclude, trusted, team,
+    the ledger copies), Claude Code's settings, hooks, agents, commands and session environment, the
     shell startup files, fieldbook's program, the git hook templates and the global git config."""
     home = os.path.expanduser("~")
     xdg = os.environ.get("XDG_CONFIG_HOME") or os.path.join(home, ".config")
@@ -4518,7 +4518,7 @@ def _git_dir_part(real):
 
 def owner_file(path, project_settings=True):
     """True for a file only the owner changes, links followed: anything under ~/.ai-rules (the
-    gate's code and releases, harness-exclude, trusted, harness.off, the ledger copies), Claude
+    gate's code and releases, harness-exclude, trusted, team, harness.off, the ledger copies), Claude
     Code's settings*.json, ~/.claude.json, hooks, agents, commands and session-env, the shell
     startup files, ~/.fieldbook/bin, ~/.git-templates, the global and XDG git config, in any git
     folder its config, its hooks and the gate's own files (the review ledger, the approved tree,

@@ -2,13 +2,15 @@
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+from unittest import mock
 
-from helpers import ROOT, Sandbox, commit_all, git, git_init, make
-from engine import context, doctor, generate
+from helpers import ME, ROOT, Sandbox, commit_all, git, git_init, make, owner_run
+from engine import context, doctor, generate, review
 
 HARNESS = ROOT / "bin" / "harness"
 INTEGRATE = Path("/Users/varun/Documents/ai-dotfiles/.worktrees/integrate")
@@ -27,6 +29,11 @@ class TeamMode(Sandbox):
         return subprocess.run([sys.executable, str(HARNESS), *map(str, args)], capture_output=True, text=True,
                               env=dict(os.environ), timeout=60)
 
+    def owner(self, *args):
+        """bin/harness as the owner runs it, in a terminal outside Claude Code; output is the one terminal stream."""
+        command = " ".join(shlex.quote(str(a)) for a in [sys.executable, HARNESS, *args])
+        return owner_run(command, self.tmp, dict(os.environ), timeout=60)
+
     def team_repo(self, name="team", files=None):
         """A shared repository with a hand-written bank committed under .harness/memory/bank/."""
         self.link_shared()
@@ -38,7 +45,7 @@ class TeamMode(Sandbox):
         return repo
 
     def refresh(self, repo):
-        r = self.harness("team", "--refresh", repo)
+        r = self.owner("team", "--refresh", repo)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         return r.stdout
 
@@ -56,13 +63,15 @@ class TeamMode(Sandbox):
         self.assertEqual((result["action"], result["mode"]), ("setup", "local"), result)
         self.assertTrue((repo / ".harness" / "context.md").is_file())
         self.assertEqual(self.status(repo), "")
-        make(repo, {".harness/memory/bank/08-new.md": "# New\n"})
-        self.assertEqual(self.status(repo), "?? .harness/memory/bank/08-new.md\n")
+        make(repo, {".harness/memory/bank/08-new.md": "# New\n", ".harness/architecture/new.md": "# New\n",
+                    ".harness/profile.md": "# Profile\n"})
+        self.assertEqual(self.status(repo), "?? .harness/architecture/\n?? .harness/memory/bank/08-new.md\n"
+                                            "?? .harness/profile.md\n")
 
     # 2
     def test_team_mode_lists_the_bank_and_its_decisions_and_pitfalls(self):
         repo = self.team_repo()
-        r = self.harness("team", repo)
+        r = self.owner("team", repo)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("(team mode)", r.stdout)
         text = (repo / ".harness" / "context.md").read_text()
@@ -102,7 +111,7 @@ class TeamMode(Sandbox):
     # 5
     def test_committed_files_carry_no_machine_paths_and_auto_runs_change_nothing(self):
         repo = self.team_repo()
-        self.assertEqual(self.harness("team", repo).returncode, 0)
+        self.assertEqual(self.owner("team", repo).returncode, 0)
         commit_all(repo)
         self.assertEqual(self.status(repo), "")
         tracked = self.tracked(repo)
@@ -125,7 +134,7 @@ class TeamMode(Sandbox):
     # 6
     def test_fresh_clone_resolves_every_link_without_ai_dotfiles(self):
         repo = self.team_repo()
-        self.assertEqual(self.harness("team", repo).returncode, 0)
+        self.assertEqual(self.owner("team", repo).returncode, 0)
         commit_all(repo)
         clone = self.tmp / "clone"
         subprocess.run(["git", "clone", "-q", str(repo), str(clone)], check=True, capture_output=True)
@@ -152,7 +161,7 @@ class TeamMode(Sandbox):
                 self.assertIn(line, decisions.read_text())
                 self.assertIn("?? .harness/decisions.md", self.status(repo))
             else:
-                self.assertEqual(self.harness("team", repo).returncode, 0)
+                self.assertEqual(self.owner("team", repo).returncode, 0)
                 self.assertFalse(decisions.exists())
                 bank = (repo / ".harness/memory/bank/03-decision-log.md").read_text()
                 self.assertTrue(bank.startswith(BANK["03-decision-log.md"]), bank)
@@ -161,7 +170,7 @@ class TeamMode(Sandbox):
     # 8
     def test_second_refresh_changes_nothing(self):
         repo = self.team_repo()
-        self.assertEqual(self.harness("team", repo).returncode, 0)
+        self.assertEqual(self.owner("team", repo).returncode, 0)
         before = self.snapshot(repo)
         self.refresh(repo)
         self.assertEqual(self.snapshot(repo), before)
@@ -169,7 +178,7 @@ class TeamMode(Sandbox):
     # 9
     def test_hand_edited_committed_file_is_kept_and_reported(self):
         repo = self.team_repo()
-        self.assertEqual(self.harness("team", repo).returncode, 0)
+        self.assertEqual(self.owner("team", repo).returncode, 0)
         ctx = repo / ".harness" / "context.md"
         edited = ctx.read_text().replace(context.CONTEXT_MARK + "\n", "") + "\nOur own note.\n"
         ctx.write_text(edited)
@@ -182,19 +191,34 @@ class TeamMode(Sandbox):
         self.assertIn(".harness/context.md is not the engine's", out)
 
     # 10
-    def test_old_exclude_block_is_narrowed_and_lines_around_it_kept(self):
+    def test_old_exclude_block_follows_whether_git_tracks_harness_and_lines_around_it_kept(self):
         repo = git_init(self.docs / "old", files={"package.json": "{}"})
         exclude = repo / ".git" / "info" / "exclude"
         exclude.parent.mkdir(exist_ok=True)
-        exclude.write_text("mine/\n%s\n.harness/\nCLAUDE.local.md\n.harness-skip\n%s\n.harness/\nlast\n"
-                           % (generate.EXCLUDE_MARK, generate.EXCLUDE_END))
+        old = ("mine/\n%s\n.harness/\nCLAUDE.local.md\n.harness-skip\n%s\nother/\nlast\n"
+               % (generate.EXCLUDE_MARK, generate.EXCLUDE_END))
+        exclude.write_text(old)
+        # Lines for the skills the engine writes come and go with the project; the rest is compared.
+        files = lambda: [l for l in exclude.read_text().split("\n") if not generate.SKILL_EXCLUDE.match(l)]
         generate.setup(repo, "manual")
-        lines = exclude.read_text().split("\n")
-        start, end = lines.index(generate.EXCLUDE_MARK), lines.index(generate.EXCLUDE_END)
-        self.assertEqual(lines[:start], ["mine/"])
-        self.assertEqual(lines[end + 1:], [".harness/", "last", ""])
-        self.assertNotIn(".harness/", lines[start:end])
-        self.assertIn("**/.harness/AGENTS.md", lines[start:end])
+        self.assertEqual(files(), old.split("\n"))
+
+        def block():
+            lines = files()
+            start, end = lines.index(generate.EXCLUDE_MARK), lines.index(generate.EXCLUDE_END)
+            self.assertEqual(lines[:start], ["mine/"])
+            self.assertEqual(lines[end + 1:], ["other/", "last", ""])
+            return lines[start + 1:end]
+
+        make(repo, {".harness/memory/bank/01-a.md": "# A\n"})
+        git(repo, "add", "-f", "--", ".harness/memory/bank/01-a.md")
+        commit_all(repo)
+        generate.setup(repo, "manual")
+        self.assertEqual(sorted(block()), sorted(generate.FILE_EXCLUDES + ("CLAUDE.local.md", ".harness-skip")))
+        git(repo, "rm", "-q", "--cached", "--", ".harness/memory/bank/01-a.md")
+        git(repo, "-c", "user.name=x", "-c", "user.email=" + ME, "commit", "-q", "-m", "c")
+        generate.setup(repo, "manual")
+        self.assertEqual(block(), ["CLAUDE.local.md", ".harness-skip", ".harness/"])
 
     # 11
     def test_existing_layouts_give_the_same_context_as_before(self):
@@ -244,17 +268,67 @@ class TeamMode(Sandbox):
 
     def test_ci_template_runs_the_copied_scanners(self):
         repo = self.team_repo()
-        r = self.harness("team", "--ci", repo)
+        r = self.owner("team", "--ci", repo)
+        self.assertEqual(r.returncode, 3, r.stdout)
+        self.assertIn("not a team repository", r.stdout)
+        self.assertFalse((repo / ".github").exists())
+        self.assertEqual(self.owner("team", repo).returncode, 0)
+        r = self.owner("team", "--ci", repo / "lib")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse((repo / "lib" / ".github").exists())
         workflow = (repo / ".github/workflows/ai-dotfiles-checks.yml").read_text()
         for uses in re.findall(r"uses: (\S+)", workflow):
             self.assertRegex(uses, r"@[0-9a-f]{40}$")
+        self.assertIn(".github/ai-dotfiles/content-hygiene --\n", workflow)
         conflict = "a\n" + "<" * 7 + " ours\nb\n" + "=" * 7 + "\nc\n" + ">" * 7 + " theirs\n"
-        make(repo, {"clean.py": "x = 1\n", "conflict.py": conflict, "hidden.py": "x = 1  # a" + chr(0x200B) + "b\n"})
+        make(repo, {"clean.py": "x = 1\n", "conflict.py": conflict, "hidden.py": "x = 1  # a" + chr(0x200B) + "b\n",
+                    "-x.py": "x = 1\n"})
         gate = [sys.executable, ".github/ai-dotfiles/commit-gate", "--root", ".", "--"]
-        hygiene = [sys.executable, ".github/ai-dotfiles/content-hygiene"]
+        hygiene = [sys.executable, ".github/ai-dotfiles/content-hygiene", "--"]
         for cmd, rc in ((gate + ["clean.py"], 0), (gate + ["conflict.py"], 1), (hygiene + ["clean.py"], 0),
-                        (hygiene + ["hidden.py"], 1)):
+                        (hygiene + ["hidden.py"], 1), (hygiene + ["-x.py"], 0)):
             run = subprocess.run(cmd, cwd=str(repo), capture_output=True, text=True, timeout=60)
             self.assertEqual(run.returncode, rc, (cmd, run.stdout, run.stderr))
-        self.assertIn("current", self.harness("team", "--ci", repo).stdout)
+        self.assertIn("current", self.owner("team", "--ci", repo).stdout)
+
+    def test_team_is_the_owners_decision(self):
+        for command in ("harness team .", "harness unteam /x", "harness team --refresh", "~/bin/harness team --ci",
+                        "echo /x >> ~/.ai-rules/team", "cp list ~/.ai-rules/team"):
+            self.assertIsNotNone(review.owner_only(command), command)
+        repo = self.team_repo()
+        plain = {k: v for k, v in os.environ.items() if not k.startswith("CLAUDE")}
+        for env in (plain, dict(plain, CLAUDECODE="1")):
+            for args in (("team", repo), ("unteam", repo), ("team", "--refresh", repo), ("team", "--ci", repo)):
+                r = subprocess.run([sys.executable, str(HARNESS), *map(str, args)], capture_output=True, text=True,
+                                   env=env, stdin=subprocess.DEVNULL, start_new_session=True, timeout=60)
+                self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+                self.assertIn("only the owner may run this, in a terminal", r.stderr)
+        self.assertFalse(generate.is_team(repo))
+        self.assertFalse((self.shared / "team").exists())
+        self.assertEqual(self.status(repo), "")
+
+    def test_submodule_not_checked_out_at_harness_stops_local_setup(self):
+        repo = git_init(self.docs / "sub", files={"package.json": "{}"})
+        git(repo, "update-index", "--add", "--cacheinfo", "160000,%s,.harness" % ("1" * 40))
+        git(repo, "-c", "user.name=x", "-c", "user.email=" + ME, "commit", "-q", "-m", "c")
+        (repo / ".harness").mkdir()
+        result = generate.setup(repo, "manual")
+        self.assertEqual(result["action"], "skipped", result)
+        self.assertEqual(os.listdir(repo / ".harness"), [])
+
+    def test_repository_rules_that_show_harness_gitignore_stop_local_setup(self):
+        repo = self.team_repo(files=dict(FLUTTER, **{".gitignore": "!.harness/.gitignore\n"}))
+        result = generate.setup(repo, "manual")
+        self.assertEqual(result["action"], "skipped", result)
+        self.assertEqual(self.status(repo), "")
+
+    def test_automatic_retire_of_a_team_folder_changes_nothing_it_shows(self):
+        repo = self.team_repo()
+        self.assertEqual(self.owner("team", repo).returncode, 0)
+        commit_all(repo)
+        exclude, log = repo / ".git" / "info" / "exclude", repo / ".harness" / "CHANGELOG.md"
+        before = (exclude.read_text(), log.read_bytes())
+        with mock.patch.object(generate.project, "locate", return_value=(self.docs, "a folder of projects")):
+            self.assertTrue(generate._retire_if_set_up(repo))
+        self.assertEqual((exclude.read_text(), log.read_bytes()), before)
+        self.assertEqual(self.status(repo), "")
