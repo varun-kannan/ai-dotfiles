@@ -68,6 +68,12 @@ class TeamMode(Sandbox):
         self.assertEqual(self.status(repo), "?? .harness/architecture/\n?? .harness/memory/bank/08-new.md\n"
                                             "?? .harness/profile.md\n")
 
+    def test_review_stamps_stay_hidden_beside_a_committed_bank(self):
+        repo = self.team_repo()
+        generate.setup(repo, "manual")
+        make(repo, {".harness/reviews/s.json": "{}\n", ".harness/qc/s.md": "x\n", ".harness/security/s.md": "x\n"})
+        self.assertEqual(self.status(repo), "")
+
     # 2
     def test_team_mode_lists_the_bank_and_its_decisions_and_pitfalls(self):
         repo = self.team_repo()

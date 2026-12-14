@@ -63,7 +63,9 @@ LOCAL_WRITES = (".harness/AGENTS.md", ".harness/CHANGELOG.md", ".harness/decisio
 # Where git tracks files under .harness/ (a bank the team commits), .harness/ as a whole would
 # hide the team's new files: only what local setup writes is listed. "**/" matches a project in a
 # folder below the repository's top.
-FILE_EXCLUDES = tuple("**/" + r for r in LOCAL_WRITES if r.startswith(".harness/")) + ("**/.harness/.gitignore",)
+# Review stamps are listed too: a tracked .harness/.gitignore the engine leaves alone may not name them.
+FILE_EXCLUDES = tuple("**/" + r for r in LOCAL_WRITES if r.startswith(".harness/")) + tuple(
+    "**/.harness/" + n for n in (".gitignore", "reviews", "qc", "security"))
 TEAM_EXCLUDES = ("**/.harness/CHANGELOG.md", "**/.harness/config.json")
 AREA_RULES = tuple(".claude/rules/%s.md" % a for a in context.AREAS)
 # An area rule's info/exclude line: anchored at the repository's top, because a pattern with a
