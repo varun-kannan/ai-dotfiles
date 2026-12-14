@@ -39,7 +39,7 @@ class ShippedClaudeLocal(Sandbox):
         self.assertEqual((r["action"], r.get("mode")), ("setup", "local"), r)
         self.assertEqual((root / "CLAUDE.local.md").read_text(encoding="utf-8"), "their notes\n")
         self.assertNotIn("CLAUDE.local.md", _exclude(root))
-        self.assertIn(".harness/", _exclude(root))
+        self.assertIn("**/.harness/AGENTS.md", _exclude(root))
         self.assertEqual(self.status(root), "?? CLAUDE.local.md\n")
         self.assertTrue(any("CLAUDE.local.md came with this folder" in n for n in r["notes"]), r)
         log = (root / ".harness" / "CHANGELOG.md").read_text(encoding="utf-8")

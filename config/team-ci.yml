@@ -1,0 +1,28 @@
+# Written by `harness team --ci` (ai-dotfiles). The checks the owner's commit gate runs locally, for every
+# pull request, with the scanner copies in .github/ai-dotfiles/: no install and no network.
+# Blocks on what the local gate blocks on: secrets, merge conflict markers, content-hygiene hard findings.
+# Warnings are printed and do not fail the job.
+name: ai-dotfiles checks
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Secrets and conflict markers
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git diff -z --name-only --diff-filter=d "origin/$BASE_REF...HEAD" \
+            | xargs -0 -r python3 .github/ai-dotfiles/commit-gate --root . --
+      - name: Content hygiene
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git diff -z --name-only --diff-filter=d "origin/$BASE_REF...HEAD" \
+            | xargs -0 -r python3 .github/ai-dotfiles/content-hygiene

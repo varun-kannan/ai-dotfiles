@@ -11,6 +11,10 @@ commands are for looking and for overrides.
                                     measured tokens per project from Claude Code transcripts (numbers only)
     harness trust [DIR]             this repo is yours: the engine may write AGENTS.md and CLAUDE.md and run fieldbook
     harness untrust [DIR]           back to local mode: nothing git tracks is touched
+    harness team [--refresh | --ci] [DIR]
+                                    a team repo: commit a setup that works for teammates without ai-dotfiles
+                                    (--refresh: rewrite it; --ci: write a GitHub Actions check for pull requests)
+    harness unteam [DIR]            leave team mode; files git tracks stay as committed
     harness exclude PATH            keep the engine and the commit gate out of PATH (owner terminal only)
     harness confirm [DIR]           confirm harness-exclude lines and DIR's .harness/config.json for the
                                     commit gate, which waits for the owner (owner terminal only)
@@ -58,14 +62,15 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import engine  # noqa: E402
-from engine import decide, doctor, generate, mapper, memory, outcomes, project, review, token_usage  # noqa: E402
+from engine import decide, doctor, generate, mapper, memory, outcomes, project, review, safefs, token_usage  # noqa: E402
 
 
 OPTIONS = {"plan": ("--task",), "auto": ("--trigger", "--cwd", "--previous-head"),
            "status": ("--all",), "init": ("--all",), "excluded": ("--cwd", "--gate"),
            "tokens": ("--project", "--since", "--compare", "--json"), "review": ("--status", "--accept", "--accept-all", "--repair-ledger"),
-           "context": ("--full", "--eval", "--build", "--cwd", "--budget")}
-FLAGS = ("--all", "--json", "--status", "--full", "--eval", "--build", "--gate", "--accept-all", "--repair-ledger")
+           "context": ("--full", "--eval", "--build", "--cwd", "--budget"), "team": ("--refresh", "--ci")}
+FLAGS = ("--all", "--json", "--status", "--full", "--eval", "--build", "--gate", "--accept-all", "--repair-ledger",
+         "--refresh", "--ci")
 FAILED_ACTIONS = ("unsafe", "damaged", "skipped", "busy", "error")
 
 
@@ -163,6 +168,31 @@ def owner_record(cmd, target):
     return 0
 
 
+CI_FILES = ((".github/workflows/ai-dotfiles-checks.yml", "config/team-ci.yml"),
+            (".github/ai-dotfiles/commit-gate", "bin/commit-gate"),
+            (".github/ai-dotfiles/content-hygiene", "bin/content-hygiene"))
+
+
+def team_ci(root):
+    """harness team --ci: the pull-request check, with copies of the scanners it runs, so CI needs no
+    install and no network. A workflow changed by hand is kept; the scanner copies are brought up to date."""
+    base = Path(__file__).resolve().parent.parent
+    for rel, source in CI_FILES:
+        data = (base / source).read_bytes()
+        old = safefs.read_bytes(root, root / rel)
+        if rel.endswith(".yml") and old not in (None, data):
+            print("kept     %s (changed by hand; delete it to get the template again)" % rel)
+            continue
+        try:
+            safefs.write_bytes(root, root / rel, data)
+        except (safefs.Unsafe, OSError) as exc:
+            print("harness: could not write %s (%s)" % (rel, exc), file=sys.stderr)
+            return 1
+        print("%s %s" % ("current " if old == data else "written ", rel))
+    print("Commit these files to run the checks on pull requests.")
+    return 0
+
+
 def status(root, why):
     state = generate._load(generate._state_path(root), {})
     excluded = project.is_excluded(root, project.engine_excludes(engine.SHARED))
@@ -171,6 +201,7 @@ def status(root, why):
     print("project   %s (%s)" % (root, why))
     print("excluded  %s" % ("yes" if excluded else "no"))
     print("mode      %s" % ("full (no git yet)" if repo is None else
+                            "team: the committed setup changes only on `harness team --refresh`" if generate.is_team(root) else
                             "full (trusted (clone from trusted owner))" if trusted and state.get("trust_reason") == "clone from trusted owner" else
                             "full (trusted)" if trusted else
                             "local: nothing git tracks is touched. Run `harness trust` if this repo is yours"))
@@ -193,7 +224,7 @@ def _all_line(root, want):
     excluded = project.is_excluded(root, project.engine_excludes(engine.SHARED))
     state = generate._load_state(root)
     repo = project.enclosing_repo(root)
-    mode = "full" if repo is None or generate.is_trusted(root) else "local"
+    mode = generate.mode_of(root)
     label = "removed" if state.get("removed") else "set-up" if state.get("setup") else "not-set-up"
     hooks = doctor.repo_hooks(repo, want)[0] if repo is not None else "none"
     print("%s\tmode=%s\tstate=%s\texcluded=%s\thooks=%s" %
@@ -269,7 +300,7 @@ def main(argv):
         print(__doc__.strip())
         return 0
     cmd, args = argv[0], argv[1:]
-    if cmd not in ("status", "doctor", "trust", "untrust", "init", "remove", "plan", "eval", "learn", "auto", "excluded",
+    if cmd not in ("status", "doctor", "trust", "untrust", "team", "unteam", "init", "remove", "plan", "eval", "learn", "auto", "excluded",
                    "tokens", "review", "context", "confirm", "exclude"):
         print("harness: unknown command %r; `harness help` lists them" % cmd, file=sys.stderr)
         return 3
@@ -413,6 +444,26 @@ def main(argv):
         print("\n".join(("done     " if " written" in x else "removed  ") + x if not x.startswith("FAILED") else x
                         for x in done) or "nothing to remove")
         return 1 if any(x.startswith("FAILED") for x in done) else 0
+    if cmd in ("team", "unteam"):
+        repo = project.enclosing_repo(root)
+        if repo is None:
+            print("harness: %s is not in a git repository; team mode is for a repository the team shares" % root, file=sys.stderr)
+            return 3
+        if options.get("--ci"):
+            return team_ci(root)
+        repo = project.trust_target(root, repo)
+        if options.get("--refresh"):
+            if not generate.is_team(root):
+                print("harness: %s is not a team repository; run `harness team` first" % root, file=sys.stderr)
+                return 3
+        else:
+            changed = generate.trust(repo, "team") if cmd == "team" else generate.untrust(repo, "team")
+            word = "a team repository" if cmd == "team" else "not a team repository"
+            print("%s: %s" % ("now " + word if changed else "already " + word, repo))
+        if _blocked(root):
+            print("  not set up now: %s" % _blocked(root))
+            return 0
+        return _report(generate.setup(root, "manual", force=cmd == "team", refresh=cmd == "team"), root)
     if cmd in ("trust", "untrust"):
         repo = project.enclosing_repo(root)
         if repo is None:
