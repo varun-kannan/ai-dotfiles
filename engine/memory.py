@@ -49,7 +49,14 @@ STAGES = ("prototype", "mvp", "growth", "scale")
 
 def store(root):
     """The bank folder in use, relative to root (.harness/memory or, before fieldbook has moved
-    it, .fieldbook), or None when the project has no fieldbook store."""
+    it, .fieldbook), or None when there is none. fieldbook's store comes first; a bank a team
+    wrote by hand (bank/*.md, no config.yml) counts too."""
+    root = Path(root)
+    return fieldbook_store(root) or next((rel for rel in (STORE, LEGACY_STORE) if bank_files(root, rel)), None)
+
+
+def fieldbook_store(root):
+    """store() when fieldbook made the bank (config.yml and bank/04-decisions.md), else None."""
     root = Path(root)
     for rel in (STORE, LEGACY_STORE):
         if safefs.is_regular(root, root / rel / "config.yml") and safefs.is_regular(root, root / rel / "bank" / "04-decisions.md"):
@@ -58,7 +65,7 @@ def store(root):
 
 
 def legacy_only(root):
-    return store(root) == LEGACY_STORE
+    return fieldbook_store(root) == LEGACY_STORE
 
 
 def _agent_detect(agent):
@@ -277,17 +284,22 @@ def decisions(text, limit=5):
     return [t for t in (clean(x, 120) for x in reversed(titles)) if t][:limit]
 
 
-def decision_source(rel):
+def decisions_file(root, rel):
+    """The bank file decisions go to: the first whose name says decision (fieldbook's
+    04-decisions.md), else decisions.md."""
+    return next((n for n in bank_files(root, rel) if "decision" in n.lower()), "decisions.md")
+
+
+def decision_source(root, rel):
     """The file decision_record() reads, as a label for the titles taken from it."""
-    return "04-decisions.md" if rel else ".harness/decisions.md"
+    return decisions_file(root, rel) if rel else ".harness/decisions.md"
 
 
 def decision_record(root, rel):
-    """Text of the decisions file: the bank's 04-decisions.md, or .harness/decisions.md before
-    there is a bank."""
+    """Text of the decisions file: the bank's, or .harness/decisions.md before there is a bank."""
     root = Path(root)
     if rel:
-        return read(root, rel, "04-decisions.md")
+        return read(root, rel, decisions_file(root, rel))
     return safefs.read_text(root, root / ".harness" / "decisions.md") or ""
 
 
@@ -297,15 +309,25 @@ PITFALL_FILE = re.compile(r"(?i)error|pitfall|gotcha")
 PLAIN_FILE = re.compile(r"\A[A-Za-z0-9._-]{1,77}\.md\Z")
 
 
+def bank_files(root, rel):
+    """The bank's Markdown files with plain names, in name order."""
+    if not rel:
+        return []
+    root = Path(root)
+    return sorted(n for n, st in safefs.list_dir(root, root / rel / "bank") if PLAIN_FILE.match(n) and stat.S_ISREG(st.st_mode))
+
+
+def title(root, rel, name):
+    """A bank file's first heading, cleaned for a table cell, else its name."""
+    m = re.search(r"(?m)^#{1,6}[ \t]+(\S.*)$", read(root, rel, name))
+    return clean(m.group(1), 60).replace("|", "/") if m else name
+
+
 def pitfall_files(root, rel):
     """Bank files that hold pitfalls, in name order: any name with error, pitfall or gotcha in it.
     fieldbook keeps both 06-gotchas.md and 13-errors.md, and the security agent appends repeat
     findings to the first of these, so every reader uses the same rule."""
-    if not rel:
-        return []
-    root = Path(root)
-    return sorted(n for n, st in safefs.list_dir(root, root / rel / "bank")
-                  if PLAIN_FILE.match(n) and PITFALL_FILE.search(n) and stat.S_ISREG(st.st_mode))
+    return [n for n in bank_files(root, rel) if PITFALL_FILE.search(n)]
 
 
 def pitfall_file(root, rel):

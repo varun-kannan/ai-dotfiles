@@ -471,8 +471,16 @@ class Local(Sandbox):
         self.assertIn("@AGENTS.md", (root / "CLAUDE.local.md").read_text().replace("@.harness/AGENTS.md", ""),
                       "keeps their AGENTS.md loading")
 
-    def test_tracked_harness_folder_means_skip(self):
+    def test_tracked_harness_file_local_setup_does_not_write_is_left_alone(self):
         root = self.team("tracked", {"package.json": "{}", ".harness/notes.md": "team\n"})
+        r = generate.auto(root, "session")
+        self.assertEqual(r["action"], "setup")
+        self.assertEqual(self.status(root), "")
+        self.assertEqual((root / ".harness" / "notes.md").read_text(), "team\n")
+        self.assertEqual(generate.auto(root, "session")["action"], "current", "and it stays current without rework")
+
+    def test_tracked_file_local_setup_writes_means_skip(self):
+        root = self.team("tracked", {"package.json": "{}", ".harness/context.md": "team\n"})
         r = generate.auto(root, "session")
         self.assertEqual(r["action"], "skipped")
         self.assertEqual(self.status(root), "")

@@ -466,7 +466,7 @@ def _hooks_registered():
 
 def fieldbook_status(root, state):
     """memory.doctor() for a project where the engine may run fieldbook and that has a store, else None."""
-    if state.get("mode", "full") != "full" or not memory.store(root) or not generate.owns_memory(root, state):
+    if state.get("mode", "full") != "full" or not memory.fieldbook_store(root) or not generate.owns_memory(root, state):
         return None
     if project.enclosing_repo(root) is not None and generate.fieldbook_blocker(root) is not None:
         return None
@@ -480,6 +480,9 @@ def memory_lines(root, state, fb):
         return [("--", "no fieldbook store (%s)" % (".harness/decisions.md holds decisions"
                                                    if safefs.exists(root, root / ".harness" / "decisions.md") else "none yet"))]
     rows = [("ok", "store %s" % rel)]
+    note = generate.bank_note(root, state)
+    if note:
+        rows.append(("--", note))
     if fb is None:
         return rows + [("--", "freshness not checked: fieldbook is not run in this project")]
     if fb["state"] == "missing":
@@ -555,7 +558,8 @@ def run(cwd):
             lines.append("  %-4s %-36s %6d  not counted against the cap" % ("--", "your CLAUDE.md text and imports", user_project))
         state = generate._load(generate._state_path(root), {})
         # A repo you do not trust is in local mode even when setup was skipped and recorded no mode.
-        mode = state.get("mode", "full") if project.enclosing_repo(root) is None or generate.is_trusted(root) else "local"
+        mode = generate.mode_of(root) if project.enclosing_repo(root) is not None else state.get("mode", "full")
+        lines.append("  %-4s mode: %s" % ("--", mode))
         target = generate._paths(root, mode)[0]
         text = safefs.read_text(root, target) or ""
         if generate.block_state(text, generate.BEGIN, generate.END) == "ok":

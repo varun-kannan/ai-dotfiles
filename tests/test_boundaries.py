@@ -1376,7 +1376,7 @@ class RoundThree(Sandbox):
         self.assertNotEqual(r["action"], "skipped")
 
     def test_first_time_skip_is_remembered_without_rework(self):
-        root = git_init(self.docs / "always-skipped", files={"package.json": "{}", ".harness/x.md": "team\n"})
+        root = git_init(self.docs / "always-skipped", files={"package.json": "{}", ".harness/context.md": "team\n"})
         commit_all(root)
         self.assertEqual(generate.auto(root, "session")["action"], "skipped")
         calls = []
@@ -2208,12 +2208,12 @@ class RoundEight(Sandbox):
         self.assertEqual(r.returncode, 2)
 
     def test_status_says_why_a_project_was_skipped(self):
-        root = git_init(self.docs / "why-skipped", files={"package.json": "{}", ".harness/x.md": "team\n"})
+        root = git_init(self.docs / "why-skipped", files={"package.json": "{}", ".harness/context.md": "team\n"})
         commit_all(root)
         generate.auto(root, "session")
         out = subprocess.run([sys.executable, str(ROOT / "bin" / "harness"), "status", str(root)], capture_output=True, text=True,
                              env=dict(os.environ)).stdout
-        self.assertIn("skipped: .harness is tracked by git", out)
+        self.assertIn("skipped: .harness/context.md is tracked by git", out)
         self.assertNotIn("skipped: skipped", out)
 
 

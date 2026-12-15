@@ -26,7 +26,10 @@ README_MARK = "<!-- ai-dotfiles:readme. Generated; rewritten when the layout cha
 AREAS = {
     "api": ("API", ("api", "apis", "routes", "routers", "controllers", "endpoints", "handlers"), ("HTTP routes",)),
     "data": ("Data and models", ("models", "model", "schema", "schemas", "migrations", "db", "database", "entities",
-                                 "prisma", "alembic"), ("Data models", "Schema contracts", "Migration history")),
+                                 "prisma", "alembic", "data", "repositories"), ("Data models", "Schema contracts",
+                                                                                "Migration history")),
+    "domain": ("Domain and logic", ("domain", "core", "services"), ()),
+    "state": ("State", ("state", "providers", "bloc", "store", "stores"), ()),
     "tests": ("Tests", ("tests", "test", "spec", "specs", "__tests__", "e2e"), ()),
     "ui": ("UI", ("ui", "components", "pages", "views", "frontend", "screens", "layouts"), ()),
     "workers": ("Workers and jobs", ("workers", "worker", "jobs", "queues", "tasks", "cron"), ("Queues and jobs",)),
@@ -35,7 +38,8 @@ AREAS = {
 }
 # Words in a structure-map description that place a folder in an area.
 AREA_WORDS = {"api": ("api", "route", "endpoint", "controller"), "data": ("model", "schema", "migration", "database"),
-              "tests": ("test",), "ui": ("ui", "component", "frontend", "page", "view"),
+              "domain": ("domain", "business logic"), "state": ("state management",),
+              "tests": ("test",), "ui":("ui", "component", "frontend", "page", "view"),
               "workers": ("worker", "job", "queue"), "infra": ("infra", "deploy", "terraform", "workflow")}
 # A folder name that can go into a paths: glob and an info/exclude line as it is: no glob or
 # quoting characters, no leading dot (except .github, matched by name above).
@@ -220,8 +224,11 @@ def build_area_rules(root, rel, areas, commands):
 
 # --- context.md ------------------------------------------------------------------------
 
+DOMAINS = ("security", "testing", "nodejs", "python", "java", "kotlin")
+
+
 def _domains(tags):
-    found = ["security", "testing"] + [t for t in ("nodejs", "python", "java", "kotlin") if t in tags
+    found = list(DOMAINS[:2]) + [t for t in DOMAINS[2:] if t in tags
                                        or (t == "nodejs" and {"javascript", "typescript", "react"} & set(tags))]
     return list(dict.fromkeys(found))
 
@@ -271,10 +278,12 @@ def build_context(root, facts):
         items.append((70, "", 'Stage, quoted from .harness/profile.md: "%s"' % stage_quote))
     for n, (key, value) in enumerate((facts.get("commands") or {}).items()):
         items.append((90 - n, "## Commands", "- " + _command_line(key, value)))
-    titles = memory.decisions(memory.read(root, rel, "04-decisions.md") if rel else facts.get("decisions_text", ""))
+    if facts.get("bank_note"):
+        items.append((80, "", facts["bank_note"]))
+    titles = memory.decisions(memory.decision_record(root, rel) if rel else facts.get("decisions_text", ""))
     for n, title in enumerate(titles):
         items.append(((62 - n) if n < 3 else 35 - n, "## Recent decisions",
-                      "- %s (recorded in %s)" % (title, memory.decision_source(rel))))
+                      "- %s (recorded in %s)" % (title, memory.decision_source(root, rel))))
     traps = memory.recorded_pitfalls(root, rel) if rel else []
     for n, (trap, name) in enumerate(traps):
         items.append(((52 - n) if n < 3 else 25 - n, "## Pitfalls", "- %s (recorded in %s)" % (trap, name)))
@@ -290,11 +299,29 @@ def build_context(root, facts):
                               (50, "Security review pointers", "10-security.md")):
         if rel and safefs.is_regular(root, root / rel / "bank" / name):
             rows.append((rank, label, bank + name))
+    if rel and not safefs.is_regular(root, root / rel / "config.yml"):
+        # A bank written by hand has its own file names: each is listed under its first heading.
+        shown = {path for _, _, path in rows}
+        rows += [(48, 'Memory bank: "%s"' % memory.title(root, rel, n), bank + n)
+                 for n in memory.bank_files(root, rel) if bank + n not in shown]
     if facts.get("profile") is not None and safefs.is_regular(root, root / ".harness" / "profile.md"):
         rows.append((58, "Purpose, stage and growth plan", ".harness/profile.md"))
-    rows.append((45, "Rules for the change at hand", ", ".join("~/.ai-rules/rules/domains/%s.md" % d for d in _domains(tags))))
-    rows.append((40, "Base rules, if your tool loaded none", "~/.ai-rules/RULES.md"))
-    rows.append((30, "What the engine set up and changed", ".harness/CHANGELOG.md"))
+    # Committed files name no path on the owner's machine: team mode links the copies in .harness/,
+    # full mode leaves the rules to the tools that load them; only local mode's hidden file links ~/.ai-rules.
+    mode = facts.get("mode", "local")
+    if mode == "local":
+        domains, base = ["~/.ai-rules/rules/domains/%s.md" % d for d in _domains(tags)], "~/.ai-rules/RULES.md"
+    elif mode == "team":
+        domains = [p for p in (".harness/rules/%s.md" % d for d in _domains(tags)) if safefs.is_regular(root, root / p)]
+        base = ".harness/RULES.md" if safefs.is_regular(root, root / ".harness" / "RULES.md") else None
+    else:
+        domains, base = [], None
+    if domains:
+        rows.append((45, "Rules for the change at hand", ", ".join(domains)))
+    if base:
+        rows.append((40, "Base rules, if your tool loaded none", base))
+    if mode != "team":                    # team mode keeps the changelog on the owner's machine
+        rows.append((30, "What the engine set up and changed", ".harness/CHANGELOG.md"))
     items += [(rank, "## Where to look", "| %s | %s |" % (label, path)) for rank, label, path in rows]
 
     def render(kept):
@@ -333,12 +360,18 @@ def build_readme(mode, rules):
              "| `config.json` | per-project overrides, when present | you |",
              "| `reviews/` | security review stamps for one staged diff each; kept out of git by `.gitignore` | review agents |",
              "| `qc/`, `security/` | the QC and security reports behind a stamp; kept out of git by `.gitignore` | review agents |"]
+    if mode == "team":
+        lines = [l for l in lines if not l.startswith(("| `CHANGELOG.md`", "| `decisions.md`", "| `config.json`"))]
+        lines.append("| `RULES.md`, `rules/` | copies of the owner's base and domain rules | the engine, on `harness team --refresh` |")
     if mode == "local":
         lines.append("| `AGENTS.md` | the generated rules block, loaded through `CLAUDE.local.md` | the engine |")
         lines += ["", "This repository is not on your trust list, so everything here is untracked and listed in "
                   "the checkout's `info/exclude`."]
     else:
         lines += ["", "`AGENTS.md` and `CLAUDE.md` at the project root load `context.md`; other tools read it from there."]
+    if mode == "team":
+        lines += ["", "Team mode: these files are committed and work without ai-dotfiles installed. Record decisions "
+                  "in the memory bank's decisions file."]
     if rules:
         lines += ["", "Area rules in `.claude/rules/` (%s) load only when matching files are opened. "
                   "A rule without its generated marker line is yours and is never rewritten." % ", ".join(sorted(rules))]
@@ -470,7 +503,7 @@ def session_summary(root, own, git_trusted, previous, fb):
     if previous:
         new = [d for d in snap["decisions"] if d not in previous.get("decisions", [])]
         if new:
-            lines.append("Decisions recorded in %s since the last session: %s." % (memory.decision_source(rel), "; ".join(new[:3])))
+            lines.append("Decisions recorded in %s since the last session: %s." % (memory.decision_source(root, rel), "; ".join(new[:3])))
         changed = []
         old_head, head = previous.get("head"), snap.get("head")
         if old_head and head and old_head != head:
@@ -556,7 +589,7 @@ def subagent_brief(root, agent, own, recent):
                     parts.append('%s, quoted from .harness/profile.md: "%s"' % (label, quote))
         titles = memory.decisions(memory.decision_record(root, rel))
         if titles:
-            parts.append("Recorded decisions from %s: %s." % (memory.decision_source(rel), "; ".join(titles)))
+            parts.append("Recorded decisions from %s: %s." % (memory.decision_source(root, rel), "; ".join(titles)))
     elif rel and name == "security-reviewer":
         notes = [n for n in (_security_note(x) for x in memory.section(memory.read(root, rel, "10-security.md"),
                                                                         "Review pointers")) if n][:5]
@@ -584,8 +617,8 @@ def memory_targets(root, own):
     root = Path(root)
     rel = memory.store(root) if own else None
     if rel:
-        return ("decisions in %s/bank/04-decisions.md, pitfalls in %s/bank/%s, progress in "
-                "%s/bank/12-progress.md or a task log under %s/logs/" % (rel, rel, memory.pitfall_file(root, rel), rel, rel))
+        return ("decisions in %s/bank/%s, pitfalls in %s/bank/%s, progress in %s/bank/12-progress.md or a task log "
+                "under %s/logs/" % (rel, memory.decisions_file(root, rel), rel, memory.pitfall_file(root, rel), rel, rel))
     if safefs.is_regular(root, root / ".harness" / "decisions.md"):
         from . import generate
         # A committed copy in a repository that is not yours is the upstream's record, not your notebook.

@@ -123,7 +123,7 @@ class ContextIndex(Base):
         self.assertNotIn("What failed", ctx, "scaffold questions are not pitfalls")
         self.assertIn("| Check or record a decision | .harness/memory/bank/04-decisions.md |", ctx)
         self.assertIn(".claude/rules/api.md", ctx)
-        self.assertIn("~/.ai-rules/rules/domains/nodejs.md", ctx)
+        self.assertNotIn("~/.ai-rules", ctx, "a committed file names no path on this machine")
         self.assertIn("- test: `npm run test`", ctx)
         claude = (root / "CLAUDE.md").read_text()
         self.assertEqual(claude.count("@AGENTS.md"), 1, "fieldbook's own AGENTS.md import is not repeated")
@@ -270,9 +270,13 @@ class AreaRules(Base):
         files = {".harness/memory/config.yml": "v: 1\n"}
         files.update({".harness/memory/bank/%s" % k: v for k, v in BANK.items()})
         root = self.shop("cloned", trusted=False, extra=files)
-        self.assertEqual(generate.setup(root, "session")["action"], "skipped")
-        self.assertFalse((root / ".claude").exists())
-        self.assertFalse((root / ".harness" / "context.md").exists())
+        self.assertEqual(generate.setup(root, "session")["action"], "setup")
+        self.assertFalse((root / ".claude" / "rules").exists(), "no area rule from their bank")
+        ctx = (root / ".harness" / "context.md").read_text()
+        self.assertNotIn("ADR-", ctx)
+        self.assertNotIn("bank/", ctx)
+        self.assertIn("is not read: git tracks it", ctx)
+        self.assertEqual(self.status(root), "")
 
     def test_remove_deletes_generated_files_and_keeps_yours(self):
         root = self.shop(extra={".claude/rules/ui.md": "# mine\n"})

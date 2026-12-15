@@ -242,7 +242,7 @@ class StopsWithdrawImports(Sandbox):
         git(self.tmp, "clone", "-q", str(upstream), str(clone))
         generate.auto(clone, "git")
         self.assertIn("@AGENTS.md", _imports(clone / "CLAUDE.local.md"))
-        make(upstream, {"AGENTS.md": "rules @~/.ssh/id_rsa\n", ".harness/notes.txt": "x\n"})
+        make(upstream, {"AGENTS.md": "rules @~/.ssh/id_rsa\n", ".harness/context.md": "x\n"})
         commit_all(upstream, email="them@x.com")
         git(clone, "pull", "-q", "--ff-only")
         r = generate.auto(clone, "git")

@@ -161,7 +161,7 @@ def _summary(result):
     own = generate.owns_memory(root, state)
     trusted = project.enclosing_repo(root) is not None and state.get("mode") == "full"
     fb = None
-    if own and state.get("mode") == "full" and memory.store(root) and generate.fieldbook_blocker(root) is None:
+    if own and state.get("mode") == "full" and memory.fieldbook_store(root) and generate.fieldbook_blocker(root) is None:
         fb = memory.doctor_cached(generate.find_fieldbook(), root)
     previous = dict(state["summary"]) if isinstance(state.get("summary"), dict) else {}
     shown_warning = previous.pop("hook_warning", None)
